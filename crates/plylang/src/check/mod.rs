@@ -1,22 +1,16 @@
 //! Stack checker. One snoc-list, Hindley–Milner unification, no subtyping.
 //!
 //! A signature's outer tail and its named tails are rigid, so a body cannot
-//! consume below what the signature wrote. An implicit tail inside a nested
-//! quotation is polymorphic. Each `call` instantiates those tails on the
-//! consumed copy, leaving any retained copy at its general type. Word schemes
-//! instantiate to fresh variables.
+//! consume below what the signature wrote. An implicit tail inside a quotation
+//! type is universally quantified on that `Fun` node (`quant`). Every use of a
+//! polymorphic quotation instantiates a fresh copy of its `quant` tails, so
+//! retained copies (`dup`, `dup2`, `over`) keep their general type.
 //!
-//! A quotation that is passed to another word keeps a fresh function type until
-//! that word ascribes it. The body is checked then, on a private copy of the
-//! ascribed stack, before the word's own result is matched with the signature.
-//! A binder inside can be `call`ed. `call` ascribes the quotation from the
-//! stack under it before checking the body. `dip`, `keep`, and `if` check the
-//! body before their own stack effect. A quotation ascribed only by the
-//! signature waits until the word's output is unified.
-//!
-//! Effect labels are not part of the language. A quotation still carries an
-//! empty effect row so function types stay uniform. Nothing joins that row,
-//! and a program cannot name a label.
+//! Quotation literals `[ ... ]` are inferred eagerly on a fresh tail to produce
+//! their principal stack-effect type, with field projections on open type
+//! variables deferred alongside typeclass constraints. Effect labels are not
+//! part of the language; a quotation still carries an empty effect row so
+//! function types stay uniform.
 
 mod clauses;
 mod instance;
@@ -301,7 +295,17 @@ enum TyNode {
     Ctor(String, Vec<TyId>),
     /// Application whose head is a variable, not a type constructor.
     App(TyId, Vec<TyId>),
-    Fun(StackId, StackId, EffectId),
+    Fun {
+        /// Stack tails quantified locally by this quotation type.
+        /// Instantiating this `Fun` freshens these tails without mutating the node.
+        quant: Vec<StackId>,
+        /// True when this function type sits in a positive requirement position
+        /// (caller must supply a quotation that works for any stack tail).
+        strict: bool,
+        input: StackId,
+        output: StackId,
+        effect: EffectId,
+    },
     /// A saturated `-` synonym. Unification reads `body`. The stack note prints `name`.
     /// `find_ty` stops here, so a later link cannot erase the name.
     Alias {
@@ -316,10 +320,12 @@ enum StackNode {
     Template,
     Var,
     /// `hidden` tails come from an implicit signature tail and print as nothing
-    /// when values sit above them.
+    /// when values sit above them. `quote_skolem` marks a skolemized quotation
+    /// tail so conflicting stack deltas report an occurs check failure.
     Rigid {
         name: String,
         hidden: bool,
+        quote_skolem: bool,
     },
     Link(StackId),
     Empty,
@@ -378,17 +384,54 @@ struct DeferredUse {
     constraints: Vec<SemConstraint>,
 }
 
-/// A quotation whose body is checked once its input is known, or when `call`,
-/// `dip`, `keep`, or `if` runs it. The body sees a private copy of the stack.
-struct PendingQuote {
+/// A field read or update whose base type was still a variable inside a quotation.
+#[derive(Clone)]
+struct DeferredField {
     span: Span,
-    fun: TyId,
+    base: TyId,
+    name: String,
+    field: TyId,
+    ctor: Option<String>,
+}
+
+/// A quotation whose stack effect depends on a higher-rank or self-referential
+/// input slot (e.g. `[ dup2 call ]`, `[ swapd [ call ] keep swapd test ]`),
+/// checked once its consumer shapes `input`.
+#[derive(Clone)]
+struct DeferredQuote {
+    span: Span,
     terms: Vec<Term>,
     input: StackId,
     output: StackId,
     effect: EffectId,
     locals: Vec<HashMap<String, SemScheme>>,
     checked: bool,
+}
+
+/// A `call` site whose quotation arity or input types are verified after
+/// unification. `owner` is the enclosing polymorphic quotation, if any.
+#[derive(Clone, Debug)]
+struct PendingArity {
+    fun: TyId,
+    span: Span,
+    owner: Option<TyId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Polarity {
+    Pos,
+    Neg,
+    Neutral,
+}
+
+impl Polarity {
+    fn flip(self) -> Self {
+        match self {
+            Polarity::Pos => Polarity::Neg,
+            Polarity::Neg => Polarity::Pos,
+            Polarity::Neutral => Polarity::Neutral,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -484,6 +527,7 @@ enum Edit {
     Ty(u32, TyNode),
     Stack(u32, StackNode),
     Effect(u32, EffectNode),
+    HoverTail(StackId, Option<Option<StackId>>),
 }
 
 #[derive(Clone, Debug)]
@@ -514,6 +558,7 @@ struct SynBody {
     open: bool,
 }
 
+#[derive(Clone)]
 struct Subst {
     ty: HashMap<TyId, TyId>,
     stack: HashMap<StackId, StackId>,
@@ -569,6 +614,7 @@ struct Checker {
     locals: Vec<HashMap<String, SemScheme>>,
     /// JS arity of a local that holds a function, recorded before its tail is extended.
     fn_arity: HashMap<u32, (usize, usize)>,
+    local_tys: HashMap<u32, TyId>,
     next_local: u32,
     sites: Vec<RawSite>,
     /// Failures of places, words, and `?` checks. One does not skip the next.
@@ -586,11 +632,27 @@ struct Checker {
     assumptions: Vec<SemConstraint>,
     /// Uses whose head is fixed by the result, such as `empty` and `pure`.
     deferred: Vec<DeferredUse>,
+    /// Field reads/updates inside quotations whose base type was still open.
+    deferred_fields: Vec<DeferredField>,
+    /// Higher-rank or self-referential quotations deferred until their input
+    /// stack is shaped by a consumer (`dip`, `if`, `call`, signature, ...).
+    deferred_quotes: Vec<DeferredQuote>,
+    /// Set when `unify_stack` fails against a `quote_skolem` rigid tail.
+    saw_quote_skolem_fail: bool,
     /// `call` sites whose quotation inputs were still open. Rechecked after the
     /// body has been unified with the signature.
-    pending_arity: Vec<(StackId, Span)>,
-    /// Quotation bodies waiting until their input type is known.
-    pending_quotes: Vec<PendingQuote>,
+    pending_arity: Vec<PendingArity>,
+    /// Arity checks owned by a polymorphic quotation, instantiated whenever the
+    /// quotation is instantiated.
+    quote_arities: HashMap<TyId, Vec<(TyId, Span)>>,
+    /// Polymorphic quotations that were instantiated at least once.
+    instantiated_quotes: HashSet<TyId>,
+    /// Stacks belonging to enclosing quotations currently being inferred, so
+    /// row generalization does not quantify outer stack variables.
+    enclosing_stacks: Vec<StackId>,
+    /// Single-use instantiation of a quotation's `quant` tail, used only when
+    /// rendering hover stack sites so `1n [ dup drop ] call` shows `. Int`.
+    hover_tail_inst: HashMap<StackId, Option<StackId>>,
     /// Binder types collected while checking a body. Harvested into [`bind_arity`].
     bind_tys: Vec<(Span, String, TyId)>,
     /// Arity of a quotation bound in a body, keyed by the binder span and name.
@@ -613,10 +675,10 @@ struct Checker {
     recording: bool,
     frozen_ty: HashSet<TyId>,
     frozen_stack: HashSet<StackId>,
-    /// Implicit stack tails quantified inside function types. Each call gets a
-    /// fresh instantiation without changing the type of a retained quotation.
-    poly_stack: HashSet<StackId>,
     frozen_effect: HashSet<EffectId>,
+    /// False while inferring a quotation type during lowering so sites and
+    /// arity checks are not duplicated.
+    recording_sites: bool,
     /// Nested effect variables of the signature currently being checked.
     /// A body that instantiates one has outgrown the annotation.
     guarded: Vec<EffectId>,
@@ -662,6 +724,7 @@ impl Checker {
             extra_arity: HashMap::new(),
             locals: Vec::new(),
             fn_arity: HashMap::new(),
+            local_tys: HashMap::new(),
             next_local: 0,
             sites: Vec::new(),
             body_errors: Vec::new(),
@@ -676,8 +739,14 @@ impl Checker {
             instances: Vec::new(),
             assumptions: Vec::new(),
             deferred: Vec::new(),
+            deferred_fields: Vec::new(),
+            deferred_quotes: Vec::new(),
+            saw_quote_skolem_fail: false,
             pending_arity: Vec::new(),
-            pending_quotes: Vec::new(),
+            quote_arities: HashMap::new(),
+            instantiated_quotes: HashSet::new(),
+            enclosing_stacks: Vec::new(),
+            hover_tail_inst: HashMap::new(),
             bind_tys: Vec::new(),
             bind_arity: HashMap::new(),
             use_dicts: HashMap::new(),
@@ -692,8 +761,8 @@ impl Checker {
             recording: false,
             frozen_ty: HashSet::new(),
             frozen_stack: HashSet::new(),
-            poly_stack: HashSet::new(),
             frozen_effect: HashSet::new(),
+            recording_sites: true,
             guarded: Vec::new(),
             relax_visibility: false,
             module_key: String::new(),
@@ -725,6 +794,7 @@ impl Checker {
         self.extra_arity.clear();
         self.locals.clear();
         self.fn_arity.clear();
+        self.local_tys.clear();
         self.next_local = 0;
         self.sites.clear();
         self.body_errors.clear();
@@ -739,8 +809,14 @@ impl Checker {
         self.instances.clear();
         self.assumptions.clear();
         self.deferred.clear();
+        self.deferred_fields.clear();
+        self.deferred_quotes.clear();
+        self.saw_quote_skolem_fail = false;
         self.pending_arity.clear();
-        self.pending_quotes.clear();
+        self.quote_arities.clear();
+        self.instantiated_quotes.clear();
+        self.enclosing_stacks.clear();
+        self.hover_tail_inst.clear();
         self.bind_tys.clear();
         self.bind_arity.clear();
         self.use_dicts.clear();
@@ -755,8 +831,8 @@ impl Checker {
         self.recording = false;
         self.frozen_ty.clear();
         self.frozen_stack.clear();
-        self.poly_stack.clear();
         self.frozen_effect.clear();
+        self.recording_sites = true;
         self.guarded.clear();
         self.relax_visibility = false;
         self.module_key.clear();
@@ -826,8 +902,13 @@ impl Checker {
     /// Sites, refinements, and the type graph stay: hover still reads them.
     fn abandon_word(&mut self) {
         self.deferred.clear();
+        self.deferred_fields.clear();
+        self.deferred_quotes.clear();
+        self.saw_quote_skolem_fail = false;
         self.pending_arity.clear();
-        self.pending_quotes.clear();
+        self.quote_arities.clear();
+        self.instantiated_quotes.clear();
+        self.enclosing_stacks.clear();
         self.bind_tys.clear();
         self.assumptions.clear();
         self.assumption_locals.clear();
@@ -922,8 +1003,13 @@ impl Checker {
         let saved = self.ambient.take();
         self.assumptions.clear();
         self.deferred.clear();
+        self.deferred_fields.clear();
+        self.deferred_quotes.clear();
+        self.saw_quote_skolem_fail = false;
         self.pending_arity.clear();
-        self.pending_quotes.clear();
+        self.quote_arities.clear();
+        self.instantiated_quotes.clear();
+        self.enclosing_stacks.clear();
         self.bind_tys.clear();
         self.use_dicts.clear();
         self.locals.push(HashMap::new());
@@ -934,24 +1020,20 @@ impl Checker {
             Ok(stack) => stack,
             Err(error) => {
                 self.deferred.clear();
+                self.deferred_fields.clear();
                 self.pending_arity.clear();
-                self.pending_quotes.clear();
+                self.quote_arities.clear();
+                self.instantiated_quotes.clear();
+                self.enclosing_stacks.clear();
                 self.bind_tys.clear();
                 self.ambient = saved;
                 self.assumptions.clear();
                 return Err(error);
             }
         };
-        if let Err(error) = self.finish_quotes() {
-            self.deferred.clear();
-            self.pending_arity.clear();
-            self.pending_quotes.clear();
-            self.bind_tys.clear();
-            self.ambient = saved;
-            self.assumptions.clear();
-            return Err(error);
-        }
-        let finished = self.finish_deferred();
+        let finished = self
+            .finish_deferred_quotes()
+            .and_then(|()| self.finish_deferred());
         self.ambient = saved;
         self.assumptions.clear();
         self.use_dicts.clear();
@@ -1937,15 +2019,10 @@ impl Checker {
         self.unify_ty(value, place_ty)
             .map_err(|message| self.error(span, message))?;
         let func = self.expose(func);
-        if !matches!(self.tys[func.0 as usize], TyNode::Fun(_, _, _)) {
-            let output = self.stack_var();
-            let effect = self.effect_var();
-            let expected = self.ty_fun(rest, output, effect);
-            self.unify_ty(func, expected)
-                .map_err(|message| self.error(span, message))?;
-        }
-        let func = self.expose(func);
-        let TyNode::Fun(input, output, effect) = self.tys[func.0 as usize].clone() else {
+        if !matches!(
+            self.tys[func.0 as usize],
+            TyNode::Var | TyNode::Fun { .. }
+        ) {
             return Err(self.error(
                 span,
                 Error::TypeMismatch {
@@ -1953,10 +2030,15 @@ impl Checker {
                     found: self.show_ty(func),
                 },
             ));
-        };
-        self.unify_stack(input, rest)
+        }
+        let output = self.stack_var();
+        let effect = self.effect_var();
+        let expected = self.ty_fun(rest, output, effect);
+        self.unify_ty(func, expected)
             .map_err(|message| self.error(span, message))?;
-        self.run_quote(func, Some(rest))?;
+        self.settle_ready_fields()?;
+        self.settle_deferred_quotes()?;
+        self.settle_ready_fields()?;
         self.join_effect(effect, span)?;
         let _ = place_effect;
         self.pending_here = Some((stack, output, effect));
@@ -1981,8 +2063,13 @@ impl Checker {
         let saved = self.ambient.replace(effect);
         self.assumptions = constraints;
         self.deferred.clear();
+        self.deferred_fields.clear();
+        self.deferred_quotes.clear();
+        self.saw_quote_skolem_fail = false;
         self.pending_arity.clear();
-        self.pending_quotes.clear();
+        self.quote_arities.clear();
+        self.instantiated_quotes.clear();
+        self.enclosing_stacks.clear();
         self.bind_tys.clear();
         self.locals.push(HashMap::new());
         let checked = if def.clauses.is_empty() {
@@ -1995,8 +2082,11 @@ impl Checker {
             Ok(stack) => stack,
             Err(error) => {
                 self.deferred.clear();
+                self.deferred_fields.clear();
                 self.pending_arity.clear();
-                self.pending_quotes.clear();
+                self.quote_arities.clear();
+                self.instantiated_quotes.clear();
+                self.enclosing_stacks.clear();
                 self.bind_tys.clear();
                 self.ambient = saved;
                 self.assumptions.clear();
@@ -2005,25 +2095,19 @@ impl Checker {
         };
         if let Err(message) = self.unify_stack(stack, output) {
             self.deferred.clear();
+            self.deferred_fields.clear();
             self.pending_arity.clear();
-            self.pending_quotes.clear();
+            self.quote_arities.clear();
+            self.instantiated_quotes.clear();
+            self.enclosing_stacks.clear();
             self.bind_tys.clear();
             self.ambient = saved;
             self.assumptions.clear();
             return Err(self.error(def.name_span, message));
         }
-        // The signature and the words in the body have ascribed quotation types.
-        // Check those bodies before solving instances they mention.
-        if let Err(error) = self.finish_quotes() {
-            self.deferred.clear();
-            self.pending_arity.clear();
-            self.pending_quotes.clear();
-            self.bind_tys.clear();
-            self.ambient = saved;
-            self.assumptions.clear();
-            return Err(error);
-        }
-        let finished = self.finish_deferred();
+        let finished = self
+            .finish_deferred_quotes()
+            .and_then(|()| self.finish_deferred());
         self.ambient = saved;
         self.assumptions.clear();
         finished?;
@@ -2048,7 +2132,7 @@ impl Checker {
                 Ok(self.stack_cons(stack, ty))
             }
             TermNode::Quote(terms) => {
-                let fun = self.check_quote(term.span, terms)?;
+                let fun = self.check_quote(term.span, terms, stack)?;
                 Ok(self.stack_cons(stack, fun))
             }
             TermNode::Field(name) => self.project_field(term.span, name, stack),
@@ -2065,120 +2149,531 @@ impl Checker {
             Ok(after) => (Some(*after), self.pending_here.take()),
             Err(_) => (None, None),
         };
-        self.sites.push(RawSite {
-            span: term.span,
-            before: stack,
-            after,
-            here,
-        });
+        if self.recording_sites {
+            self.sites.push(RawSite {
+                span: term.span,
+                before: stack,
+                after,
+                here,
+            });
+        }
         result
     }
 
-    /// The body waits. A caller ascribes `input` and `output`, or `call` does,
-    /// and [`finish_quotes`] checks the terms on a private copy of that stack.
-    fn check_quote(&mut self, span: Span, terms: &[Term]) -> Result<TyId, Diagnostic> {
-        let input = self.stack_var();
-        let output = self.stack_var();
+    /// Infer a quotation literal eagerly on a fresh tail to produce its
+    /// principal row-polymorphic stack-effect type.
+    ///
+    /// When a quotation is self-referential (`[ dup call ]`, `[ dup2 call ]`) or
+    /// uses an unknown higher-rank stack slot both polymorphically and
+    /// monomorphically (`[ swapd [ call ] keep swapd test ]`), rolls back and
+    /// defers checking until its consumer shapes the input stack.
+    fn check_quote(
+        &mut self,
+        span: Span,
+        terms: &[Term],
+        outer_stack: StackId,
+    ) -> Result<TyId, Diagnostic> {
+        let trail_mark = self.trail.len();
+        let saved_recording = self.recording;
+        let saved_skolem_fail = self.saw_quote_skolem_fail;
+        let saved_sites_len = self.sites.len();
+        let saved_deferred_len = self.deferred.len();
+        let saved_deferred_fields = self.deferred_fields.clone();
+        let saved_dq_len = self.deferred_quotes.len();
+        let saved_dq_checked: Vec<bool> = self.deferred_quotes.iter().map(|q| q.checked).collect();
+        let saved_pending_arity = self.pending_arity.clone();
+        let saved_bind_tys_len = self.bind_tys.len();
+        let saved_quote_arities = self.quote_arities.clone();
+        let saved_instantiated_quotes = self.instantiated_quotes.clone();
+        let saved_stacks_len = self.stacks.len();
+
+        self.recording = true;
+        self.saw_quote_skolem_fail = false;
+
+        let start = self.stack_var();
         let effect = self.effect_var();
-        let fun = self.ty_fun(input, output, effect);
-        self.pending_quotes.push(PendingQuote {
-            span,
-            fun,
-            terms: terms.to_vec(),
-            input,
-            output,
-            effect,
-            locals: self.locals.clone(),
-            checked: false,
-        });
+        let saved_ambient = self.ambient.replace(effect);
+        let arity_start = self.pending_arity.len();
+        self.enclosing_stacks.push(outer_stack);
+        self.enclosing_stacks.push(start);
+        self.locals.push(HashMap::new());
+        let checked = self.check_terms(terms, start);
+        self.locals.pop();
+        self.enclosing_stacks.pop();
+        self.enclosing_stacks.pop();
+        self.ambient = saved_ambient;
+
+        let saw_skolem = self.saw_quote_skolem_fail;
+        let has_unsettled_inner = self.deferred_quotes[saved_dq_len..]
+            .iter()
+            .any(|q| !q.checked);
+
+        let should_defer = match &checked {
+            Ok(_) => has_unsettled_inner,
+            Err(diag) => diag.code == Error::OccursCheck.code() || saw_skolem,
+        };
+
+        if should_defer {
+            self.undo(trail_mark);
+            self.recording = saved_recording;
+            self.saw_quote_skolem_fail = saved_skolem_fail;
+            self.sites.truncate(saved_sites_len);
+            self.deferred.truncate(saved_deferred_len);
+            self.deferred_fields = saved_deferred_fields;
+            self.deferred_quotes.truncate(saved_dq_len);
+            for (i, flag) in saved_dq_checked.into_iter().enumerate() {
+                self.deferred_quotes[i].checked = flag;
+            }
+            self.pending_arity = saved_pending_arity;
+            self.bind_tys.truncate(saved_bind_tys_len);
+            self.quote_arities = saved_quote_arities;
+            self.instantiated_quotes = saved_instantiated_quotes;
+            self.refinements.retain(|k, _| (*k as usize) < saved_stacks_len);
+
+            let input = self.stack_var();
+            let output = self.stack_var();
+            let effect = self.effect_var();
+            let fun = self.ty_fun(input, output, effect);
+            if self.recording_sites {
+                self.deferred_quotes.push(DeferredQuote {
+                    span,
+                    terms: terms.to_vec(),
+                    input,
+                    output,
+                    effect,
+                    locals: self.locals.clone(),
+                    checked: false,
+                });
+            }
+            return Ok(fun);
+        }
+
+        if !saved_recording {
+            self.trail.truncate(trail_mark);
+        }
+        self.recording = saved_recording;
+        self.saw_quote_skolem_fail = saved_skolem_fail || saw_skolem;
+
+        let end = checked?;
+        let quant = self.free_quote_tails(start, end, outer_stack);
+        let fun = self.ty_fun_quant(quant.clone(), start, end, effect);
+        if self.recording_sites && !quant.is_empty() && self.pending_arity.len() > arity_start {
+            let mut owned = Vec::new();
+            for index in arity_start..self.pending_arity.len() {
+                if self.pending_arity[index].owner.is_none() {
+                    let entry_fun = self.pending_arity[index].fun;
+                    let entry_span = self.pending_arity[index].span;
+                    if self.ty_mentions_any_stack(entry_fun, &quant) {
+                        self.pending_arity[index].owner = Some(fun);
+                        owned.push((entry_fun, entry_span));
+                    }
+                }
+            }
+            if !owned.is_empty() {
+                self.quote_arities.insert(fun, owned);
+            }
+        }
         Ok(fun)
     }
 
-    fn finish_quotes(&mut self) -> Result<(), Diagnostic> {
-        let mut index = 0;
-        while index < self.pending_quotes.len() {
-            if !self.pending_quotes[index].checked {
-                self.check_pending(index)?;
-            }
-            index += 1;
-        }
-        Ok(())
-    }
+    fn try_check_deferred_quote(
+        &mut self,
+        index: usize,
+        allow_redefer: bool,
+    ) -> Result<bool, Diagnostic> {
+        let dq = self.deferred_quotes[index].clone();
+        let trail_mark = self.trail.len();
+        let saved_recording = self.recording;
+        let saved_skolem_fail = self.saw_quote_skolem_fail;
+        let saved_sites_len = self.sites.len();
+        let saved_deferred_len = self.deferred.len();
+        let saved_deferred_fields = self.deferred_fields.clone();
+        let saved_dq_len = self.deferred_quotes.len();
+        let saved_dq_checked: Vec<bool> = self.deferred_quotes.iter().map(|q| q.checked).collect();
+        let saved_pending_arity = self.pending_arity.clone();
+        let saved_bind_tys_len = self.bind_tys.len();
+        let saved_quote_arities = self.quote_arities.clone();
+        let saved_instantiated_quotes = self.instantiated_quotes.clone();
+        let saved_stacks_len = self.stacks.len();
+        let saved_ambient = self.ambient.replace(dq.effect);
+        let saved_locals = std::mem::replace(&mut self.locals, dq.locals);
 
-    /// Run the quotation on its own spine so two quotations that share an
-    /// ascribed input do not extend one stack.
-    fn check_pending(&mut self, index: usize) -> Result<(), Diagnostic> {
-        if self.pending_quotes[index].checked {
-            return Ok(());
-        }
-        self.pending_quotes[index].checked = true;
-        let terms = self.pending_quotes[index].terms.clone();
-        let input = self.pending_quotes[index].input;
-        let output = self.pending_quotes[index].output;
-        let effect = self.pending_quotes[index].effect;
-        let locals = self.pending_quotes[index].locals.clone();
-        let span = self.pending_quotes[index].span;
-        let private_in = self.copy_spine(input);
-        let saved_locals = std::mem::replace(&mut self.locals, locals);
-        let saved_ambient = self.ambient.replace(effect);
+        self.recording = true;
+        self.saw_quote_skolem_fail = false;
+        self.deferred_quotes[index].checked = true;
         self.locals.push(HashMap::new());
-        let checked = self.check_terms(&terms, private_in);
+        let checked = self.check_terms(&dq.terms, dq.input).and_then(|got| {
+            self.unify_stack(got, dq.output)
+                .map_err(|message| self.error(dq.span, message))
+        });
         self.locals.pop();
-        self.ambient = saved_ambient;
         self.locals = saved_locals;
-        let got = checked?;
-        self.unify_stack(private_in, input)
-            .map_err(|message| self.error(span, message))?;
-        self.unify_stack(got, output)
-            .map_err(|message| self.error(span, message))?;
-        Ok(())
+        self.ambient = saved_ambient;
+
+        let saw_skolem = self.saw_quote_skolem_fail;
+        let has_unsettled_inner = self.deferred_quotes[saved_dq_len..]
+            .iter()
+            .any(|q| !q.checked);
+
+        let should_rollback = match &checked {
+            Ok(()) => allow_redefer && has_unsettled_inner,
+            Err(diag) => {
+                allow_redefer && (diag.code == Error::OccursCheck.code() || saw_skolem)
+            }
+        };
+
+        if should_rollback {
+            self.undo(trail_mark);
+            self.recording = saved_recording;
+            self.saw_quote_skolem_fail = saved_skolem_fail;
+            self.sites.truncate(saved_sites_len);
+            self.deferred.truncate(saved_deferred_len);
+            self.deferred_fields = saved_deferred_fields;
+            self.deferred_quotes.truncate(saved_dq_len);
+            for (i, flag) in saved_dq_checked.into_iter().enumerate() {
+                self.deferred_quotes[i].checked = flag;
+            }
+            self.pending_arity = saved_pending_arity;
+            self.bind_tys.truncate(saved_bind_tys_len);
+            self.quote_arities = saved_quote_arities;
+            self.instantiated_quotes = saved_instantiated_quotes;
+            self.refinements.retain(|k, _| (*k as usize) < saved_stacks_len);
+            return Ok(false);
+        }
+
+        if !saved_recording {
+            self.trail.truncate(trail_mark);
+        }
+        self.recording = saved_recording;
+        self.saw_quote_skolem_fail = saved_skolem_fail || saw_skolem;
+        checked?;
+        Ok(true)
     }
 
-    /// Cons cells on a fresh tail. The types stay, and a rigid signature tail
-    /// does not. `if` ascribes this so a branch sees `Post` and the two
-    /// branches still meet in the scheme.
-    fn open_spine(&mut self, stack: StackId) -> StackId {
-        let mut items = Vec::new();
-        let mut current = self.find_stack(stack);
+    pub(super) fn settle_deferred_quotes(&mut self) -> Result<(), Diagnostic> {
         loop {
+            let mut progressed = false;
+            let len = self.deferred_quotes.len();
+            for index in 0..len {
+                if self.deferred_quotes[index].checked {
+                    continue;
+                }
+                let input = self.find_stack(self.deferred_quotes[index].input);
+                if matches!(
+                    self.stacks[input.0 as usize],
+                    StackNode::Var | StackNode::Template
+                ) {
+                    continue;
+                }
+                if self.try_check_deferred_quote(index, true)? {
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(super) fn finish_deferred_quotes(&mut self) -> Result<(), Diagnostic> {
+        self.settle_deferred_quotes()?;
+        loop {
+            let Some(index) = self.deferred_quotes.iter().position(|dq| !dq.checked) else {
+                return Ok(());
+            };
+            self.try_check_deferred_quote(index, false)?;
+            self.settle_deferred_quotes()?;
+        }
+    }
+
+    /// Infer a quotation's polymorphic type without emitting hover sites or
+    /// typeclass/arity obligations (used during lowering).
+    pub(super) fn infer_quote_ty(
+        &mut self,
+        span: Span,
+        terms: &[Term],
+        outer_stack: StackId,
+    ) -> Result<TyId, Diagnostic> {
+        let saved_sites = self.recording_sites;
+        let saved_deferred_len = self.deferred.len();
+        let saved_dq_len = self.deferred_quotes.len();
+        self.recording_sites = false;
+        let result = self.check_quote(span, terms, outer_stack);
+        self.deferred.truncate(saved_deferred_len);
+        self.deferred_quotes.truncate(saved_dq_len);
+        self.recording_sites = saved_sites;
+        result
+    }
+
+    /// Free `StackNode::Var`s in `(start, end)` that are not referenced by the
+    /// enclosing environment (`outer_stack`, `locals`, `enclosing_stacks`).
+    fn free_quote_tails(
+        &self,
+        start: StackId,
+        end: StackId,
+        outer_stack: StackId,
+    ) -> Vec<StackId> {
+        let mut env = HashSet::new();
+        let mut seen = Seen::default();
+        self.collect_free_stack_vars_stack(outer_stack, &mut seen, &mut env);
+        for stack in &self.enclosing_stacks {
+            self.collect_free_stack_vars_stack(*stack, &mut seen, &mut env);
+        }
+        for frame in &self.locals {
+            for scheme in frame.values() {
+                self.collect_free_stack_vars_stack(scheme.input, &mut seen, &mut env);
+                self.collect_free_stack_vars_stack(scheme.output, &mut seen, &mut env);
+            }
+        }
+        let mut found = Vec::new();
+        let mut qseen = Seen::default();
+        self.collect_free_stack_vars_stack_ordered(start, &mut qseen, &mut found);
+        self.collect_free_stack_vars_stack_ordered(end, &mut qseen, &mut found);
+        found.into_iter().filter(|id| !env.contains(id)).collect()
+    }
+
+    fn collect_free_stack_vars_stack(
+        &self,
+        stack: StackId,
+        seen: &mut Seen,
+        out: &mut HashSet<StackId>,
+    ) {
+        let stack = self.find_stack(stack);
+        if !seen.stack.insert(stack) {
+            return;
+        }
+        match self.stacks[stack.0 as usize].clone() {
+            StackNode::Var => {
+                out.insert(stack);
+            }
+            StackNode::Cons(rest, ty) => {
+                self.collect_free_stack_vars_stack(rest, seen, out);
+                self.collect_free_stack_vars_ty(ty, seen, out);
+            }
+            StackNode::Link(next) => self.collect_free_stack_vars_stack(next, seen, out),
+            StackNode::Empty | StackNode::Template | StackNode::Rigid { .. } => {}
+        }
+    }
+
+    fn collect_free_stack_vars_ty(
+        &self,
+        ty: TyId,
+        seen: &mut Seen,
+        out: &mut HashSet<StackId>,
+    ) {
+        let ty = self.find_ty(ty);
+        if !seen.ty.insert(ty) {
+            return;
+        }
+        match self.tys[ty.0 as usize].clone() {
+            TyNode::Ctor(_, args) => {
+                for arg in args {
+                    self.collect_free_stack_vars_ty(arg, seen, out);
+                }
+            }
+            TyNode::App(head, args) => {
+                self.collect_free_stack_vars_ty(head, seen, out);
+                for arg in args {
+                    self.collect_free_stack_vars_ty(arg, seen, out);
+                }
+            }
+            TyNode::Fun {
+                quant,
+                input,
+                output,
+                ..
+            } => {
+                let bound: HashSet<StackId> = quant.into_iter().map(|s| self.find_stack(s)).collect();
+                let mut inner = HashSet::new();
+                let mut inner_seen = Seen::default();
+                self.collect_free_stack_vars_stack(input, &mut inner_seen, &mut inner);
+                self.collect_free_stack_vars_stack(output, &mut inner_seen, &mut inner);
+                for id in inner {
+                    if !bound.contains(&id) {
+                        out.insert(id);
+                    }
+                }
+            }
+            TyNode::Alias { args, body, .. } => {
+                for arg in args {
+                    self.collect_free_stack_vars_ty(arg, seen, out);
+                }
+                self.collect_free_stack_vars_ty(body, seen, out);
+            }
+            TyNode::Link(next) => self.collect_free_stack_vars_ty(next, seen, out),
+            TyNode::Var | TyNode::Rigid(_) | TyNode::Template => {}
+        }
+    }
+
+    fn collect_free_stack_vars_stack_ordered(
+        &self,
+        stack: StackId,
+        seen: &mut Seen,
+        out: &mut Vec<StackId>,
+    ) {
+        let stack = self.find_stack(stack);
+        if !seen.stack.insert(stack) {
+            return;
+        }
+        match self.stacks[stack.0 as usize].clone() {
+            StackNode::Var => {
+                if !out.contains(&stack) {
+                    out.push(stack);
+                }
+            }
+            StackNode::Cons(rest, ty) => {
+                self.collect_free_stack_vars_stack_ordered(rest, seen, out);
+                self.collect_free_stack_vars_ty_ordered(ty, seen, out);
+            }
+            StackNode::Link(next) => self.collect_free_stack_vars_stack_ordered(next, seen, out),
+            StackNode::Empty | StackNode::Template | StackNode::Rigid { .. } => {}
+        }
+    }
+
+    fn collect_free_stack_vars_ty_ordered(
+        &self,
+        ty: TyId,
+        seen: &mut Seen,
+        out: &mut Vec<StackId>,
+    ) {
+        let ty = self.find_ty(ty);
+        if !seen.ty.insert(ty) {
+            return;
+        }
+        match self.tys[ty.0 as usize].clone() {
+            TyNode::Ctor(_, args) => {
+                for arg in args {
+                    self.collect_free_stack_vars_ty_ordered(arg, seen, out);
+                }
+            }
+            TyNode::App(head, args) => {
+                self.collect_free_stack_vars_ty_ordered(head, seen, out);
+                for arg in args {
+                    self.collect_free_stack_vars_ty_ordered(arg, seen, out);
+                }
+            }
+            TyNode::Fun {
+                quant,
+                input,
+                output,
+                ..
+            } => {
+                let bound: HashSet<StackId> = quant.into_iter().map(|s| self.find_stack(s)).collect();
+                let mut inner = Vec::new();
+                let mut inner_seen = Seen::default();
+                self.collect_free_stack_vars_stack_ordered(input, &mut inner_seen, &mut inner);
+                self.collect_free_stack_vars_stack_ordered(output, &mut inner_seen, &mut inner);
+                for id in inner {
+                    if !bound.contains(&id) && !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+            TyNode::Alias { args, body, .. } => {
+                for arg in args {
+                    self.collect_free_stack_vars_ty_ordered(arg, seen, out);
+                }
+                self.collect_free_stack_vars_ty_ordered(body, seen, out);
+            }
+            TyNode::Link(next) => self.collect_free_stack_vars_ty_ordered(next, seen, out),
+            TyNode::Var | TyNode::Rigid(_) | TyNode::Template => {}
+        }
+    }
+
+    fn ty_mentions_any_stack(&self, ty: TyId, targets: &[StackId]) -> bool {
+        let mut vars = HashSet::new();
+        self.collect_free_stack_vars_ty(ty, &mut Seen::default(), &mut vars);
+        targets
+            .iter()
+            .any(|target| vars.contains(&self.find_stack(*target)))
+    }
+
+    /// Generalize any newly returned `Fun` slots whose stack tail variables do
+    /// not escape into the rest of the stack or enclosing scope (e.g. `cons`).
+    pub(super) fn generalize_output_funs(
+        &mut self,
+        output: StackId,
+        own_count: usize,
+        arity_start: usize,
+    ) {
+        if own_count == 0 {
+            return;
+        }
+        let mut cells = Vec::with_capacity(own_count);
+        let mut current = self.find_stack(output);
+        for _ in 0..own_count {
             match self.stacks[current.0 as usize].clone() {
                 StackNode::Cons(rest, ty) => {
-                    items.push(ty);
+                    cells.push((current, rest, ty));
                     current = self.find_stack(rest);
                 }
                 _ => break,
             }
         }
-        items.reverse();
-        let mut acc = self.stack_var();
-        for ty in items {
-            acc = self.stack_cons(acc, ty);
-        }
-        acc
-    }
-
-    /// Cons cells above a private tail. A rigid or empty tail is shared, so
-    /// reading below the signature is still stack underflow. A variable tail
-    /// is fresh: the body must not link a tail another quotation still uses.
-    fn copy_spine(&mut self, stack: StackId) -> StackId {
-        let mut items = Vec::new();
-        let mut current = self.find_stack(stack);
-        let tail = loop {
-            match self.stacks[current.0 as usize].clone() {
-                StackNode::Cons(rest, ty) => {
-                    items.push(ty);
-                    current = self.find_stack(rest);
-                }
-                StackNode::Var | StackNode::Template => break self.stack_var(),
-                _ => break current,
+        let below = current;
+        for (cell_id, rest, ty) in cells {
+            let exposed = self.expose(ty);
+            let TyNode::Fun {
+                quant,
+                strict,
+                input,
+                output: fun_out,
+                effect,
+            } = self.tys[exposed.0 as usize].clone()
+            else {
+                continue;
+            };
+            let mut env = HashSet::new();
+            let mut seen = Seen::default();
+            self.collect_free_stack_vars_stack(below, &mut seen, &mut env);
+            for stack in &self.enclosing_stacks {
+                self.collect_free_stack_vars_stack(*stack, &mut seen, &mut env);
             }
-        };
-        items.reverse();
-        let mut acc = tail;
-        for ty in items {
-            acc = self.stack_cons(acc, ty);
+            for frame in &self.locals {
+                for scheme in frame.values() {
+                    self.collect_free_stack_vars_stack(scheme.input, &mut seen, &mut env);
+                    self.collect_free_stack_vars_stack(scheme.output, &mut seen, &mut env);
+                }
+            }
+            let bound: HashSet<StackId> = quant.iter().map(|s| self.find_stack(*s)).collect();
+            let mut found = Vec::new();
+            let mut fseen = Seen::default();
+            self.collect_free_stack_vars_stack_ordered(input, &mut fseen, &mut found);
+            self.collect_free_stack_vars_stack_ordered(fun_out, &mut fseen, &mut found);
+            let extra: Vec<StackId> = found
+                .into_iter()
+                .filter(|id| !bound.contains(id) && !env.contains(id))
+                .collect();
+            if extra.is_empty() {
+                continue;
+            }
+            let mut new_quant = quant;
+            new_quant.extend(extra.iter().copied());
+            let gen_fun = self.ty_fun_strict(new_quant.clone(), strict, input, fun_out, effect);
+            if self.recording {
+                self.trail.push(Edit::Stack(
+                    cell_id.0,
+                    self.stacks[cell_id.0 as usize].clone(),
+                ));
+            }
+            self.stacks[cell_id.0 as usize] = StackNode::Cons(rest, gen_fun);
+            if self.recording_sites && self.pending_arity.len() > arity_start {
+                let mut owned = Vec::new();
+                for index in arity_start..self.pending_arity.len() {
+                    if self.pending_arity[index].owner.is_none() {
+                        let entry_fun = self.pending_arity[index].fun;
+                        let entry_span = self.pending_arity[index].span;
+                        if self.ty_mentions_any_stack(entry_fun, &new_quant) {
+                            self.pending_arity[index].owner = Some(gen_fun);
+                            owned.push((entry_fun, entry_span));
+                        }
+                    }
+                }
+                if !owned.is_empty() {
+                    self.quote_arities.insert(gen_fun, owned);
+                }
+            }
         }
-        acc
     }
 
     fn top_slot(&self, stack: StackId) -> Option<(StackId, TyId)> {
@@ -2187,76 +2682,6 @@ impl Checker {
             StackNode::Cons(rest, ty) => Some((rest, ty)),
             _ => None,
         }
-    }
-
-    /// Drop `n` cons cells. `None` when the spine is still open.
-    fn drop_cons(&self, mut stack: StackId, n: usize) -> Option<StackId> {
-        for _ in 0..n {
-            let id = self.find_stack(stack);
-            match self.stacks[id.0 as usize] {
-                StackNode::Cons(rest, _) => stack = rest,
-                _ => return None,
-            }
-        }
-        Some(stack)
-    }
-
-    /// Check a quotation that a combinator is about to run.
-    /// `input` ascribes the stack under it first. `None` leaves the body to
-    /// decide the input. `if` ascribes the stack under the `Bool` when that
-    /// stack is already built, so `name>>` sees a nominal field. An open
-    /// tail stays `None`, and the branch still decides.
-    fn run_quote(&mut self, func: TyId, input: Option<StackId>) -> Result<(), Diagnostic> {
-        let func = self.expose(func);
-        let Some(index) = self
-            .pending_quotes
-            .iter()
-            .position(|quote| quote.fun == func && !quote.checked)
-        else {
-            return Ok(());
-        };
-        if let Some(input) = input {
-            let span = self.pending_quotes[index].span;
-            let quote_input = self.pending_quotes[index].input;
-            self.unify_stack(quote_input, input)
-                .map_err(|message| self.error(span, message))?;
-        }
-        self.check_pending(index)
-    }
-
-    /// `call` and `keep` run the quotation on the stack under it. `dip` hides
-    /// the values between that stack and the quotation. `if` checks both
-    /// branches on the stack under the `Bool` before the scheme unifies them.
-    fn force_running(&mut self, name: &str, stack: StackId) -> Result<(), Diagnostic> {
-        let Some(word) = builtin::word(name) else {
-            return Ok(());
-        };
-        match word.lowering {
-            builtin::Lowering::Call | builtin::Lowering::Keep { .. } => {
-                if let Some((under, func)) = self.top_slot(stack) {
-                    self.run_quote(func, Some(under))?;
-                }
-            }
-            builtin::Lowering::Dip { under } => {
-                if let Some((below, func)) = self.top_slot(stack) {
-                    let input = self.drop_cons(below, under as usize);
-                    self.run_quote(func, input)?;
-                }
-            }
-            builtin::Lowering::If => {
-                if let Some((below_else, else_q)) = self.top_slot(stack) {
-                    if let Some((below_then, then_q)) = self.top_slot(below_else) {
-                        let input = self
-                            .drop_cons(below_then, 1)
-                            .map(|stack| self.open_spine(stack));
-                        self.run_quote(then_q, input)?;
-                        self.run_quote(else_q, input)?;
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
     }
 
     /// Pop one stack slot. An open tail becomes one fresh value over a fresh tail.
@@ -2268,6 +2693,12 @@ impl Checker {
                 let ty = self.ty_var();
                 let tail = self.stack_var();
                 let cons = self.stack_cons(tail, ty);
+                if self.recording {
+                    self.trail.push(Edit::Stack(
+                        stack.0,
+                        self.stacks[stack.0 as usize].clone(),
+                    ));
+                }
                 self.stacks[stack.0 as usize] = StackNode::Link(cons);
                 Ok((tail, ty))
             }
@@ -2312,147 +2743,51 @@ impl Checker {
         name: &str,
         stack: StackId,
     ) -> Result<StackId, Diagnostic> {
-        let shadows_call = self
+        let shadows_word = self
             .locals
             .iter()
             .rev()
             .any(|scope| scope.contains_key(name));
-        let stack = if name == "call" && !shadows_call {
-            self.instantiate_callable(stack)
+        let called_fun = if name == "call" && !shadows_word {
+            self.top_slot(stack).map(|(_, ty)| ty)
         } else {
-            stack
+            None
         };
-        self.force_running(name, stack)?;
         let Some(scheme) = self.lookup(name) else {
             return Err(self.error(span, Error::UndefinedWord(name.to_string())));
         };
+        let arity_start = self.pending_arity.len();
         let (input, output, effect, constraints) = self.instantiate_scheme(&scheme, false);
+        let own_out = self.own_len(output);
+
         let aligned = self.align_refine(input, stack);
-        self.unify_stack(stack, input)
+        self.unify_stack_ltr(stack, input)
             .map_err(|message| self.error(span, message))?;
+        self.settle_ready_fields()?;
+        self.settle_deferred_quotes()?;
+        self.settle_ready_fields()?;
+        self.generalize_output_funs(output, own_out, arity_start);
         self.paint_refine(output, &aligned);
         self.join_effect(effect, span)?;
-        self.solve_or_defer(&constraints, span)?;
-        if name == "call" && !self.arity_ready(input) {
-            self.pending_arity.push((input, span));
+        if self.recording_sites {
+            self.solve_or_defer(&constraints, span)?;
         }
-        // `[ dup ] [ drop ] bi` ascribes one result to each quotation. The
-        // bodies disagree with that shape. Report it before the two results
-        // are matched with the signature, or the mismatch hides the occurs check.
-        self.settle_ascribed(stack)?;
+        if name == "call" && !shadows_word && self.recording_sites {
+            let target_fun = called_fun
+                .filter(|fun| self.fun_arity(*fun).is_some())
+                .or_else(|| self.top_slot(input).map(|(_, ty)| ty));
+            if let Some(fun) = target_fun {
+                if !self.quotation_ready(fun) {
+                    self.pending_arity.push(PendingArity {
+                        fun,
+                        span,
+                        owner: None,
+                    });
+                }
+            }
+        }
         self.pending_here = Some((input, output, effect));
         Ok(output)
-    }
-
-    /// Give each call a fresh instantiation of the quotation's implicit stack
-    /// tails. The function value beneath a duplicated quotation keeps its
-    /// polymorphic type; only the consumed copy is specialized to this stack.
-    fn instantiate_callable(&mut self, stack: StackId) -> StackId {
-        let Some((under, func)) = self.top_slot(stack) else {
-            return stack;
-        };
-        let original = self.expose(func);
-        if !matches!(self.tys[original.0 as usize], TyNode::Fun(_, _, _)) {
-            return stack;
-        }
-
-        let mut poly_tails = Vec::new();
-        self.collect_poly_tails_ty(
-            original,
-            &mut HashSet::new(),
-            &mut HashSet::new(),
-            &mut poly_tails,
-        );
-        if poly_tails.is_empty() {
-            return stack;
-        }
-        let mut subst = Subst::default();
-        for tail in poly_tails {
-            subst.stack.insert(tail, self.stack_var());
-        }
-        let instantiated = self.copy_ty(original, &subst, &mut Memo::default());
-        let instantiated = self.expose(instantiated);
-        if let TyNode::Fun(input, output, effect) = self.tys[instantiated.0 as usize].clone() {
-            if let Some(index) = self
-                .pending_quotes
-                .iter()
-                .position(|quote| self.expose(quote.fun) == original && !quote.checked)
-            {
-                let (span, terms, locals) = {
-                    let quote = &mut self.pending_quotes[index];
-                    quote.checked = true;
-                    (quote.span, quote.terms.clone(), quote.locals.clone())
-                };
-                self.pending_quotes.push(PendingQuote {
-                    span,
-                    fun: instantiated,
-                    terms,
-                    input,
-                    output,
-                    effect,
-                    locals,
-                    checked: false,
-                });
-            }
-        }
-        self.stack_cons(under, instantiated)
-    }
-
-    fn collect_poly_tails_ty(
-        &self,
-        ty: TyId,
-        seen_tys: &mut HashSet<TyId>,
-        seen_stacks: &mut HashSet<StackId>,
-        found: &mut Vec<StackId>,
-    ) {
-        let ty = self.expose(ty);
-        if !seen_tys.insert(ty) {
-            return;
-        }
-        match self.tys[ty.0 as usize].clone() {
-            TyNode::Ctor(_, args) | TyNode::App(_, args) => {
-                for arg in args {
-                    self.collect_poly_tails_ty(arg, seen_tys, seen_stacks, found);
-                }
-                if let TyNode::App(head, _) = self.tys[ty.0 as usize].clone() {
-                    self.collect_poly_tails_ty(head, seen_tys, seen_stacks, found);
-                }
-            }
-            TyNode::Fun(input, output, _) => {
-                self.collect_poly_tails_stack(input, seen_tys, seen_stacks, found);
-                self.collect_poly_tails_stack(output, seen_tys, seen_stacks, found);
-            }
-            TyNode::Alias { args, body, .. } => {
-                for arg in args {
-                    self.collect_poly_tails_ty(arg, seen_tys, seen_stacks, found);
-                }
-                self.collect_poly_tails_ty(body, seen_tys, seen_stacks, found);
-            }
-            TyNode::Var | TyNode::Rigid(_) | TyNode::Template | TyNode::Link(_) => {}
-        }
-    }
-
-    fn collect_poly_tails_stack(
-        &self,
-        stack: StackId,
-        seen_tys: &mut HashSet<TyId>,
-        seen_stacks: &mut HashSet<StackId>,
-        found: &mut Vec<StackId>,
-    ) {
-        let stack = self.find_stack(stack);
-        if !seen_stacks.insert(stack) {
-            return;
-        }
-        match self.stacks[stack.0 as usize].clone() {
-            StackNode::Var | StackNode::Template if self.poly_stack.contains(&stack) => {
-                found.push(stack);
-            }
-            StackNode::Cons(rest, ty) => {
-                self.collect_poly_tails_stack(rest, seen_tys, seen_stacks, found);
-                self.collect_poly_tails_ty(ty, seen_tys, seen_stacks, found);
-            }
-            _ => {}
-        }
     }
 
     /// Scheme input variables that are one narrowed value. Two slots that share
@@ -2520,72 +2855,38 @@ impl Checker {
         self.refinements.get(&id.0).cloned()
     }
 
-    /// Quotations this word just ascribed. An input that is still a naked
-    /// variable was not ascribed: the signature may do that later.
-    fn settle_ascribed(&mut self, stack: StackId) -> Result<(), Diagnostic> {
-        for fun in self.ascribed_on(stack) {
-            let Some(index) = self
-                .pending_quotes
-                .iter()
-                .position(|quote| quote.fun == fun && !quote.checked)
-            else {
-                continue;
-            };
-            self.check_pending(index)?;
-        }
-        Ok(())
-    }
-
-    fn ascribed_on(&self, stack: StackId) -> Vec<TyId> {
-        let mut found = Vec::new();
-        let mut current = stack;
-        for _ in 0..64 {
-            let id = self.find_stack(current);
-            match self.stacks[id.0 as usize].clone() {
+    /// Split a stack into its canonical bottom tail and cons items (bottom to top),
+    /// following all union-find links.
+    pub(super) fn split_stack(&self, stack: StackId) -> (StackId, Vec<TyId>) {
+        let mut items = Vec::new();
+        let mut current = self.find_stack(stack);
+        loop {
+            match &self.stacks[current.0 as usize] {
                 StackNode::Cons(rest, ty) => {
-                    let fun = self.expose(ty);
-                    if self.ascribed_quote(fun) {
-                        found.push(fun);
-                    }
-                    current = rest;
+                    items.push(*ty);
+                    current = self.find_stack(*rest);
                 }
-                _ => break,
+                _ => {
+                    items.reverse();
+                    return (current, items);
+                }
             }
         }
-        found
     }
 
-    fn ascribed_quote(&self, fun: TyId) -> bool {
-        let Some(quote) = self
-            .pending_quotes
-            .iter()
-            .find(|quote| quote.fun == fun && !quote.checked)
-        else {
-            return false;
+    /// Canonical `(in_tail, in_items, out_tail, out_items)` of a function type.
+    pub(super) fn fun_parts(&self, ty: TyId) -> Option<(StackId, Vec<TyId>, StackId, Vec<TyId>)> {
+        let ty = self.expose(ty);
+        let TyNode::Fun { input, output, .. } = self.tys[ty.0 as usize].clone() else {
+            return None;
         };
-        self.stack_shaped(quote.input) || self.stack_shaped(quote.output)
-    }
-
-    fn stack_shaped(&self, stack: StackId) -> bool {
-        let id = self.find_stack(stack);
-        !matches!(
-            self.stacks[id.0 as usize],
-            StackNode::Var | StackNode::Template
-        )
+        let (in_tail, in_items) = self.split_stack(input);
+        let (out_tail, out_items) = self.split_stack(output);
+        Some((in_tail, in_items, out_tail, out_items))
     }
 
     /// `call` needs a finite prefix whose elements are solved types.
-    /// A function of two naked, distinct tails is not that prefix.
-    /// An element that is still a variable waits until [`finish_arity`].
-    fn arity_ready(&self, call_input: StackId) -> bool {
-        let id = self.find_stack(call_input);
-        let StackNode::Cons(_, ty) = self.stacks[id.0 as usize].clone() else {
-            return false;
-        };
-        self.quotation_ready(ty)
-    }
-
-    /// The function's own conses, not a tail that was later linked to the caller's stack.
+    /// A function of two distinct tails has unknown arity.
     fn quotation_ready(&self, ty: TyId) -> bool {
         let Some(items) = self.fun_input_items(ty) else {
             return false;
@@ -2594,39 +2895,23 @@ impl Checker {
     }
 
     fn fun_input_items(&self, ty: TyId) -> Option<Vec<TyId>> {
-        if self.fun_arity(ty).is_none() {
+        let (in_tail, in_items, out_tail, _) = self.fun_parts(ty)?;
+        if in_tail != out_tail {
             return None;
         }
-        let ty = self.expose(ty);
-        let TyNode::Fun(input, _, _) = self.tys[ty.0 as usize].clone() else {
-            return None;
-        };
-        Some(self.spine_prefix(input))
-    }
-
-    /// Cons cells from the first node of the spine. A link in the tail stops the walk.
-    fn spine_prefix(&self, stack: StackId) -> Vec<TyId> {
-        let mut items = Vec::new();
-        let mut current = self.find_stack(stack);
-        loop {
-            match &self.stacks[current.0 as usize] {
-                StackNode::Cons(rest, ty) => {
-                    items.push(*ty);
-                    current = *rest;
-                }
-                _ => {
-                    items.reverse();
-                    return items;
-                }
-            }
-        }
+        Some(in_items)
     }
 
     fn finish_arity(&mut self) -> Result<(), Diagnostic> {
         let pending = std::mem::take(&mut self.pending_arity);
-        for (input, span) in pending {
-            if !self.arity_ready(input) {
-                return Err(self.error(span, Error::QuotationArityUnknown));
+        for entry in pending {
+            if let Some(owner) = entry.owner {
+                if self.instantiated_quotes.contains(&owner) {
+                    continue;
+                }
+            }
+            if !self.quotation_ready(entry.fun) {
+                return Err(self.error(entry.span, Error::QuotationArityUnknown));
             }
         }
         Ok(())
@@ -2713,6 +2998,8 @@ impl Checker {
 
     /// `name>>` reads one field. A narrowed value reads that constructor.
     /// A field on every constructor, with one type, needs no match.
+    /// When the base type is still an open variable (e.g. inside a quotation),
+    /// the lookup is deferred until unification resolves the nominal type.
     fn project_field(
         &mut self,
         span: Span,
@@ -2721,8 +3008,22 @@ impl Checker {
     ) -> Result<StackId, Diagnostic> {
         let ctor = self.refinement_of(stack);
         let (rest, base_ty) = self.pop_slot(stack, span)?;
-        let Some(field_ty) = self.product_field(base_ty, name, span, ctor.as_deref())? else {
-            return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
+        let exposed = self.expose(base_ty);
+        let field_ty = if matches!(self.tys[exposed.0 as usize], TyNode::Var | TyNode::Template) {
+            let field_ty = self.ty_var();
+            self.deferred_fields.push(DeferredField {
+                span,
+                base: base_ty,
+                name: name.to_string(),
+                field: field_ty,
+                ctor,
+            });
+            field_ty
+        } else {
+            let Some(field_ty) = self.product_field(base_ty, name, span, ctor.as_deref())? else {
+                return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
+            };
+            field_ty
         };
         let output = self.stack_cons(rest, field_ty);
         let effect = match self.ambient {
@@ -2731,6 +3032,54 @@ impl Checker {
         };
         self.pending_here = Some((stack, output, effect));
         Ok(output)
+    }
+
+    /// Resolve any deferred field constraints whose base type is already known,
+    /// leaving still-open variables queued until later unification.
+    pub(super) fn settle_ready_fields(&mut self) -> Result<(), Diagnostic> {
+        loop {
+            let pending = std::mem::take(&mut self.deferred_fields);
+            let mut rest = Vec::new();
+            let mut progressed = false;
+            for item in pending {
+                let exposed = self.expose(item.base);
+                if matches!(self.tys[exposed.0 as usize], TyNode::Var | TyNode::Template) {
+                    rest.push(item);
+                    continue;
+                }
+                let Some(field_ty) = self.product_field(
+                    item.base,
+                    &item.name,
+                    item.span,
+                    item.ctor.as_deref(),
+                )?
+                else {
+                    return Err(self.error(
+                        item.span,
+                        Error::ExpectedDataType(self.show_ty(item.base)),
+                    ));
+                };
+                self.unify_ty(item.field, field_ty)
+                    .map_err(|message| self.error(item.span, message))?;
+                progressed = true;
+            }
+            self.deferred_fields = rest;
+            if !progressed {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(super) fn finish_deferred_fields(&mut self) -> Result<(), Diagnostic> {
+        self.settle_ready_fields()?;
+        let remaining = std::mem::take(&mut self.deferred_fields);
+        if let Some(first) = remaining.into_iter().next() {
+            return Err(self.error(
+                first.span,
+                Error::ExpectedDataType(self.show_ty(first.base)),
+            ));
+        }
+        Ok(())
     }
 
     /// Field `name`, or `None` when `ty` is not a data type.
@@ -2831,11 +3180,22 @@ impl Checker {
         let (under, value_ty) = self.pop_slot(stack, span)?;
         let ctor = self.refinement_of(under);
         let (rest, base_ty) = self.pop_slot(under, span)?;
-        let Some(field_ty) = self.product_field(base_ty, name, span, ctor.as_deref())? else {
-            return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
-        };
-        self.unify_ty(value_ty, field_ty)
-            .map_err(|message| self.error(span, message))?;
+        let exposed = self.expose(base_ty);
+        if matches!(self.tys[exposed.0 as usize], TyNode::Var | TyNode::Template) {
+            self.deferred_fields.push(DeferredField {
+                span,
+                base: base_ty,
+                name: name.to_string(),
+                field: value_ty,
+                ctor: ctor.clone(),
+            });
+        } else {
+            let Some(field_ty) = self.product_field(base_ty, name, span, ctor.as_deref())? else {
+                return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
+            };
+            self.unify_ty(value_ty, field_ty)
+                .map_err(|message| self.error(span, message))?;
+        }
         let output = self.stack_cons(rest, base_ty);
         if let Some(ctor) = ctor {
             self.note_refine(output, &ctor);
@@ -2902,8 +3262,12 @@ impl Checker {
         let mut elem_ty = None;
         for (ty, span) in slots {
             if let Some(prev) = elem_ty {
-                self.unify_ty(ty, prev)
-                    .map_err(|message| self.error(span, message))?;
+                if let Some(joined) = self
+                    .unify_ty_join(ty, prev)
+                    .map_err(|message| self.error(span, message))?
+                {
+                    elem_ty = Some(joined);
+                }
             } else {
                 elem_ty = Some(ty);
             }
@@ -2926,6 +3290,28 @@ impl Checker {
         scheme: &SemScheme,
         skolemize: bool,
     ) -> (StackId, StackId, EffectId, Vec<SemConstraint>) {
+        let (in_pol, out_pol) = if skolemize {
+            (Polarity::Neg, Polarity::Pos)
+        } else {
+            (Polarity::Pos, Polarity::Neg)
+        };
+        self.instantiate_scheme_pol(scheme, skolemize, in_pol, out_pol)
+    }
+
+    pub(super) fn instantiate_scheme_neutral(
+        &mut self,
+        scheme: &SemScheme,
+    ) -> (StackId, StackId, EffectId, Vec<SemConstraint>) {
+        self.instantiate_scheme_pol(scheme, false, Polarity::Neutral, Polarity::Neutral)
+    }
+
+    fn instantiate_scheme_pol(
+        &mut self,
+        scheme: &SemScheme,
+        skolemize: bool,
+        in_pol: Polarity,
+        out_pol: Polarity,
+    ) -> (StackId, StackId, EffectId, Vec<SemConstraint>) {
         let mut subst = Subst::default();
         for (name, id) in &scheme.tys {
             let fresh = if skolemize {
@@ -2944,9 +3330,6 @@ impl Checker {
             } else {
                 self.stack_var()
             };
-            if !tail.skolem {
-                self.poly_stack.insert(fresh);
-            }
             subst.stack.insert(tail.id, fresh);
         }
         let mut guarded = Vec::new();
@@ -2964,10 +3347,10 @@ impl Checker {
         if skolemize {
             self.guarded = guarded;
         }
-        let mut memo = Memo::default();
-        let input = self.copy_stack(scheme.input, &subst, &mut memo);
-        let output = self.copy_stack(scheme.output, &subst, &mut memo);
-        let effect = self.copy_effect(scheme.effect, &subst, &mut memo);
+        let input = self.copy_stack_pol(scheme.input, &subst, &mut Memo::default(), in_pol);
+        let output = self.copy_stack_pol(scheme.output, &subst, &mut Memo::default(), out_pol);
+        let effect = self.copy_effect(scheme.effect, &subst, &mut Memo::default());
+        let mut c_memo = Memo::default();
         let constraints = scheme
             .constraints
             .iter()
@@ -2976,7 +3359,7 @@ impl Checker {
                 args: constraint
                     .args
                     .iter()
-                    .map(|arg| self.copy_ty(*arg, &subst, &mut memo))
+                    .map(|arg| self.copy_ty(*arg, &subst, &mut c_memo))
                     .collect(),
             })
             .collect();
@@ -2984,6 +3367,10 @@ impl Checker {
     }
 
     fn copy_ty(&mut self, id: TyId, subst: &Subst, memo: &mut Memo) -> TyId {
+        self.copy_ty_pol(id, subst, memo, Polarity::Neutral)
+    }
+
+    fn copy_ty_pol(&mut self, id: TyId, subst: &Subst, memo: &mut Memo, pol: Polarity) -> TyId {
         let id = self.find_ty(id);
         if let Some(replaced) = subst.ty.get(&id) {
             return *replaced;
@@ -2998,13 +3385,13 @@ impl Checker {
                 fresh
             }
             TyNode::Var | TyNode::Rigid(_) => id,
-            TyNode::Link(next) => self.copy_ty(next, subst, memo),
+            TyNode::Link(next) => self.copy_ty_pol(next, subst, memo, pol),
             TyNode::Ctor(name, args) => {
                 let fresh = self.ty_var();
                 memo.ty.insert(id, fresh);
                 let args = args
                     .into_iter()
-                    .map(|arg| self.copy_ty(arg, subst, memo))
+                    .map(|arg| self.copy_ty_pol(arg, subst, memo, pol))
                     .collect();
                 self.tys[fresh.0 as usize] = TyNode::Ctor(name, args);
                 fresh
@@ -3012,21 +3399,48 @@ impl Checker {
             TyNode::App(head, args) => {
                 let fresh = self.ty_var();
                 memo.ty.insert(id, fresh);
-                let mut copied = self.copy_ty(head, subst, memo);
+                let mut copied = self.copy_ty_pol(head, subst, memo, pol);
                 for arg in args {
-                    let arg = self.copy_ty(arg, subst, memo);
+                    let arg = self.copy_ty_pol(arg, subst, memo, pol);
                     copied = self.type_app(copied, arg);
                 }
                 self.tys[fresh.0 as usize] = TyNode::Link(copied);
                 fresh
             }
-            TyNode::Fun(input, output, effect) => {
+            TyNode::Fun {
+                quant,
+                strict,
+                input,
+                output,
+                effect,
+            } => {
                 let fresh = self.ty_var();
                 memo.ty.insert(id, fresh);
-                let input = self.copy_stack(input, subst, memo);
-                let output = self.copy_stack(output, subst, memo);
-                let effect = self.copy_effect(effect, subst, memo);
-                self.tys[fresh.0 as usize] = TyNode::Fun(input, output, effect);
+                let mut inner_subst = subst.clone();
+                let mut new_quant = Vec::with_capacity(quant.len());
+                for q in &quant {
+                    let q_root = self.find_stack(*q);
+                    let var = self.stack_var();
+                    inner_subst.stack.insert(q_root, var);
+                    new_quant.push(var);
+                }
+                let mut in_memo = Memo::default();
+                let mut out_memo = Memo::default();
+                let input = self.copy_stack_pol(input, &inner_subst, &mut in_memo, pol.flip());
+                let output = self.copy_stack_pol(output, &inner_subst, &mut out_memo, pol);
+                let effect = self.copy_effect(effect, &inner_subst, &mut out_memo);
+                let new_strict = match pol {
+                    Polarity::Pos => !new_quant.is_empty(),
+                    Polarity::Neg => false,
+                    Polarity::Neutral => strict,
+                };
+                self.tys[fresh.0 as usize] = TyNode::Fun {
+                    quant: new_quant,
+                    strict: new_strict,
+                    input,
+                    output,
+                    effect,
+                };
                 fresh
             }
             TyNode::Alias { name, args, body } => {
@@ -3034,9 +3448,9 @@ impl Checker {
                 memo.ty.insert(id, fresh);
                 let args = args
                     .into_iter()
-                    .map(|arg| self.copy_ty(arg, subst, memo))
+                    .map(|arg| self.copy_ty_pol(arg, subst, memo, pol))
                     .collect();
-                let body = self.copy_ty(body, subst, memo);
+                let body = self.copy_ty_pol(body, subst, memo, pol);
                 self.tys[fresh.0 as usize] = TyNode::Alias { name, args, body };
                 fresh
             }
@@ -3070,6 +3484,16 @@ impl Checker {
     }
 
     fn copy_stack(&mut self, id: StackId, subst: &Subst, memo: &mut Memo) -> StackId {
+        self.copy_stack_pol(id, subst, memo, Polarity::Neutral)
+    }
+
+    fn copy_stack_pol(
+        &mut self,
+        id: StackId,
+        subst: &Subst,
+        memo: &mut Memo,
+        pol: Polarity,
+    ) -> StackId {
         let id = self.find_stack(id);
         if let Some(replaced) = subst.stack.get(&id) {
             return *replaced;
@@ -3084,12 +3508,12 @@ impl Checker {
                 fresh
             }
             StackNode::Var | StackNode::Rigid { .. } | StackNode::Empty => id,
-            StackNode::Link(next) => self.copy_stack(next, subst, memo),
+            StackNode::Link(next) => self.copy_stack_pol(next, subst, memo, pol),
             StackNode::Cons(rest, ty) => {
                 let fresh = self.stack_var();
                 memo.stack.insert(id, fresh);
-                let rest = self.copy_stack(rest, subst, memo);
-                let ty = self.copy_ty(ty, subst, memo);
+                let rest = self.copy_stack_pol(rest, subst, memo, pol);
+                let ty = self.copy_ty_pol(ty, subst, memo, pol);
                 self.stacks[fresh.0 as usize] = StackNode::Cons(rest, ty);
                 fresh
             }
@@ -3171,6 +3595,28 @@ impl Checker {
         let input = self.elab_stack(&effect.input, implicit, scope, span)?;
         let output = self.elab_stack(&effect.output, implicit, scope, span)?;
         Ok((input, output, row))
+    }
+
+    fn elab_fun_effect(
+        &mut self,
+        effect: &StackEffect,
+        scope: &mut Scope,
+        span: Span,
+    ) -> Result<(Vec<StackId>, StackId, StackId, EffectId), Diagnostic> {
+        let row = self.elab_effect_row(effect.effects.as_ref(), scope, span)?;
+        let mut quant = Vec::new();
+        let implicit = if matches!(effect.input.tail, StackTail::Implicit)
+            || matches!(effect.output.tail, StackTail::Implicit)
+        {
+            let id = self.push_stack(StackNode::Template);
+            quant.push(id);
+            Some(id)
+        } else {
+            None
+        };
+        let input = self.elab_stack(&effect.input, implicit, scope, span)?;
+        let output = self.elab_stack(&effect.output, implicit, scope, span)?;
+        Ok((quant, input, output, row))
     }
 
     /// Programs cannot write an effect row. A missing row is one open variable
@@ -3318,9 +3764,9 @@ impl Checker {
             Type::Fun(effect) => {
                 let saved = scope.nested;
                 scope.nested = true;
-                let (input, output, row) = self.elab_effect(effect, scope, span)?;
+                let (quant, input, output, row) = self.elab_fun_effect(effect, scope, span)?;
                 scope.nested = saved;
-                Ok((self.ty_fun(input, output, row), self.kind_type()))
+                Ok((self.ty_fun_quant(quant, input, output, row), self.kind_type()))
             }
         }
     }
@@ -3437,30 +3883,38 @@ impl Checker {
     }
 
     fn unify_ty(&mut self, have: TyId, need: TyId) -> Result<(), Error> {
+        self.unify_ty_join(have, need).map(|_| ())
+    }
+
+    /// Unify two types. Returns `Some(joined)` when two polymorphic `Fun`s
+    /// unify symmetrically into a more specific common `Fun` (e.g. `[ drop ]`
+    /// meeting `[ nip ]` in `if` or `< ... >`) so the caller can update its
+    /// slot without mutating any shared `dup` copy.
+    fn unify_ty_join(&mut self, have: TyId, need: TyId) -> Result<Option<TyId>, Error> {
         let have = self.find_ty(have);
         let need = self.find_ty(need);
         if have == need {
-            return Ok(());
+            return Ok(None);
         }
         match (
             self.tys[have.0 as usize].clone(),
             self.tys[need.0 as usize].clone(),
         ) {
-            (TyNode::Var, _) => self.bind_ty(have, need),
-            (_, TyNode::Var) => self.bind_ty(need, have),
+            (TyNode::Var, _) => self.bind_ty(have, need).map(|()| None),
+            (_, TyNode::Var) => self.bind_ty(need, have).map(|()| None),
             (TyNode::Alias { body, .. }, _) => {
                 let body = self.find_ty(body);
                 if body == have {
                     return Err(self.ty_mismatch(have, need));
                 }
-                self.unify_ty(body, need)
+                self.unify_ty_join(body, need)
             }
             (_, TyNode::Alias { body, .. }) => {
                 let body = self.find_ty(body);
                 if body == need {
                     return Err(self.ty_mismatch(have, need));
                 }
-                self.unify_ty(have, body)
+                self.unify_ty_join(have, body)
             }
             (TyNode::Ctor(name, args), TyNode::Ctor(need_name, need_args))
                 if name == need_name && args.len() == need_args.len() =>
@@ -3468,16 +3922,9 @@ impl Checker {
                 for (have_arg, need_arg) in args.into_iter().zip(need_args) {
                     self.unify_ty(have_arg, need_arg)?;
                 }
-                Ok(())
+                Ok(None)
             }
-            (
-                TyNode::Fun(have_in, have_out, have_effect),
-                TyNode::Fun(need_in, need_out, need_effect),
-            ) => {
-                self.unify_stack(have_in, need_in)?;
-                self.unify_stack(have_out, need_out)?;
-                self.unify_effect(have_effect, need_effect)
-            }
+            (TyNode::Fun { .. }, TyNode::Fun { .. }) => self.unify_fun(have, need),
             (TyNode::App(have_head, have_args), TyNode::App(need_head, need_args))
                 if have_args.len() == need_args.len() =>
             {
@@ -3485,15 +3932,208 @@ impl Checker {
                 for (have_arg, need_arg) in have_args.into_iter().zip(need_args) {
                     self.unify_ty(have_arg, need_arg)?;
                 }
-                Ok(())
+                Ok(None)
             }
-            (TyNode::App(head, app_args), TyNode::Ctor(name, ctor_args)) => {
-                self.unify_spine(have, need, head, app_args, &name, ctor_args, true)
-            }
-            (TyNode::Ctor(name, ctor_args), TyNode::App(head, app_args)) => {
-                self.unify_spine(have, need, head, app_args, &name, ctor_args, false)
-            }
+            (TyNode::App(head, app_args), TyNode::Ctor(name, ctor_args)) => self
+                .unify_spine(have, need, head, app_args, &name, ctor_args, true)
+                .map(|()| None),
+            (TyNode::Ctor(name, ctor_args), TyNode::App(head, app_args)) => self
+                .unify_spine(have, need, head, app_args, &name, ctor_args, false)
+                .map(|()| None),
             _ => Err(self.ty_mismatch(have, need)),
+        }
+    }
+
+    /// Instantiate a `Fun`'s locally quantified stack tails onto a fresh copy,
+    /// leaving the original `Fun` node untouched for retained copies (`dup`).
+    fn instantiate_fun_quant(
+        &mut self,
+        fun_id: TyId,
+        quant: &[StackId],
+        input: StackId,
+        output: StackId,
+        effect: EffectId,
+    ) -> (StackId, StackId, EffectId, Vec<StackId>) {
+        let mut subst = Subst::default();
+        let mut fresh_vars = Vec::with_capacity(quant.len());
+        for q in quant {
+            let root = self.find_stack(*q);
+            let fresh = self.stack_var();
+            subst.stack.insert(root, fresh);
+            fresh_vars.push(fresh);
+            if self.recording_sites {
+                if self.recording {
+                    let prev = self.hover_tail_inst.get(&root).copied();
+                    self.trail.push(Edit::HoverTail(root, prev));
+                }
+                self.hover_tail_inst
+                    .entry(root)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(fresh));
+            }
+        }
+        let mut memo = Memo::default();
+        let input = self.copy_stack(input, &subst, &mut memo);
+        let output = self.copy_stack(output, &subst, &mut memo);
+        let effect = self.copy_effect(effect, &subst, &mut memo);
+        if self.recording_sites {
+            self.instantiated_quotes.insert(fun_id);
+            if let Some(arities) = self.quote_arities.get(&fun_id).cloned() {
+                for (arity_fun, span) in arities {
+                    let copied = self.copy_ty(arity_fun, &subst, &mut memo);
+                    self.pending_arity.push(PendingArity {
+                        fun: copied,
+                        span,
+                        owner: None,
+                    });
+                }
+            }
+        }
+        (input, output, effect, fresh_vars)
+    }
+
+    fn skolemize_fun_quant(
+        &mut self,
+        quant: &[StackId],
+        input: StackId,
+        output: StackId,
+        effect: EffectId,
+    ) -> (StackId, StackId, EffectId) {
+        let mut subst = Subst::default();
+        for q in quant {
+            let root = self.find_stack(*q);
+            let skolem = self.stack_quote_skolem();
+            subst.stack.insert(root, skolem);
+        }
+        let mut memo = Memo::default();
+        let input = self.copy_stack(input, &subst, &mut memo);
+        let output = self.copy_stack(output, &subst, &mut memo);
+        let effect = self.copy_effect(effect, &subst, &mut memo);
+        (input, output, effect)
+    }
+
+    fn unify_fun(&mut self, have: TyId, need: TyId) -> Result<Option<TyId>, Error> {
+        let (
+            TyNode::Fun {
+                quant: q1,
+                strict: strict1,
+                input: in1,
+                output: out1,
+                effect: e1,
+            },
+            TyNode::Fun {
+                quant: q2,
+                strict: strict2,
+                input: in2,
+                output: out2,
+                effect: e2,
+            },
+        ) = (
+            self.tys[have.0 as usize].clone(),
+            self.tys[need.0 as usize].clone(),
+        )
+        else {
+            unreachable!("unify_fun called on non-Fun");
+        };
+        if !strict1 && strict2 && !q2.is_empty() {
+            let (in1, out1, e1) = if q1.is_empty() {
+                (in1, out1, e1)
+            } else {
+                let (i, o, e, _) = self.instantiate_fun_quant(have, &q1, in1, out1, e1);
+                (i, o, e)
+            };
+            let (in2, out2, e2) = self.skolemize_fun_quant(&q2, in2, out2, e2);
+            self.unify_stack(in2, in1)?;
+            self.unify_stack(out1, out2)?;
+            self.unify_effect(e1, e2)?;
+            return Ok(None);
+        }
+        if strict1 && !strict2 && !q1.is_empty() {
+            let (in1, out1, e1) = self.skolemize_fun_quant(&q1, in1, out1, e1);
+            let (in2, out2, e2) = if q2.is_empty() {
+                (in2, out2, e2)
+            } else {
+                let (i, o, e, _) = self.instantiate_fun_quant(need, &q2, in2, out2, e2);
+                (i, o, e)
+            };
+            self.unify_stack(in2, in1)?;
+            self.unify_stack(out1, out2)?;
+            self.unify_effect(e1, e2)?;
+            return Ok(None);
+        }
+        if strict1 && strict2 && !q1.is_empty() && !q2.is_empty() {
+            if q1.len() == q2.len() {
+                let mut subst1 = Subst::default();
+                let mut subst2 = Subst::default();
+                for (a, b) in q1.iter().zip(&q2) {
+                    let skolem = self.stack_quote_skolem();
+                    subst1.stack.insert(self.find_stack(*a), skolem);
+                    subst2.stack.insert(self.find_stack(*b), skolem);
+                }
+                let mut memo1 = Memo::default();
+                let in1 = self.copy_stack(in1, &subst1, &mut memo1);
+                let out1 = self.copy_stack(out1, &subst1, &mut memo1);
+                let e1 = self.copy_effect(e1, &subst1, &mut memo1);
+                let mut memo2 = Memo::default();
+                let in2 = self.copy_stack(in2, &subst2, &mut memo2);
+                let out2 = self.copy_stack(out2, &subst2, &mut memo2);
+                let e2 = self.copy_effect(e2, &subst2, &mut memo2);
+                self.unify_stack(in2, in1)?;
+                self.unify_stack(out1, out2)?;
+                self.unify_effect(e1, e2)?;
+                return Ok(None);
+            } else {
+                let (in1, out1, e1, _) = self.instantiate_fun_quant(have, &q1, in1, out1, e1);
+                let (in2, out2, e2) = self.skolemize_fun_quant(&q2, in2, out2, e2);
+                self.unify_stack(in2, in1)?;
+                self.unify_stack(out1, out2)?;
+                self.unify_effect(e1, e2)?;
+                return Ok(None);
+            }
+        }
+        match (q1.is_empty(), q2.is_empty()) {
+            (true, true) => {
+                self.unify_stack(in2, in1)?;
+                self.unify_stack(out1, out2)?;
+                self.unify_effect(e1, e2)?;
+                Ok(None)
+            }
+            (false, true) => {
+                let (in1, out1, e1, _) = self.instantiate_fun_quant(have, &q1, in1, out1, e1);
+                self.unify_stack(in2, in1)?;
+                self.unify_stack(out1, out2)?;
+                self.unify_effect(e1, e2)?;
+                Ok(None)
+            }
+            (true, false) => {
+                let (in2, out2, e2, _) = self.instantiate_fun_quant(need, &q2, in2, out2, e2);
+                self.unify_stack(in2, in1)?;
+                self.unify_stack(out1, out2)?;
+                self.unify_effect(e1, e2)?;
+                Ok(None)
+            }
+            (false, false) => {
+                let (in1, out1, e1, fresh1) = self.instantiate_fun_quant(have, &q1, in1, out1, e1);
+                let (in2, out2, e2, fresh2) = self.instantiate_fun_quant(need, &q2, in2, out2, e2);
+                self.unify_stack(in2, in1)?;
+                self.unify_stack(out1, out2)?;
+                self.unify_effect(e1, e2)?;
+                let mut pool: HashSet<StackId> = HashSet::new();
+                for id in fresh1.into_iter().chain(fresh2) {
+                    let root = self.find_stack(id);
+                    if matches!(self.stacks[root.0 as usize], StackNode::Var) {
+                        pool.insert(root);
+                    }
+                }
+                let mut found = Vec::new();
+                let mut seen = Seen::default();
+                self.collect_free_stack_vars_stack_ordered(in1, &mut seen, &mut found);
+                self.collect_free_stack_vars_stack_ordered(out1, &mut seen, &mut found);
+                let joined_quant: Vec<StackId> =
+                    found.into_iter().filter(|id| pool.contains(id)).collect();
+                let joined = self.ty_fun_quant(joined_quant, in1, out1, e1);
+                Ok(Some(joined))
+            }
         }
     }
 
@@ -3573,9 +4213,30 @@ impl Checker {
                         .all(|(left, right)| self.congruent_ty_seen(*left, *right, types, stacks))
             }
             (
-                TyNode::Fun(left_in, left_out, left_effect),
-                TyNode::Fun(right_in, right_out, right_effect),
+                TyNode::Fun {
+                    quant: left_quant,
+                    input: left_in,
+                    output: left_out,
+                    effect: left_effect,
+                    ..
+                },
+                TyNode::Fun {
+                    quant: right_quant,
+                    input: right_in,
+                    output: right_out,
+                    effect: right_effect,
+                    ..
+                },
             ) => {
+                if left_quant.len() != right_quant.len() {
+                    return false;
+                }
+                for (l, r) in left_quant.iter().zip(right_quant) {
+                    let l = self.find_stack(*l);
+                    let r = self.find_stack(*r);
+                    let key = if l.0 < r.0 { (l.0, r.0) } else { (r.0, l.0) };
+                    stacks.insert(key);
+                }
                 self.congruent_stack(*left_in, *right_in, types, stacks)
                     && self.congruent_stack(*left_out, *right_out, types, stacks)
                     && self.congruent_effect(*left_effect, *right_effect)
@@ -3660,19 +4321,109 @@ impl Checker {
             self.stacks[need.0 as usize].clone(),
         ) {
             (StackNode::Cons(have_rest, have_ty), StackNode::Cons(need_rest, need_ty)) => {
-                self.unify_ty(have_ty, need_ty)?;
+                if let Some(joined) = self.unify_ty_join(have_ty, need_ty)? {
+                    if self.recording {
+                        self.trail.push(Edit::Stack(
+                            need.0,
+                            self.stacks[need.0 as usize].clone(),
+                        ));
+                    }
+                    self.stacks[need.0 as usize] = StackNode::Cons(need_rest, joined);
+                }
                 self.unify_stack(have_rest, need_rest)
             }
             (StackNode::Var, _) => self.bind_stack(have, need),
             (_, StackNode::Var) => self.bind_stack(need, have),
             (StackNode::Empty, StackNode::Empty) => Ok(()),
-            (StackNode::Empty, StackNode::Cons(_, _))
-            | (StackNode::Rigid { .. }, StackNode::Cons(_, _)) => Err(Error::StackUnderflow),
-            _ => Err(Error::TypeMismatch {
-                expected: self.show_stack(need),
-                found: self.show_stack(have),
-            }),
+            (
+                StackNode::Rigid {
+                    quote_skolem: true, ..
+                },
+                StackNode::Cons(_, _),
+            ) if self.occurs_stack(have, need, &mut Seen::default()) => Err(Error::OccursCheck),
+            (
+                StackNode::Cons(_, _),
+                StackNode::Rigid {
+                    quote_skolem: true, ..
+                },
+            ) if self.occurs_stack(need, have, &mut Seen::default()) => Err(Error::OccursCheck),
+            (StackNode::Empty, StackNode::Cons(_, _)) => Err(Error::StackUnderflow),
+            (StackNode::Rigid { quote_skolem, .. }, StackNode::Cons(_, _)) => {
+                if quote_skolem {
+                    self.saw_quote_skolem_fail = true;
+                }
+                Err(Error::StackUnderflow)
+            }
+            (have_node, need_node) => {
+                if matches!(
+                    have_node,
+                    StackNode::Rigid {
+                        quote_skolem: true,
+                        ..
+                    }
+                ) || matches!(
+                    need_node,
+                    StackNode::Rigid {
+                        quote_skolem: true,
+                        ..
+                    }
+                ) {
+                    self.saw_quote_skolem_fail = true;
+                }
+                Err(Error::TypeMismatch {
+                    expected: self.show_stack(need),
+                    found: self.show_stack(have),
+                })
+            }
         }
+    }
+
+    /// Unify matched stack slots left-to-right (bottom to top) before unifying
+    /// tails, so data arguments fix type variables before quotation arguments
+    /// written to their right (e.g. `fs <> [ acc f -> ... ] reduce`).
+    pub(super) fn unify_stack_ltr(&mut self, have: StackId, need: StackId) -> Result<(), Error> {
+        let mut pairs = Vec::new();
+        let mut h = self.find_stack(have);
+        let mut n = self.find_stack(need);
+        loop {
+            if h == n {
+                break;
+            }
+            match (
+                self.stacks[h.0 as usize].clone(),
+                self.stacks[n.0 as usize].clone(),
+            ) {
+                (StackNode::Cons(h_rest, h_ty), StackNode::Cons(n_rest, n_ty)) => {
+                    pairs.push((n, n_rest, h_ty, n_ty));
+                    h = self.find_stack(h_rest);
+                    n = self.find_stack(n_rest);
+                }
+                _ => break,
+            }
+        }
+        for (need_cell, need_rest, have_ty, need_ty) in pairs.into_iter().rev() {
+            if let Some(joined) = self.unify_ty_join(have_ty, need_ty)? {
+                if self.recording {
+                    self.trail.push(Edit::Stack(
+                        need_cell.0,
+                        self.stacks[need_cell.0 as usize].clone(),
+                    ));
+                }
+                self.stacks[need_cell.0 as usize] = StackNode::Cons(need_rest, joined);
+            }
+        }
+        let have = self.find_stack(h);
+        let need = self.find_stack(n);
+        if have == need {
+            return Ok(());
+        }
+        if matches!(
+            (&self.stacks[have.0 as usize], &self.stacks[need.0 as usize]),
+            (StackNode::Cons(_, _), StackNode::Cons(_, _))
+        ) {
+            return self.unify_stack_ltr(have, need);
+        }
+        self.unify_stack(have, need)
     }
 
     fn bind_ty(&mut self, var_id: TyId, target: TyId) -> Result<(), Error> {
@@ -3923,7 +4674,7 @@ impl Checker {
                         .into_iter()
                         .any(|arg| self.occurs_ty(var_id, arg, seen))
             }
-            TyNode::Fun(input, output, _) => {
+            TyNode::Fun { input, output, .. } => {
                 self.ty_in_stack(var_id, input, seen) || self.ty_in_stack(var_id, output, seen)
             }
             TyNode::Alias { args, body, .. } => {
@@ -3973,7 +4724,15 @@ impl Checker {
             return false;
         }
         match self.tys[ty.0 as usize].clone() {
-            TyNode::Fun(input, output, _) => {
+            TyNode::Fun {
+                quant,
+                input,
+                output,
+                ..
+            } => {
+                if quant.iter().any(|q| self.find_stack(*q) == var_id) {
+                    return false;
+                }
                 self.occurs_stack(var_id, input, seen) || self.occurs_stack(var_id, output, seen)
             }
             TyNode::Ctor(_, args) => args
@@ -4026,7 +4785,12 @@ impl Checker {
                 out.push(')');
                 out
             }
-            TyNode::Fun(input, output, effect) => {
+            TyNode::Fun {
+                input,
+                output,
+                effect,
+                ..
+            } => {
                 format!(
                     "({}{})",
                     self.show_effect(input, output, depth + 1, fold),
@@ -4173,8 +4937,21 @@ impl Checker {
                     current = self.find_stack(rest);
                 }
                 StackNode::Empty => break Bottom::Empty,
+                StackNode::Var if fold => {
+                    if let Some(Some(target)) = self.hover_tail_inst.get(&current) {
+                        let next = self.find_stack(*target);
+                        if next != current {
+                            current = next;
+                            continue;
+                        }
+                    }
+                    break Bottom::Open;
+                }
                 StackNode::Var | StackNode::Template | StackNode::Link(_) => break Bottom::Open,
-                StackNode::Rigid { name, hidden } => {
+                StackNode::Rigid {
+                    quote_skolem: true, ..
+                } => break Bottom::Open,
+                StackNode::Rigid { name, hidden, .. } => {
                     break if hidden {
                         Bottom::Hidden
                     } else {
@@ -4268,7 +5045,34 @@ impl Checker {
     }
 
     fn ty_fun(&mut self, input: StackId, output: StackId, effect: EffectId) -> TyId {
-        self.push_ty(TyNode::Fun(input, output, effect))
+        self.ty_fun_quant(Vec::new(), input, output, effect)
+    }
+
+    fn ty_fun_quant(
+        &mut self,
+        quant: Vec<StackId>,
+        input: StackId,
+        output: StackId,
+        effect: EffectId,
+    ) -> TyId {
+        self.ty_fun_strict(quant, false, input, output, effect)
+    }
+
+    fn ty_fun_strict(
+        &mut self,
+        quant: Vec<StackId>,
+        strict: bool,
+        input: StackId,
+        output: StackId,
+        effect: EffectId,
+    ) -> TyId {
+        self.push_ty(TyNode::Fun {
+            quant,
+            strict,
+            input,
+            output,
+            effect,
+        })
     }
 
     fn push_effect(&mut self, node: EffectNode) -> EffectId {
@@ -4311,6 +5115,15 @@ impl Checker {
         self.push_stack(StackNode::Rigid {
             name: name.to_string(),
             hidden: name.is_empty(),
+            quote_skolem: false,
+        })
+    }
+
+    fn stack_quote_skolem(&mut self) -> StackId {
+        self.push_stack(StackNode::Rigid {
+            name: String::new(),
+            hidden: true,
+            quote_skolem: true,
         })
     }
 
@@ -4471,7 +5284,7 @@ impl Checker {
         let result = body(self);
         if result.is_err() {
             self.undo(mark);
-        } else {
+        } else if !saved {
             self.trail.truncate(mark);
         }
         self.recording = saved;
@@ -4484,6 +5297,14 @@ impl Checker {
                 Edit::Ty(id, node) => self.tys[id as usize] = node,
                 Edit::Stack(id, node) => self.stacks[id as usize] = node,
                 Edit::Effect(id, node) => self.effects[id as usize] = node,
+                Edit::HoverTail(id, prev) => match prev {
+                    Some(val) => {
+                        self.hover_tail_inst.insert(id, val);
+                    }
+                    None => {
+                        self.hover_tail_inst.remove(&id);
+                    }
+                },
             }
         }
     }
@@ -4505,7 +5326,12 @@ impl Checker {
                     self.freeze_ty(arg);
                 }
             }
-            TyNode::Fun(input, output, effect) => {
+            TyNode::Fun {
+                input,
+                output,
+                effect,
+                ..
+            } => {
                 self.freeze_stack(input);
                 self.freeze_stack(output);
                 self.freeze_effect(effect);
@@ -4560,7 +5386,7 @@ impl Checker {
             TyNode::App(head, args) => {
                 self.flexible(head, seen) || args.into_iter().any(|arg| self.flexible(arg, seen))
             }
-            TyNode::Fun(input, output, _) => {
+            TyNode::Fun { input, output, .. } => {
                 self.flexible_stack(input, seen) || self.flexible_stack(output, seen)
             }
             TyNode::Alias { args, body, .. } => {
@@ -4584,17 +5410,8 @@ impl Checker {
         }
     }
 
-    fn prefix_len(&self, mut current: StackId) -> usize {
-        let mut count = 0;
-        loop {
-            match &self.stacks[current.0 as usize] {
-                StackNode::Cons(rest, _) => {
-                    count += 1;
-                    current = *rest;
-                }
-                _ => return count,
-            }
-        }
+    fn prefix_len(&self, current: StackId) -> usize {
+        self.split_stack(current).1.len()
     }
 
     fn error(&self, span: Span, error: Error) -> Diagnostic {
@@ -5250,7 +6067,12 @@ mod tests {
         ok(": r ( a. a a (a -- b) -- b b )\n  bia");
         ok(": r ( a. a (a -- b) -- ( -- b) )\n  cons");
         ok(": test ( a (a -- Bool) -- a (a -- Bool) Bool )\n  dup2 call");
+        ok(": testLiteral ( a -- a (a -- Bool) Bool )\n  [ drop true ] dup2 call");
+
         ok(": testCons ( a (a -- Bool) -- Bool )\n  cons call");
+        ok(": testConsCopy ( a (a -- Bool) -- ( -- Bool ) Bool )\n  cons dup call");
+        ok(": testConsTwice ( a (a -- Bool) -- Bool Bool )\n  cons dup call swap call");
+
         ok(": r ( a b. b (a b -- c) -- (a -- c) )\n  cons");
         ok(": r ( a. a -- ( -- a) )\n  [ ] cons");
         ok(": r ( a. a -- ( -- a Num) )\n  [ 1 ] cons");
@@ -5293,7 +6115,7 @@ mod tests {
             ": bad ( ..s -- ..s )\n  [ [ dup ] call ] drop",
             "quotation arity is not known",
         );
-        ok(": run ( a b. a (a -- b) -- b )\n  [ x f -> x f call ] call");
+        ok(": run ( a b. a (a -- b) -- b )\n  [ call ] call");
         err(
             "; Person = Person name : Str, name : Int\n",
             "duplicate field name",
@@ -7260,5 +8082,95 @@ mod tests {
         .unwrap();
         let missing = check_import("~ \"Lib\"\n\n: use ( Num -- )\n  =base\n").unwrap_err();
         assert_eq!(missing.message, "no place base");
+    }
+
+    #[test]
+    fn quotation_arithmetic_follows_signatures() {
+        // Row-polymorphic quotations survive dup / keep / dip / cons at multiple depths.
+        ok(": dupKeep ( a (a -- Bool) -- a (a -- Bool) Bool a )\n  dup2 keep");
+        ok(": dupCons ( Num -- ( -- Num ) ( -- Num Num ) )\n  [ 1 ] dup rot swap cons");
+        ok(": dupConsCall ( a (a -- Bool) -- ( -- Bool ) Bool )\n  cons dup call");
+        ok(": dupConsTwice ( a (a -- Bool) -- Bool Bool )\n  cons dup call swap call");
+        ok(": nestedCall ( a b. a (a -- b) -- b )\n  [ [ call ] call ] call");
+        ok(": compose ( a b c. (a -- b) (b -- c) -- (a -- c) )\n  f g -> [ f call g call ]");
+        ok(": composeCons ( a b c. (a -- b) (b -- c) -- (a -- c) )\n  [ [ call ] dip call ] cons cons");
+        ok(": higher ( a b. ((a -- b) -- b) (a -- b) -- b )\n  swap call\n\n: foreign nadd ( Num Num -- Num )\n: useHigher ( -- Num )\n  [ 1 swap call ] [ 2 nadd ] higher");
+
+        // Framing: a narrower polymorphic quotation satisfies a wider frame, never the reverse.
+        ok(": dropAsNip ( -- (Num Num -- Num) )\n  [ drop ]");
+        ok(": liftParam ( (Num -- ) -- (Num Num -- Num) )\n  dup drop");
+        ok(": liftBoth ( -- (Num -- ) (Num Num -- Num) )\n  [ drop ] dup");
+        ok(": liftQuote ( Num -- (Num -- Num Num) )\n  quote");
+        ok(": closedFromPoly ( (Num -- Num) -- ( . Num -- . Num ) )\n  dup drop");
+        err(": bad ( -- (Num -- ) )\n  [ nip ]", "stack underflow");
+        err(
+            ": bad ( (Num Num -- Num) -- (Num -- ) )\n  dup drop",
+            "stack underflow",
+        );
+        err(
+            ": foreign takesDrop ( (Num -- ) -- Unit )\n: bad ( -- Unit )\n  [ nip ] takesDrop",
+            "stack underflow",
+        );
+        err(
+            ": bad ( ( . Num -- . Num ) -- (Num -- Num) )\n  dup drop",
+            "type mismatch: expected ., found .._",
+        );
+
+        // Symmetric join in `if` and arrays, without mutating a retained `dup` copy.
+        ok(": join1 ( Bool -- (Num Num -- Num) )\n  [ [ drop ] ] [ [ nip ] ] if");
+        ok(": join2 ( Bool -- (Num Num -- Num) )\n  [ [ nip ] ] [ [ drop ] ] if");
+        err(
+            ": badJoin ( Bool -- (Num -- ) )\n  [ [ nip ] ] [ [ drop ] ] if",
+            "stack underflow",
+        );
+        ok(": keepDup ( Bool -- (Num -- ) (Num Num -- Num) )\n  [ drop ] dup rot [ drop [ nip ] ] [ ] if");
+        ok(": arr1 ( -- (Array (Num Num -- Num)) )\n  < [ drop ] [ nip ] >");
+        ok(": arr2 ( -- (Array (Num Num -- Num)) )\n  < [ nip ] [ drop ] >");
+
+        // Deferred field access inside quotations (chained, returned, mapped, updated).
+        ok("; Person = Person name : Str, age : Num\n; Box = Box inner : Person, tag : Num\n: foreign amap ( (Array a) (a -- b) -- (Array b) )\n: foreign nadd ( Num Num -- Num )\n: chain ( Box -- Str )\n  [ inner>> name>> ] call\n: getter ( -- (Person -- Str) )\n  [ name>> ]\n: names ( (Array Person) -- (Array Str) )\n  [ name>> ] amap\n: bump ( Person -- Person )\n  [ dup age>> 1 nadd >>age ] call");
+
+        // Uninstantiated `[ call ]` still fails arity check.
+        err(
+            ": bad ( ..s -- ..s )\n  [ call ] drop",
+            "quotation arity is not known",
+        );
+        err(
+            ": bad ( ..s (..s -- ..t) -- ..t )\n  call",
+            "quotation arity is not known",
+        );
+
+        // Two branches calling HOFs that require row-polymorphic quotations do not leak skolems.
+        ok("\
+: foreign runA ( (Array a) (a -- b) Num Num -- (Array b) )
+: foreign runB ( (Array a) (a -- b) Num -- (Array b) )
+: chooseRun ( (Array a) (a -- b) Num Bool -- (Array b) )
+  [ 0 swap runA ] [ runB ] if
+: arrayRun ( -- (Array ((Array Num) (Num -- Num) Num -- (Array Num))) )
+  < [ 0 swap runA ] [ runB ] >
+");
+
+        // Self-referential and higher-rank quotations defer until their consumer shapes the stack.
+        ok("\
+: loop ( a (a -- Bool) (a -- a) -- a )
+  [ dup2 call ] dip swap
+  [ swapd [ call ] keep swapd loop ]
+  [ drop2 ] if
+
+: dupCallFn ( -- (( -- Bool ) -- ( -- Bool ) Bool) )
+  [ dup call ]
+
+: nestedDefer ( -- Bool )
+  [ true ] 1 [ [ dup call ] dip ] call drop nip
+");
+        err(": badSelf ( -- )\n  [ dup call ] drop", "occurs check failed");
+        err(
+            ": badNestedSelf ( -- )\n  [ [ dup call ] dip ] drop",
+            "occurs check failed",
+        );
+        err(
+            ": badSelfReturn ( -- (( -- Bool ) -- Bool) )\n  [ dup call ]",
+            "occurs check failed",
+        );
     }
 }

@@ -814,7 +814,7 @@ impl Checker {
             TyNode::App(head, args) => {
                 self.ground_ty(*head, seen) && args.iter().all(|arg| self.ground_ty(*arg, seen))
             }
-            TyNode::Fun(input, output, _) => {
+            TyNode::Fun { input, output, .. } => {
                 self.ground_stack(*input, seen) && self.ground_stack(*output, seen)
             }
             TyNode::Link(_) | TyNode::Alias { .. } => true,

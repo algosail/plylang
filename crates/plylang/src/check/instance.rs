@@ -724,7 +724,7 @@ impl Checker {
     ) -> Result<(Vec<SemConstraint>, usize), Diagnostic> {
         let (need_in, need_out, need_effect, skolems, extras) =
             self.method_at_head(class, method, head);
-        let (have_in, have_out, have_effect, context) = self.instantiate_scheme(word, false);
+        let (have_in, have_out, have_effect, context) = self.instantiate_scheme_neutral(word);
         self.unify_stack(have_in, need_in)
             .map_err(|message| self.error(span, message))?;
         self.unify_stack(have_out, need_out)
@@ -797,7 +797,7 @@ impl Checker {
                         .into_iter()
                         .any(|arg| self.ty_has_skolem(arg, skolems, seen))
             }
-            TyNode::Fun(input, output, _) => {
+            TyNode::Fun { input, output, .. } => {
                 self.stack_has_skolem(input, skolems, seen)
                     || self.stack_has_skolem(output, skolems, seen)
             }
@@ -998,6 +998,7 @@ impl Checker {
     }
 
     pub(super) fn finish_deferred(&mut self) -> Result<(), Diagnostic> {
+        self.finish_deferred_fields()?;
         let pending = std::mem::take(&mut self.deferred);
         for item in pending {
             if let Some(constraint) = item.constraints.iter().find(|constraint| {
@@ -1402,7 +1403,7 @@ impl Checker {
             TyNode::Alias { body, .. } => self.show_ty_named(body, names),
             TyNode::Link(next) => self.show_ty_named(next, names),
             TyNode::Rigid(name) => name,
-            TyNode::Fun(_, _, _) | TyNode::Var | TyNode::Template => self.show_ty(id),
+            TyNode::Fun { .. } | TyNode::Var | TyNode::Template => self.show_ty(id),
         }
     }
 

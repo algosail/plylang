@@ -49,11 +49,12 @@ struct PendingForm {
     /// Schemes in scope when the quotation was built. Realizing restores them
     /// so a name closed over by the body is still a word.
     locals: Vec<HashMap<String, super::SemScheme>>,
-    input: StackId,
-    output: StackId,
+    /// Current polymorphic function type of this quotation (after any `cons`).
+    fun_ty: TyId,
     effect: EffectId,
-    /// Values `cons` pushed, first cons first. Each was the top input then.
-    captures: Vec<LocalId>,
+    /// Values `cons` pushed, first cons first. Stored as `Operand` so captured
+    /// quotations inline when called instead of forcing premature closures.
+    captures: Vec<(Operand, TyId)>,
 }
 
 struct Frame {
@@ -106,24 +107,64 @@ impl Frame {
     }
 
     fn force(&mut self, checker: &mut Checker, operand: Operand) -> Result<LocalId, Diagnostic> {
+        self.force_as(checker, operand, None)
+    }
+
+    fn force_as(
+        &mut self,
+        checker: &mut Checker,
+        operand: Operand,
+        expected: Option<TyId>,
+    ) -> Result<LocalId, Diagnostic> {
+        let target_arity = expected.and_then(|ty| checker.fun_arity(ty));
         match operand {
-            Operand::Local(id) => Ok(id),
-            Operand::Pending(pending) => {
-                let quote = checker.realize(pending)?;
-                self.force(checker, Operand::Quote(quote))
-            }
-            Operand::Quote(quote) => {
-                let id = checker.fresh_local();
-                checker
-                    .fn_arity
-                    .insert(id, (quote.params.len(), quote.body.result.len()));
-                self.lets.push(Let {
-                    binds: vec![id],
-                    value: Value::Quote(quote),
-                });
+            Operand::Local(id) => {
+                if let (Some((exp_in, exp_out)), Some((act_in, act_out))) =
+                    (target_arity, checker.local_arity(id))
+                {
+                    if exp_in > act_in && exp_in - act_in == exp_out - act_out {
+                        let shift = exp_in - act_in;
+                        let form = checker.lift_local_fn(id, act_in, act_out, shift);
+                        return self.emit_quote_form(checker, form, expected);
+                    }
+                }
                 Ok(id)
             }
+            Operand::Pending(pending) => {
+                let quote = checker.realize_as(pending, expected)?;
+                self.force_as(checker, Operand::Quote(quote), expected)
+            }
+            Operand::Quote(mut quote) => {
+                if let Some((exp_in, exp_out)) = target_arity {
+                    let act_in = quote.params.len();
+                    let act_out = quote.body.result.len();
+                    if exp_in > act_in && exp_in - act_in == exp_out - act_out {
+                        quote = checker.lift_quote_form(quote, exp_in - act_in);
+                    }
+                }
+                self.emit_quote_form(checker, quote, expected)
+            }
         }
+    }
+
+    fn emit_quote_form(
+        &mut self,
+        checker: &mut Checker,
+        quote: QuoteForm,
+        ty: Option<TyId>,
+    ) -> Result<LocalId, Diagnostic> {
+        let id = checker.fresh_local();
+        checker
+            .fn_arity
+            .insert(id, (quote.params.len(), quote.body.result.len()));
+        if let Some(ty) = ty {
+            checker.local_tys.insert(id, ty);
+        }
+        self.lets.push(Let {
+            binds: vec![id],
+            value: Value::Quote(quote),
+        });
+        Ok(id)
     }
 }
 
@@ -246,6 +287,8 @@ impl Checker {
         self.assumptions.clear();
         let saved = self.ambient.take();
         self.deferred.clear();
+        self.deferred_fields.clear();
+        self.enclosing_stacks.clear();
         let mut frame = Frame {
             stack: Vec::new(),
             params: Vec::new(),
@@ -261,19 +304,21 @@ impl Checker {
             Ok(end) => end,
             Err(error) => {
                 self.deferred.clear();
+                self.deferred_fields.clear();
+                self.enclosing_stacks.clear();
                 self.ambient = saved;
                 self.assumptions.clear();
                 self.assumption_locals.clear();
                 return Err(error);
             }
         };
-        let _ = end;
+        self.finish_deferred_fields()?;
+        let result = drain_results_as(self, &mut frame, end)?;
         let finished = self.finish_deferred();
         self.ambient = saved;
         self.assumptions.clear();
         self.assumption_locals.clear();
         finished?;
-        let result = drain_results(self, &mut frame)?;
         Ok(AnfDef {
             name: name.to_string(),
             export: true,
@@ -344,12 +389,12 @@ impl Checker {
         }
         self.assumptions = constraints;
         self.deferred.clear();
+        self.deferred_fields.clear();
+        self.enclosing_stacks.clear();
         let mut stack = Vec::new();
         for ty in self.cons_tys(input) {
             let id = self.fresh_local();
-            if let Some(arity) = self.fun_arity(ty) {
-                self.fn_arity.insert(id, arity);
-            }
+            self.note_fn(id, ty);
             params.push(id);
             stack.push(Operand::Local(id));
         }
@@ -371,6 +416,8 @@ impl Checker {
             Ok(end) => end,
             Err(error) => {
                 self.deferred.clear();
+                self.deferred_fields.clear();
+                self.enclosing_stacks.clear();
                 self.ambient = saved;
                 self.assumptions.clear();
                 self.assumption_locals.clear();
@@ -379,12 +426,15 @@ impl Checker {
         };
         if let Err(message) = self.unify_stack(end, output) {
             self.deferred.clear();
+            self.deferred_fields.clear();
+            self.enclosing_stacks.clear();
             self.ambient = saved;
             self.assumptions.clear();
             self.assumption_locals.clear();
             return Err(self.error(def.name_span, message));
         }
-        let result = drain_results(self, &mut frame)?;
+        self.finish_deferred_fields()?;
+        let result = drain_results_as(self, &mut frame, output)?;
         let finished = self.finish_deferred();
         self.ambient = saved;
         self.assumptions.clear();
@@ -432,21 +482,22 @@ impl Checker {
             TermNode::Word(name) => self.lower_word(term.span, name, stack, frame)?,
             TermNode::Lit(lit) => self.lower_lit(lit, stack, frame),
             TermNode::Quote(terms) => {
-                let input = self.stack_var();
-                let output = self.stack_var();
-                let effect = self.effect_var();
-                let fun = self.ty_fun(input, output, effect);
+                let fun_ty = self.infer_quote_ty(term.span, terms, stack)?;
+                let exposed = self.expose(fun_ty);
+                let effect = match self.tys[exposed.0 as usize] {
+                    TyNode::Fun { effect, .. } => effect,
+                    _ => self.effect_var(),
+                };
                 frame.stack.push(Operand::Pending(PendingForm {
                     span: term.span,
                     terms: terms.clone(),
                     env: frame.env.clone(),
                     locals: self.locals.clone(),
-                    input,
-                    output,
+                    fun_ty,
                     effect,
                     captures: Vec::new(),
                 }));
-                self.stack_cons(stack, fun)
+                self.stack_cons(stack, fun_ty)
             }
             TermNode::Field(name) => {
                 let output = self.project_field(term.span, name, stack)?;
@@ -532,35 +583,64 @@ impl Checker {
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
         let output = self.check_place_bind(span, name, stack)?;
+        let (below_q, _) = self.top_slot(stack).expect("place bind quote");
+        let (under_val, _) = self.top_slot(below_q).expect("place bind value");
         let quote = frame.pop_one(self);
         let value = frame.pop_one(self);
         let value = frame.force(self, value)?;
-        let quote = self.realize_operand(quote)?;
-        let (arity, produced) = self.quote_arity(&quote);
-        let base = take_base(self, frame, arity)?;
-        let expr = self.reduce_quote(quote, base);
-        if expr.result.len() < produced {
-            panic!(
-                "=> {name} produced {produced}, the quotation left {}",
-                expr.result.len()
-            );
+        let arity_in = match &quote {
+            Operand::Pending(p) => self.fun_arity(p.fun_ty).map(|(i, _)| i),
+            Operand::Quote(q) => Some(q.params.len()),
+            Operand::Local(id) => self.local_arity(*id).map(|(i, _)| i),
+        };
+        let take = arity_in.unwrap_or(frame.stack.len()).min(frame.stack.len());
+        let args = frame.pop_n(self, take);
+        let below_count = frame.stack.len();
+        let all_in_tys = self.cons_tys(under_val);
+        let mut thunk_in_ty = self.stack_var();
+        let start_in = all_in_tys.len().saturating_sub(take);
+        for ty in &all_in_tys[start_in..] {
+            thunk_in_ty = self.stack_cons(thunk_in_ty, *ty);
         }
-        let split = expr.result.len() - produced;
-        let below = expr.result[..split].to_vec();
-        let inner = expr.result[split..].to_vec();
+        let mut thunk_frame = Frame {
+            stack: args,
+            params: Vec::new(),
+            flexible: false,
+            lets: Vec::new(),
+            env: frame.env.clone(),
+        };
+        let thunk_out_ty = self.eval_in_place(quote, thunk_in_ty, &mut thunk_frame, span)?;
+        let mut rebuilt = self.stack_var();
+        for ty in &all_in_tys[..start_in] {
+            rebuilt = self.stack_cons(rebuilt, *ty);
+        }
+        for ty in self.cons_tys(thunk_out_ty) {
+            rebuilt = self.stack_cons(rebuilt, ty);
+        }
+        let _ = self.unify_stack(rebuilt, output);
+        let out_tys = self.cons_tys(output);
+        let expected_inner: Vec<TyId> = if out_tys.len() >= below_count {
+            out_tys[below_count..].to_vec()
+        } else {
+            self.cons_tys(thunk_out_ty)
+        };
+        let inner = drain_results_as_tys(self, &mut thunk_frame, &expected_inner)?;
         let thunk = self.fresh_local();
         frame.lets.push(Let {
             binds: vec![thunk],
             value: Value::Quote(QuoteForm {
                 params: Vec::new(),
                 body: Expr {
-                    lets: expr.lets,
+                    lets: thunk_frame.lets,
                     result: inner.clone(),
                 },
             }),
         });
         let outer = self.fresh_vec(inner.len());
         for (from, to) in inner.iter().zip(&outer) {
+            if let Some(ty) = self.local_tys.get(from).copied() {
+                self.note_fn(*to, ty);
+            }
             if let Some(arity) = self.fn_arity.get(from).copied() {
                 self.fn_arity.insert(*to, arity);
             }
@@ -572,7 +652,8 @@ impl Checker {
                 args: vec![value, thunk],
             },
         });
-        frame.stack = below.into_iter().chain(outer).map(Operand::Local).collect();
+        let produced = outer.len();
+        frame.stack.extend(outer.into_iter().map(Operand::Local));
         self.note_produced(output, produced, frame);
         Ok(output)
     }
@@ -639,8 +720,12 @@ impl Checker {
         let mut elem_ty = None;
         for (ty, span) in tys.into_iter().zip(spans) {
             if let Some(prev) = elem_ty {
-                self.unify_ty(ty, prev)
-                    .map_err(|message| self.error(span, message))?;
+                if let Some(joined) = self
+                    .unify_ty_join(ty, prev)
+                    .map_err(|message| self.error(span, message))?
+                {
+                    elem_ty = Some(joined);
+                }
             } else {
                 elem_ty = Some(ty);
             }
@@ -648,7 +733,7 @@ impl Checker {
         let elem_ty = elem_ty.unwrap_or_else(|| self.ty_var());
         let mut items = Vec::with_capacity(inner.stack.len());
         for operand in std::mem::take(&mut inner.stack) {
-            items.push(inner.force(self, operand)?);
+            items.push(inner.force_as(self, operand, Some(elem_ty))?);
         }
         frame.lets.extend(inner.lets);
         let id = self.fresh_local();
@@ -661,33 +746,40 @@ impl Checker {
         Ok(self.stack_cons(stack, ty))
     }
 
-    /// Lower a quotation after its input has been ascribed.
-    ///
-    /// The body runs on a private copy of that spine, the same way the checker
-    /// does, so two quotations that share an input do not extend one stack.
-    /// Captures replace the top parameters. A body that never pops the value
-    /// keeps it under the outputs.
-    fn realize(&mut self, pending: PendingForm) -> Result<QuoteForm, Diagnostic> {
-        let private_in = self.copy_spine(pending.input);
-        let types = self.cons_tys(private_in);
-        let mut params = Vec::with_capacity(types.len());
-        let mut stack = Vec::with_capacity(types.len());
-        for ty in types {
+    /// Lower a `PendingForm` into a standalone JS `QuoteForm` matching
+    /// `target_ty` (when its arity is known) or the quotation's own `fun_ty`.
+    fn realize_as(
+        &mut self,
+        pending: PendingForm,
+        target_ty: Option<TyId>,
+    ) -> Result<QuoteForm, Diagnostic> {
+        let own_parts = self.fun_parts(pending.fun_ty);
+        let chosen = target_ty
+            .and_then(|ty| self.fun_parts(ty))
+            .filter(|(in_t, in_tys, out_t, _)| {
+                in_t == out_t
+                    && match &own_parts {
+                        Some((oi, oin, oo, _)) if oi == oo => in_tys.len() >= oin.len(),
+                        _ => true,
+                    }
+            })
+            .or_else(|| own_parts.filter(|(in_t, _, out_t, _)| in_t == out_t));
+        let Some((_, param_tys, _, expected_out_tys)) = chosen else {
+            return Err(self.error(pending.span, Error::QuotationArityUnknown));
+        };
+        let mut stack_ty = self.stack_var();
+        let mut params = Vec::with_capacity(param_tys.len());
+        let mut stack = Vec::with_capacity(param_tys.len() + pending.captures.len());
+        for ty in param_tys {
             let id = self.fresh_local();
             self.note_fn(id, ty);
             params.push(id);
             stack.push(Operand::Local(id));
+            stack_ty = self.stack_cons(stack_ty, ty);
         }
-        // A captured quotation's arity lives on its local. The type's own
-        // prefix stops at the link the body wrote, so it often reads as (0, 0).
-        for (offset, capture) in pending.captures.iter().enumerate() {
-            if offset >= params.len() {
-                break;
-            }
-            let param = params[params.len() - 1 - offset];
-            if let Some(arity) = self.fn_arity.get(capture).copied() {
-                self.fn_arity.insert(param, arity);
-            }
+        for (cap_op, cap_ty) in pending.captures.into_iter().rev() {
+            stack.push(cap_op);
+            stack_ty = self.stack_cons(stack_ty, cap_ty);
         }
         let saved_ambient = self.ambient.replace(pending.effect);
         let saved_locals = std::mem::replace(&mut self.locals, pending.locals);
@@ -696,67 +788,168 @@ impl Checker {
         let mut frame = Frame {
             stack,
             params,
-            flexible: self.tail_is_open(private_in),
+            flexible: false,
             lets: Vec::new(),
             env,
         };
         self.locals.push(HashMap::new());
-        let lowered = self.lower_terms(&pending.terms, private_in, &mut frame);
+        let lowered = self.lower_terms(&pending.terms, stack_ty, &mut frame);
         self.locals.pop();
         self.locals = saved_locals;
         self.ambient = saved_ambient;
-        let output = lowered?;
-        self.unify_stack(private_in, pending.input)
-            .map_err(|message| self.error(pending.span, message))?;
-        self.unify_stack(output, pending.output)
-            .map_err(|message| self.error(pending.span, message))?;
-        let result = drain_results(self, &mut frame)?;
+        let end_stack = lowered?;
+        let mut expected_stack = self.stack_var();
+        for ty in &expected_out_tys {
+            expected_stack = self.stack_cons(expected_stack, *ty);
+        }
+        let _ = self.unify_stack(end_stack, expected_stack);
+        let result = drain_results_as_tys(self, &mut frame, &expected_out_tys)?;
         let body = Expr {
             lets: frame.lets,
             result,
         };
-        Ok(self.substitute_captures(pending.captures, frame.params, body))
+        Ok(QuoteForm {
+            params: frame.params,
+            body,
+        })
     }
 
-    fn substitute_captures(
+    /// Evaluate a quotation operand directly against `frame.stack` (inlining
+    /// `Pending` and `Quote`, or emitting `Value::Apply` for a runtime `Local`).
+    fn eval_in_place(
         &mut self,
-        captures: Vec<LocalId>,
-        mut params: Vec<LocalId>,
-        body: Expr,
-    ) -> QuoteForm {
-        let mut map = HashMap::new();
-        let mut spilled = Vec::new();
-        for capture in captures {
-            match params.pop() {
-                Some(param) => {
-                    map.insert(param, capture);
-                }
-                None => spilled.push(capture),
-            }
-        }
-        let mut body = self.freshen_expr(&body, &mut map);
-        for capture in spilled {
-            body.result.insert(0, capture);
-        }
-        QuoteForm { params, body }
-    }
-
-    /// A variable tail can still grow. An empty or rigid tail cannot.
-    fn tail_is_open(&self, stack: StackId) -> bool {
-        let mut current = self.find_stack(stack);
-        loop {
-            match &self.stacks[current.0 as usize] {
-                StackNode::Cons(rest, _) => current = self.find_stack(*rest),
-                StackNode::Var | StackNode::Template => return true,
-                _ => return false,
-            }
-        }
-    }
-
-    fn realize_operand(&mut self, operand: Operand) -> Result<Operand, Diagnostic> {
+        operand: Operand,
+        stack_before: StackId,
+        frame: &mut Frame,
+        span: Span,
+    ) -> Result<StackId, Diagnostic> {
         match operand {
-            Operand::Pending(pending) => Ok(Operand::Quote(self.realize(pending)?)),
-            other => Ok(other),
+            Operand::Pending(pending) => {
+                let saved_ambient = self.ambient.replace(pending.effect);
+                let saved_locals = std::mem::replace(&mut self.locals, pending.locals);
+                let saved_env = std::mem::replace(&mut frame.env, pending.env);
+                frame.env.push(HashMap::new());
+                self.locals.push(HashMap::new());
+                let mut run_stack = stack_before;
+                for (cap_op, cap_ty) in pending.captures.into_iter().rev() {
+                    frame.stack.push(cap_op);
+                    run_stack = self.stack_cons(run_stack, cap_ty);
+                }
+                let lowered = self.lower_terms(&pending.terms, run_stack, frame);
+                self.locals.pop();
+                frame.env.pop();
+                self.locals = saved_locals;
+                self.ambient = saved_ambient;
+                frame.env = saved_env;
+                lowered
+            }
+            Operand::Quote(quote) => {
+                let arity = quote.params.len();
+                let args = frame.pop_n(self, arity);
+                let args = force_all(self, frame, args)?;
+                let mut map = HashMap::new();
+                for (param, arg) in quote.params.iter().zip(args) {
+                    map.insert(*param, arg);
+                }
+                let body = self.freshen_expr(&quote.body, &mut map);
+                frame.lets.extend(body.lets);
+                frame
+                    .stack
+                    .extend(body.result.into_iter().map(Operand::Local));
+                let mut current = stack_before;
+                for _ in 0..arity {
+                    if let Some((rest, _)) = self.top_slot(current) {
+                        current = rest;
+                    }
+                }
+                for _ in 0..quote.body.result.len() {
+                    let ty = self.ty_var();
+                    current = self.stack_cons(current, ty);
+                }
+                Ok(current)
+            }
+            Operand::Local(fun) => {
+                let Some((arity_in, arity_out)) = self.local_arity(fun) else {
+                    return Err(self.error(span, Error::QuotationArityUnknown));
+                };
+                let args = frame.pop_n(self, arity_in);
+                let expected_in_tys = self
+                    .local_tys
+                    .get(&fun)
+                    .copied()
+                    .and_then(|ty| self.fun_parts(ty))
+                    .filter(|(in_t, in_tys, out_t, _)| in_t == out_t && in_tys.len() == arity_in)
+                    .map(|(_, in_tys, _, _)| in_tys);
+                let args = match expected_in_tys {
+                    Some(tys) => force_all_as(self, frame, args, &tys)?,
+                    None => force_all(self, frame, args)?,
+                };
+                let binds = self.fresh_vec(arity_out);
+                frame.lets.push(Let {
+                    binds: binds.clone(),
+                    value: Value::Apply { fun, args },
+                });
+                frame.stack.extend(binds.into_iter().map(Operand::Local));
+                let mut current = stack_before;
+                for _ in 0..arity_in {
+                    if let Some((rest, _)) = self.top_slot(current) {
+                        current = rest;
+                    }
+                }
+                for _ in 0..arity_out {
+                    let ty = self.ty_var();
+                    current = self.stack_cons(current, ty);
+                }
+                Ok(current)
+            }
+        }
+    }
+
+    /// Frame-lift a `QuoteForm` of arity `(m, n)` by `shift` pass-through values
+    /// underneath it, producing arity `(m + shift, n + shift)`.
+    fn lift_quote_form(&mut self, form: QuoteForm, shift: usize) -> QuoteForm {
+        if shift == 0 {
+            return form;
+        }
+        let pad = self.fresh_vec(shift);
+        let mut params = pad.clone();
+        params.extend(form.params);
+        let mut result = pad;
+        result.extend(form.body.result);
+        QuoteForm {
+            params,
+            body: Expr {
+                lets: form.body.lets,
+                result,
+            },
+        }
+    }
+
+    /// Frame-lift a runtime JS function `fun` of arity `(arity_in, arity_out)`
+    /// by `shift` pass-through values underneath it.
+    fn lift_local_fn(
+        &mut self,
+        fun: LocalId,
+        arity_in: usize,
+        arity_out: usize,
+        shift: usize,
+    ) -> QuoteForm {
+        let pad = self.fresh_vec(shift);
+        let args = self.fresh_vec(arity_in);
+        let binds = self.fresh_vec(arity_out);
+        let mut params = pad.clone();
+        params.extend(args.iter().copied());
+        let mut result = pad;
+        result.extend(binds.iter().copied());
+        QuoteForm {
+            params,
+            body: Expr {
+                lets: vec![Let {
+                    binds,
+                    value: Value::Apply { fun, args },
+                }],
+                result,
+            },
         }
     }
 
@@ -781,8 +974,11 @@ impl Checker {
             current = rest;
             let operand = frame.pop_one(self);
             let id = frame.force(self, operand)?;
-            if let Some(arity) = self.bind_arity.get(&(span, name.clone())) {
-                self.fn_arity.insert(id, *arity);
+            self.note_fn(id, ty);
+            if !self.fn_arity.contains_key(&id) {
+                if let Some(arity) = self.bind_arity.get(&(span, name.clone())) {
+                    self.fn_arity.insert(id, *arity);
+                }
             }
             let scheme = self.binding_scheme(ty);
             bound.push((name.clone(), id, scheme));
@@ -812,55 +1008,44 @@ impl Checker {
             frame.stack.push(Operand::Local(id));
             return Ok(output);
         }
-        let stack = if name == "call" {
-            self.instantiate_callable(stack)
-        } else {
-            stack
-        };
-        if name == "call" {
-            if let Some(output) = self.lower_unsolved_call(span, stack, frame)? {
-                return Ok(output);
-            }
-        }
         let (input, output, constraints) = self.instantiate_use(span, name, stack)?;
         let lowering = builtin::word(name).map(|word| word.lowering);
         match lowering {
             Some(Lowering::Call) => {
-                // The scheme has ascribed the function. A local produced by
-                // `curry` already has that function type; record its arity
-                // before `call` reads the local.
-                self.note_call_arity(frame, input);
-                if !self.arity_ready(input) && !self.frame_call_ready(frame) {
-                    return Err(self.error(span, Error::QuotationArityUnknown));
-                }
-                let produced = self.lower_call(frame)?;
-                // `call` returns `..t`, so the result types sit in that tail.
-                // A result may itself be a quotation. A later `call` needs its arity.
-                self.note_produced(output, produced, frame);
+                let (under, _) = self.top_slot(stack).expect("call stack");
+                let quote = frame.pop_one(self);
+                let produced_before = frame.stack.len();
+                let out_ty = self.eval_in_place(quote, under, frame, span)?;
+                let _ = self.unify_stack(out_ty, output);
+                let produced = frame.stack.len().saturating_sub(
+                    produced_before.saturating_sub(self.cons_len(under)),
+                );
+                let _ = produced;
+                self.note_produced(output, frame.stack.len(), frame);
                 return Ok(output);
             }
             Some(Lowering::Dip { under }) => {
-                self.lower_dip(frame, under as usize)?;
+                self.lower_dip(span, stack, output, frame, under as usize)?;
                 return Ok(output);
             }
             Some(Lowering::Keep { keep }) => {
-                self.lower_keep(frame, keep as usize)?;
+                self.lower_keep(span, stack, output, frame, keep as usize)?;
                 return Ok(output);
             }
             Some(Lowering::Cleave { vals, quots }) => {
-                self.lower_cleave(frame, vals as usize, quots as usize)?;
+                self.lower_cleave(span, stack, output, frame, vals as usize, quots as usize)?;
                 return Ok(output);
             }
             Some(Lowering::Spread { n }) => {
-                self.lower_spread(frame, n as usize)?;
+                self.lower_spread(span, stack, output, frame, n as usize)?;
                 return Ok(output);
             }
             Some(Lowering::Each { n }) => {
-                self.lower_each(frame, n as usize)?;
+                self.lower_each(span, stack, output, frame, n as usize)?;
                 return Ok(output);
             }
             Some(Lowering::If) => {
-                self.lower_if(frame)?;
+                self.lower_if(span, stack, output, frame)?;
                 return Ok(output);
             }
             Some(Lowering::Quote) => {
@@ -868,10 +1053,7 @@ impl Checker {
                 return Ok(output);
             }
             Some(Lowering::Cons) => {
-                // The scheme has ascribed the quotation. A local may only
-                // have that function type, the same way `call` records it.
-                self.note_call_arity(frame, input);
-                self.lower_cons(span, frame)?;
+                self.lower_cons(span, stack, input, output, frame)?;
                 return Ok(output);
             }
             Some(Lowering::Shuffle { take, put }) => {
@@ -880,10 +1062,11 @@ impl Checker {
             }
             None => {}
         }
-        let consumed = self.own_len(input);
+        let expected_args = self.own_tys(input);
+        let consumed = expected_args.len();
         let produced = self.own_len(output);
         let args = frame.pop_n(self, consumed);
-        let args = force_all(self, frame, args)?;
+        let args = force_all_as(self, frame, args, &expected_args)?;
         if let Some(width) = self.ctor_width(name) {
             if width != args.len() {
                 panic!(
@@ -927,8 +1110,10 @@ impl Checker {
             return Err(self.error(span, Error::UndefinedWord(name.to_string())));
         };
         let (input, output, effect, constraints) = self.instantiate_scheme(&scheme, false);
-        self.unify_stack(stack, input)
+        let own_out = self.own_len(output);
+        self.unify_stack_ltr(stack, input)
             .map_err(|message| self.error(span, message))?;
+        self.generalize_output_funs(output, own_out, self.pending_arity.len());
         self.join_effect(effect, span)?;
         Ok((input, output, constraints))
     }
@@ -1218,21 +1403,53 @@ impl Checker {
         Ok(())
     }
 
-    /// `X [P] cons` lowers to `[X P]`. Parameters are bottom to top, and a
-    /// deeper underflow is spliced in at the bottom, so the last parameter is
-    /// the top input. That parameter is `X`. When `P` never pops, `X` stays
-    /// under what `P` pushes and is inserted at the front of the result.
-    fn lower_cons(&mut self, span: Span, frame: &mut Frame) -> Result<(), Diagnostic> {
+    /// `X [P] cons` lowers to `[X P]`. For a `PendingForm`, `X` is captured
+    /// without forcing, so captured quotations still inline when called.
+    fn lower_cons(
+        &mut self,
+        span: Span,
+        stack_before: StackId,
+        input: StackId,
+        output: StackId,
+        frame: &mut Frame,
+    ) -> Result<(), Diagnostic> {
         let quote = frame.pop_one(self);
         let value = frame.pop_one(self);
-        let value = frame.force(self, value)?;
+        let value_ty = self
+            .top_slot(stack_before)
+            .and_then(|(below_q, _)| self.top_slot(below_q))
+            .map(|(_, ty)| ty)
+            .or_else(|| {
+                self.top_slot(input)
+                    .and_then(|(below_q, _)| self.top_slot(below_q))
+                    .map(|(_, ty)| ty)
+            })
+            .unwrap_or_else(|| self.ty_var());
+        let expected_val_ty = self
+            .top_slot(input)
+            .and_then(|(below_q, _)| self.top_slot(below_q))
+            .map(|(_, ty)| ty);
         let built = match quote {
             Operand::Pending(mut pending) => {
-                pending.captures.push(value);
+                let Some((_, result_quote_ty)) = self.top_slot(output) else {
+                    return Err(self.error(span, Error::QuotationArityUnknown));
+                };
+                pending.fun_ty = result_quote_ty;
+                let exposed = self.expose(result_quote_ty);
+                if let TyNode::Fun { effect, .. } = self.tys[exposed.0 as usize] {
+                    pending.effect = effect;
+                }
+                pending.captures.push((value, value_ty));
                 Operand::Pending(pending)
             }
-            Operand::Quote(form) => self.cons_quote(form, value),
-            Operand::Local(fun) => self.cons_fun(span, fun, value)?,
+            Operand::Quote(form) => {
+                let value = frame.force_as(self, value, expected_val_ty)?;
+                self.cons_quote(form, value)
+            }
+            Operand::Local(fun) => {
+                let value = frame.force_as(self, value, expected_val_ty)?;
+                self.cons_fun(span, fun, value)?
+            }
         };
         frame.stack.push(built);
         Ok(())
@@ -1262,7 +1479,7 @@ impl Checker {
         fun: LocalId,
         value: LocalId,
     ) -> Result<Operand, Diagnostic> {
-        let Some((arity_in, arity_out)) = self.fn_arity.get(&fun).copied() else {
+        let Some((arity_in, arity_out)) = self.local_arity(fun) else {
             return Err(self.error(span, Error::QuotationArityUnknown));
         };
         if arity_in == 0 {
@@ -1299,149 +1516,272 @@ impl Checker {
         }))
     }
 
-    fn lower_call(&mut self, frame: &mut Frame) -> Result<usize, Diagnostic> {
+    fn lower_dip(
+        &mut self,
+        span: Span,
+        stack_before: StackId,
+        output: StackId,
+        frame: &mut Frame,
+        under: usize,
+    ) -> Result<(), Diagnostic> {
         let quote = frame.pop_one(self);
-        let quote = self.realize_operand(quote)?;
-        let (arity, produced) = self.quote_arity(&quote);
-        let base = take_base(self, frame, arity)?;
-        let expr = self.reduce_quote(quote, base);
-        frame.lets.extend(expr.lets);
-        frame.stack = expr.result.into_iter().map(Operand::Local).collect();
-        Ok(produced)
-    }
-
-    fn lower_dip(&mut self, frame: &mut Frame, under: usize) -> Result<(), Diagnostic> {
-        let quote = frame.pop_one(self);
-        let quote = self.realize_operand(quote)?;
         let hidden = frame.pop_n(self, under);
-        let (arity, _) = self.quote_arity(&quote);
-        let base = take_base(self, frame, arity)?;
-        let expr = self.reduce_quote(quote, base);
-        frame.lets.extend(expr.lets);
-        frame.stack = expr.result.into_iter().map(Operand::Local).collect();
+        let (mut run_stack, _) = self.top_slot(stack_before).expect("dip quote");
+        for _ in 0..under {
+            run_stack = self.top_slot(run_stack).expect("dip hidden").0;
+        }
+        let out_ty = self.eval_in_place(quote, run_stack, frame, span)?;
+        let mut out_body = output;
+        for _ in 0..under {
+            out_body = self.top_slot(out_body).expect("dip output hidden").0;
+        }
+        let _ = self.unify_stack(out_ty, out_body);
         frame.stack.extend(hidden);
+        self.note_produced(output, frame.stack.len(), frame);
         Ok(())
     }
 
-    fn lower_keep(&mut self, frame: &mut Frame, keep: usize) -> Result<(), Diagnostic> {
+    fn lower_keep(
+        &mut self,
+        span: Span,
+        stack_before: StackId,
+        output: StackId,
+        frame: &mut Frame,
+        keep: usize,
+    ) -> Result<(), Diagnostic> {
         let quote = frame.pop_one(self);
-        let quote = self.realize_operand(quote)?;
         let saved = frame.pop_n(self, keep);
-        let saved = force_all(self, frame, saved)?;
-        frame
-            .stack
-            .extend(saved.iter().copied().map(Operand::Local));
-        let (arity, _) = self.quote_arity(&quote);
-        let base = take_base(self, frame, arity)?;
-        let expr = self.reduce_quote(quote, base);
-        frame.lets.extend(expr.lets);
-        frame.stack = expr.result.into_iter().map(Operand::Local).collect();
-        frame.stack.extend(saved.into_iter().map(Operand::Local));
+        let (run_stack, _) = self.top_slot(stack_before).expect("keep quote");
+        frame.stack.extend(saved.iter().cloned());
+        let out_ty = self.eval_in_place(quote, run_stack, frame, span)?;
+        let mut out_body = output;
+        for _ in 0..keep {
+            out_body = self.top_slot(out_body).expect("keep output saved").0;
+        }
+        let _ = self.unify_stack(out_ty, out_body);
+        frame.stack.extend(saved);
+        self.note_produced(output, frame.stack.len(), frame);
         Ok(())
     }
 
-    /// Every quotation sees the original tail. Only its produced suffix is kept.
+    /// Run a quotation in an isolated sub-frame over `vals` inputs (bottom to top),
+    /// returning the single value it leaves and its inferred type.
+    fn eval_isolated_one(
+        &mut self,
+        span: Span,
+        frame: &mut Frame,
+        quote: Operand,
+        vals: Vec<(Operand, TyId)>,
+    ) -> Result<(Operand, Option<TyId>), Diagnostic> {
+        let mut sub_stack = Vec::with_capacity(vals.len());
+        let mut sub_ty = self.stack_var();
+        for (op, ty) in vals {
+            sub_stack.push(op);
+            sub_ty = self.stack_cons(sub_ty, ty);
+        }
+        let mut sub = Frame {
+            stack: sub_stack,
+            params: Vec::new(),
+            flexible: false,
+            lets: Vec::new(),
+            env: frame.env.clone(),
+        };
+        let sub_out_ty = self.eval_in_place(quote, sub_ty, &mut sub, span)?;
+        frame.lets.extend(sub.lets);
+        if sub.stack.len() != 1 {
+            panic!("combinator quotation left {} values", sub.stack.len());
+        }
+        let res_ty = self.top_slot(sub_out_ty).map(|(_, ty)| ty);
+        Ok((sub.stack.pop().unwrap(), res_ty))
+    }
+
+    fn unify_top_output_tys(&mut self, output: StackId, produced_tys: &[Option<TyId>]) {
+        let mut cur = output;
+        let mut slots = Vec::with_capacity(produced_tys.len());
+        for _ in 0..produced_tys.len() {
+            let Some((rest, ty)) = self.top_slot(cur) else {
+                return;
+            };
+            slots.push(ty);
+            cur = rest;
+        }
+        slots.reverse();
+        for (got, expected) in produced_tys.iter().zip(slots) {
+            if let Some(got_ty) = got {
+                let _ = self.unify_ty(*got_ty, expected);
+            }
+        }
+    }
+
     fn lower_cleave(
         &mut self,
+        span: Span,
+        stack_before: StackId,
+        output: StackId,
         frame: &mut Frame,
         vals: usize,
         quots: usize,
     ) -> Result<(), Diagnostic> {
         let quotes = frame.pop_n(self, quots);
         let values = frame.pop_n(self, vals);
-        let values = force_all(self, frame, values)?;
-        let below = drain_results(self, frame)?;
-        let mut outputs = Vec::new();
-        for quote in quotes {
-            let quote = self.realize_operand(quote)?;
-            let mut base = below.clone();
-            base.extend(values.iter().copied());
-            outputs.extend(self.produce(frame, quote, base)?);
+        let mut cur = stack_before;
+        for _ in 0..quots {
+            cur = self.top_slot(cur).expect("cleave quote").0;
         }
-        restore(frame, below, outputs);
+        let mut val_tys = Vec::with_capacity(vals);
+        for _ in 0..vals {
+            let (rest, ty) = self.top_slot(cur).expect("cleave val");
+            val_tys.push(ty);
+            cur = rest;
+        }
+        val_tys.reverse();
+        let mut outputs = Vec::with_capacity(quots);
+        let mut output_tys = Vec::with_capacity(quots);
+        for quote in quotes {
+            let input_vals = values
+                .iter()
+                .cloned()
+                .zip(val_tys.iter().copied())
+                .collect();
+            let (op, ty) = self.eval_isolated_one(span, frame, quote, input_vals)?;
+            outputs.push(op);
+            output_tys.push(ty);
+        }
+        self.unify_top_output_tys(output, &output_tys);
+        frame.stack.extend(outputs);
+        self.note_produced(output, quots, frame);
         Ok(())
     }
 
-    fn lower_spread(&mut self, frame: &mut Frame, n: usize) -> Result<(), Diagnostic> {
+    fn lower_spread(
+        &mut self,
+        span: Span,
+        stack_before: StackId,
+        output: StackId,
+        frame: &mut Frame,
+        n: usize,
+    ) -> Result<(), Diagnostic> {
         let quotes = frame.pop_n(self, n);
         let values = frame.pop_n(self, n);
-        let values = force_all(self, frame, values)?;
-        let below = drain_results(self, frame)?;
-        let mut outputs = Vec::new();
-        for (value, quote) in values.into_iter().zip(quotes) {
-            let quote = self.realize_operand(quote)?;
-            let mut base = below.clone();
-            base.push(value);
-            outputs.extend(self.produce(frame, quote, base)?);
+        let mut cur = stack_before;
+        for _ in 0..n {
+            cur = self.top_slot(cur).expect("spread quote").0;
         }
-        restore(frame, below, outputs);
+        let mut val_tys = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (rest, ty) = self.top_slot(cur).expect("spread val");
+            val_tys.push(ty);
+            cur = rest;
+        }
+        val_tys.reverse();
+        let mut outputs = Vec::with_capacity(n);
+        let mut output_tys = Vec::with_capacity(n);
+        for ((value, ty), quote) in values.into_iter().zip(val_tys).zip(quotes) {
+            let (op, res_ty) = self.eval_isolated_one(span, frame, quote, vec![(value, ty)])?;
+            outputs.push(op);
+            output_tys.push(res_ty);
+        }
+        self.unify_top_output_tys(output, &output_tys);
+        frame.stack.extend(outputs);
+        self.note_produced(output, n, frame);
         Ok(())
     }
 
-    fn lower_each(&mut self, frame: &mut Frame, n: usize) -> Result<(), Diagnostic> {
-        let quote = frame.pop_one(self);
-        let quote = self.realize_operand(quote)?;
-        let values = frame.pop_n(self, n);
-        let values = force_all(self, frame, values)?;
-        let below = drain_results(self, frame)?;
-        let mut outputs = Vec::new();
-        for value in values {
-            let mut base = below.clone();
-            base.push(value);
-            outputs.extend(self.produce(frame, quote.clone(), base)?);
-        }
-        restore(frame, below, outputs);
-        Ok(())
-    }
-
-    /// `reduce_quote` returns the untouched tail plus the quotation's outputs.
-    /// The suffix is the outputs alone.
-    fn produce(
+    fn lower_each(
         &mut self,
+        span: Span,
+        stack_before: StackId,
+        output: StackId,
         frame: &mut Frame,
-        quote: Operand,
-        base: Vec<LocalId>,
-    ) -> Result<Vec<LocalId>, Diagnostic> {
-        let (_, produced) = self.quote_arity(&quote);
-        let expr = self.reduce_quote(quote, base);
-        frame.lets.extend(expr.lets);
-        if produced > expr.result.len() {
-            panic!(
-                "quotation produced {produced}, the result has {}",
-                expr.result.len()
-            );
+        n: usize,
+    ) -> Result<(), Diagnostic> {
+        let quote = frame.pop_one(self);
+        let values = frame.pop_n(self, n);
+        let mut cur = self.top_slot(stack_before).expect("each quote").0;
+        let mut val_tys = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (rest, ty) = self.top_slot(cur).expect("each val");
+            val_tys.push(ty);
+            cur = rest;
         }
-        let start = expr.result.len() - produced;
-        Ok(expr.result[start..].to_vec())
+        val_tys.reverse();
+        let mut outputs = Vec::with_capacity(n);
+        let mut output_tys = Vec::with_capacity(n);
+        for (value, ty) in values.into_iter().zip(val_tys) {
+            let (op, res_ty) =
+                self.eval_isolated_one(span, frame, quote.clone(), vec![(value, ty)])?;
+            outputs.push(op);
+            output_tys.push(res_ty);
+        }
+        self.unify_top_output_tys(output, &output_tys);
+        frame.stack.extend(outputs);
+        self.note_produced(output, n, frame);
+        Ok(())
     }
 
-    fn lower_if(&mut self, frame: &mut Frame) -> Result<(), Diagnostic> {
+    fn lower_if(
+        &mut self,
+        span: Span,
+        stack_before: StackId,
+        output: StackId,
+        frame: &mut Frame,
+    ) -> Result<(), Diagnostic> {
         let else_quote = frame.pop_one(self);
         let then_quote = frame.pop_one(self);
         let cond = frame.pop_one(self);
-        let then_quote = self.realize_operand(then_quote)?;
-        let else_quote = self.realize_operand(else_quote)?;
         let cond = frame.force(self, cond)?;
-        let arity = self
-            .quote_arity(&then_quote)
-            .0
-            .max(self.quote_arity(&else_quote).0);
-        let base = take_base(self, frame, arity)?;
-        let yes = self.reduce_quote(then_quote, base.clone());
-        let no = self.reduce_quote(else_quote, base);
-        if yes.result.len() != no.result.len() {
+        let (below_else, _) = self.top_slot(stack_before).expect("if else");
+        let (below_then, _) = self.top_slot(below_else).expect("if then");
+        let (under_bool, _) = self.top_slot(below_then).expect("if bool");
+        let base = drain_results(self, frame)?;
+
+        let mut yes_frame = Frame {
+            stack: base.iter().copied().map(Operand::Local).collect(),
+            params: Vec::new(),
+            flexible: false,
+            lets: Vec::new(),
+            env: frame.env.clone(),
+        };
+        let yes_out = self.eval_in_place(then_quote, under_bool, &mut yes_frame, span)?;
+        let _ = self.unify_stack(yes_out, output);
+        let yes_result = drain_results_as(self, &mut yes_frame, output)?;
+
+        let mut no_frame = Frame {
+            stack: base.into_iter().map(Operand::Local).collect(),
+            params: Vec::new(),
+            flexible: false,
+            lets: Vec::new(),
+            env: frame.env.clone(),
+        };
+        let no_out = self.eval_in_place(else_quote, under_bool, &mut no_frame, span)?;
+        let _ = self.unify_stack(no_out, output);
+        let no_result = drain_results_as(self, &mut no_frame, output)?;
+
+        if yes_result.len() != no_result.len() {
             panic!(
                 "if branches produced {} and {} values",
-                yes.result.len(),
-                no.result.len()
+                yes_result.len(),
+                no_result.len()
             );
         }
-        let binds = self.fresh_vec(yes.result.len());
+        let binds = self.fresh_vec(yes_result.len());
         frame.lets.push(Let {
             binds: binds.clone(),
-            value: Value::If { cond, yes, no },
+            value: Value::If {
+                cond,
+                yes: Expr {
+                    lets: yes_frame.lets,
+                    result: yes_result,
+                },
+                no: Expr {
+                    lets: no_frame.lets,
+                    result: no_result,
+                },
+            },
         });
+        let produced = binds.len();
         frame.stack = binds.into_iter().map(Operand::Local).collect();
+        self.note_produced(output, produced, frame);
         Ok(())
     }
 
@@ -1539,7 +1879,7 @@ impl Checker {
                 return Err(self.error(clause.span, message));
             }
             self.assumptions = saved;
-            let result = drain_results(self, &mut arm)?;
+            let result = drain_results_as(self, &mut arm, expected)?;
             choices.push(Choice {
                 conds,
                 body: Expr {
@@ -1931,72 +2271,19 @@ impl Checker {
     }
 
     fn note_fn(&mut self, id: LocalId, ty: TyId) {
-        if let Some(arity) = self.fun_arity(ty) {
-            self.fn_arity.insert(id, arity);
-        }
-    }
-
-    fn frame_call_ready(&self, frame: &Frame) -> bool {
-        match frame.stack.last() {
-            Some(Operand::Quote(_)) | Some(Operand::Pending(_)) => true,
-            Some(Operand::Local(id)) => self.fn_arity.contains_key(id),
-            _ => false,
-        }
-    }
-
-    fn quote_arity(&self, quote: &Operand) -> (usize, usize) {
-        match quote {
-            Operand::Quote(quote) => (quote.params.len(), quote.body.result.len()),
-            Operand::Local(id) => self
-                .fn_arity
-                .get(id)
-                .copied()
-                .unwrap_or_else(|| panic!("function local v{id} has no recorded arity")),
-            Operand::Pending(_) => panic!("quotation was not realized"),
-        }
-    }
-
-    fn reduce_quote(&mut self, quote: Operand, base: Vec<LocalId>) -> Expr {
-        match quote {
-            Operand::Quote(quote) => {
-                let arity = quote.params.len();
-                if base.len() < arity {
-                    panic!(
-                        "quotation needs {arity} values, the caller has {}",
-                        base.len()
-                    );
-                }
-                let split = base.len() - arity;
-                let mut map = HashMap::new();
-                for (param, arg) in quote.params.iter().zip(&base[split..]) {
-                    map.insert(*param, *arg);
-                }
-                let body = self.freshen_expr(&quote.body, &mut map);
-                Expr {
-                    lets: body.lets,
-                    result: base[..split].iter().copied().chain(body.result).collect(),
-                }
+        self.local_tys.insert(id, ty);
+        if !self.fn_arity.contains_key(&id) {
+            if let Some(arity) = self.fun_arity(ty) {
+                self.fn_arity.insert(id, arity);
             }
-            Operand::Local(fun) => {
-                let (arity, produced) = self.fn_arity[&fun];
-                if base.len() < arity {
-                    panic!("call needs {arity} values, the caller has {}", base.len());
-                }
-                let split = base.len() - arity;
-                let binds = self.fresh_vec(produced);
-                Expr {
-                    lets: vec![Let {
-                        binds: binds.clone(),
-                        value: Value::Apply {
-                            fun,
-                            args: base[split..].to_vec(),
-                        },
-                    }],
-                    result: base[..split].iter().copied().chain(binds).collect(),
-                }
-            }
-            Operand::Pending(_) => panic!("quotation was not realized"),
         }
+    }
+
+    fn local_arity(&self, id: LocalId) -> Option<(usize, usize)> {
+        self.fn_arity
+            .get(&id)
+            .copied()
+            .or_else(|| self.local_tys.get(&id).and_then(|ty| self.fun_arity(*ty)))
     }
 
     fn freshen_expr(&mut self, expr: &Expr, map: &mut HashMap<LocalId, LocalId>) -> Expr {
@@ -2005,6 +2292,9 @@ impl Checker {
             let binds = self.fresh_vec(let_.binds.len());
             for (old, new) in let_.binds.iter().zip(&binds) {
                 map.insert(*old, *new);
+                if let Some(ty) = self.local_tys.get(old).copied() {
+                    self.note_fn(*new, ty);
+                }
                 if let Some(arity) = self.fn_arity.get(old).copied() {
                     self.fn_arity.insert(*new, arity);
                 }
@@ -2034,6 +2324,9 @@ impl Checker {
                 for old in &quote.params {
                     let new = self.fresh_local();
                     inner.insert(*old, new);
+                    if let Some(ty) = self.local_tys.get(old).copied() {
+                        self.note_fn(new, ty);
+                    }
                     if let Some(arity) = self.fn_arity.get(old).copied() {
                         self.fn_arity.insert(new, arity);
                     }
@@ -2166,7 +2459,7 @@ impl Checker {
     }
 
     /// Prefix length that stops at the tail node instead of following its link.
-    fn own_len(&self, mut current: StackId) -> usize {
+    pub(super) fn own_len(&self, mut current: StackId) -> usize {
         let mut count = 0;
         loop {
             match &self.stacks[current.0 as usize] {
@@ -2212,10 +2505,7 @@ impl Checker {
             let Operand::Local(id) = operand else {
                 continue;
             };
-            let Some(arity) = self.fun_arity(*ty) else {
-                continue;
-            };
-            self.fn_arity.insert(*id, arity);
+            self.note_fn(*id, *ty);
         }
     }
 
@@ -2231,113 +2521,19 @@ impl Checker {
             let Operand::Local(id) = operand else {
                 continue;
             };
-            let Some(arity) = self.fun_arity(ty) else {
-                continue;
-            };
-            self.fn_arity.insert(*id, arity);
+            self.note_fn(*id, ty);
         }
     }
 
-    /// The function's own prefix. A tail linked on later is not part of the arity:
-    /// [`prefix_len`] stops at that link instead of following it.
-    /// Two distinct naked tails are not an arity: the prefix has not been written.
-    /// One shared tail, or an empty tail, is arity `(0, 0)`.
+    /// Exact arity `(in_n, out_n)` of a function type, computed algebraically
+    /// by splitting input and output above their canonical bottom tails.
+    /// Two distinct tails mean the arity is not fixed (`None`).
     pub(crate) fn fun_arity(&self, ty: TyId) -> Option<(usize, usize)> {
-        let ty = self.expose(ty);
-        let TyNode::Fun(input, output, _) = &self.tys[ty.0 as usize] else {
+        let (in_tail, in_items, out_tail, out_items) = self.fun_parts(ty)?;
+        if in_tail != out_tail {
             return None;
-        };
-        let input_n = self.prefix_len(*input);
-        let output_n = self.prefix_len(*output);
-        if input_n == 0 && output_n == 0 && self.open_tail(*input) && self.open_tail(*output) {
-            let inn = self.find_stack(*input);
-            let out = self.find_stack(*output);
-            if inn != out {
-                return None;
-            }
         }
-        Some((input_n, output_n))
-    }
-
-    fn open_tail(&self, stack: StackId) -> bool {
-        matches!(
-            self.stacks[self.find_stack(stack).0 as usize],
-            StackNode::Var | StackNode::Template
-        )
-    }
-
-    /// `call` of a local whose function type is fixed by an enclosing quotation.
-    /// The fresh lowering has not ascribed that type yet. The check pass stored
-    /// the arity. Shape the stack from it instead of from `(..s -- ..t)`.
-    fn lower_unsolved_call(
-        &mut self,
-        span: Span,
-        stack: StackId,
-        frame: &mut Frame,
-    ) -> Result<Option<StackId>, Diagnostic> {
-        let Some(Operand::Local(id)) = frame.stack.last().cloned() else {
-            return Ok(None);
-        };
-        let Some(&(arity_in, arity_out)) = self.fn_arity.get(&id) else {
-            return Ok(None);
-        };
-        // A function type that already has a prefix must go through `call`'s
-        // scheme. Replacing it with fresh results would drop a nested
-        // function, and the next `call` would have no arity.
-        // Element types may still be variables. The prefix is what matters.
-        if self.known_fun_on(stack) {
-            return Ok(None);
-        }
-        let output = self.stack_for_arity(stack, arity_in, arity_out, span)?;
-        let produced = self.lower_call(frame)?;
-        if produced != arity_out {
-            panic!("call produces {arity_out}, lowered {produced}");
-        }
-        self.note_produced(output, produced, frame);
-        Ok(Some(output))
-    }
-
-    fn known_fun_on(&self, stack: StackId) -> bool {
-        let id = self.find_stack(stack);
-        let StackNode::Cons(_, ty) = self.stacks[id.0 as usize].clone() else {
-            return false;
-        };
-        self.fun_arity(ty).is_some()
-    }
-
-    /// The operand is a local and the scheme gave it a function type.
-    fn note_call_arity(&mut self, frame: &Frame, input: StackId) {
-        let Some(Operand::Local(id)) = frame.stack.last().cloned() else {
-            return;
-        };
-        if self.fn_arity.contains_key(&id) {
-            return;
-        }
-        let id_stack = self.find_stack(input);
-        let StackNode::Cons(_, ty) = self.stacks[id_stack.0 as usize].clone() else {
-            return;
-        };
-        self.note_fn(id, ty);
-    }
-
-    fn stack_for_arity(
-        &mut self,
-        stack: StackId,
-        arity_in: usize,
-        arity_out: usize,
-        span: Span,
-    ) -> Result<StackId, Diagnostic> {
-        let (under, _) = self.pop_slot(stack, span)?;
-        let mut current = under;
-        for _ in 0..arity_in {
-            let (rest, _) = self.pop_slot(current, span)?;
-            current = rest;
-        }
-        for _ in 0..arity_out {
-            let ty = self.ty_var();
-            current = self.stack_cons(current, ty);
-        }
-        Ok(current)
+        Some((in_items.len(), out_items.len()))
     }
 }
 
@@ -2355,14 +2551,32 @@ fn pat_test(lit: &Lit) -> PatTest {
     }
 }
 
-fn restore(frame: &mut Frame, below: Vec<LocalId>, outputs: Vec<LocalId>) {
-    frame.stack = below.into_iter().map(Operand::Local).collect();
-    frame.stack.extend(outputs.into_iter().map(Operand::Local));
-}
-
 fn drain_results(checker: &mut Checker, frame: &mut Frame) -> Result<Vec<LocalId>, Diagnostic> {
     let operands: Vec<_> = frame.stack.drain(..).collect();
     force_all(checker, frame, operands)
+}
+
+fn drain_results_as(
+    checker: &mut Checker,
+    frame: &mut Frame,
+    expected_stack: StackId,
+) -> Result<Vec<LocalId>, Diagnostic> {
+    let tys = checker.cons_tys(expected_stack);
+    drain_results_as_tys(checker, frame, &tys)
+}
+
+fn drain_results_as_tys(
+    checker: &mut Checker,
+    frame: &mut Frame,
+    expected_tys: &[TyId],
+) -> Result<Vec<LocalId>, Diagnostic> {
+    let operands: Vec<_> = frame.stack.drain(..).collect();
+    if expected_tys.len() >= operands.len() {
+        let start = expected_tys.len() - operands.len();
+        force_all_as(checker, frame, operands, &expected_tys[start..])
+    } else {
+        force_all(checker, frame, operands)
+    }
 }
 
 fn force_all(
@@ -2377,24 +2591,18 @@ fn force_all(
     Ok(ids)
 }
 
-/// The whole operand stack, after padding a flexible tail so a quotation can
-/// take `min` arguments from the top.
-fn take_base(
+fn force_all_as(
     checker: &mut Checker,
     frame: &mut Frame,
-    min: usize,
+    operands: Vec<Operand>,
+    expected_tys: &[TyId],
 ) -> Result<Vec<LocalId>, Diagnostic> {
-    if frame.stack.len() < min {
-        let deficit = min - frame.stack.len();
-        if !frame.flexible {
-            panic!(
-                "quotation needs {min} values, the caller has {}",
-                frame.stack.len()
-            );
-        }
-        frame.prepend_params(checker, deficit);
+    let mut ids = Vec::with_capacity(operands.len());
+    for (index, operand) in operands.into_iter().enumerate() {
+        let expected = expected_tys.get(index).copied();
+        ids.push(frame.force_as(checker, operand, expected)?);
     }
-    drain_results(checker, frame)
+    Ok(ids)
 }
 
 fn place_is_exported(module: &crate::ast::Module, name: &str) -> bool {
@@ -3964,6 +4172,17 @@ if (use() !== 6) throw new Error("curry " + use());
     }
 
     #[test]
+    fn call_uses_function_arity_without_a_binder() {
+        js(r#"
+: foreign nadd ( Num Num -- Num )
+: run ( Num (Num -- Num) -- Num )
+  [ call ] call
+: use ( -- Num )
+  2 [ 3 nadd ] run
+"#);
+    }
+
+    #[test]
     fn call_runs_a_function_bound_in_the_quotation() {
         run(
             r#"
@@ -3972,7 +4191,7 @@ if (use() !== 6) throw new Error("curry " + use());
 : foreign push ( (Array a) a -- (Array a) )
 
 : run ( Num (Num -- Num) -- Num )
-  [ x f -> x f call ] call
+  [ call ] call
 
 : applyArray ( a b. (Array a) (Array (a -- b)) -- (Array b) )
   xs fs ->
@@ -4516,6 +4735,194 @@ if (bumped() !== 11) throw new Error("bumped " + bumped());
 if (base() !== 11) throw new Error("stored " + base());
 if (outer() !== 11) throw new Error("outer " + outer());
 if (scaled() !== 10) throw new Error("scale stayed " + scaled());
+"#,
+        );
+    }
+
+    #[test]
+    fn javascript_runs_quotation_arithmetic() {
+        run(
+            r#"
+: foreign nadd ( Num Num -- Num )
+: foreign nmul ( Num Num -- Num )
+: foreign amap ( (Array a) (a -- b) -- (Array b) )
+
+; Person = Person name : Str, age : Num
+; Box = Box inner : Person, tag : Num
+
+: dup2Call ( Num (Num -- Num) -- Num (Num -- Num) Num )
+  dup2 call
+
+: dup2Lit ( Num -- Num (Num -- Num) Num )
+  [ 10 nadd ] dup2 call
+
+: consCopy ( Num (Num -- Num) -- ( -- Num ) Num )
+  cons dup call
+
+: consTwice ( Num (Num -- Num) -- Num Num )
+  cons dup call swap call
+
+: dupConsZero ( Num -- ( -- Num ) ( -- Num Num ) )
+  [ 1 ] dup rot swap cons
+
+: multiCons ( Num Num Num -- Num )
+  [ nadd nadd ] cons cons cons call
+
+: nestedCall ( Num (Num -- Num) -- Num )
+  [ [ call ] call ] call
+
+: compose ( a b c. (a -- b) (b -- c) -- (a -- c) )
+  f g -> [ f call g call ]
+
+: composeCons ( a b c. (a -- b) (b -- c) -- (a -- c) )
+  [ [ call ] dip call ] cons cons
+
+: higher ( a b. ((a -- b) -- b) (a -- b) -- b )
+  swap call
+
+: useHigher ( -- Num )
+  [ 1 swap call ] [ 2 nadd ] higher
+
+: dropAsNip ( -- (Num Num -- Num) )
+  [ drop ]
+
+: liftParam ( (Num -- ) -- (Num Num -- Num) )
+  dup drop
+
+: liftBoth ( -- (Num -- ) (Num Num -- Num) )
+  [ drop ] dup
+
+: liftQuote ( Num -- (Num -- Num Num) )
+  quote
+
+: run2 ( Num Num (Num Num -- Num) -- Num )
+  call
+
+: passLifted ( (Num -- ) -- Num )
+  10 20 rot run2
+
+: join1 ( Bool -- (Num Num -- Num) )
+  [ [ drop ] ] [ [ nip ] ] if
+
+: join2 ( Bool -- (Num Num -- Num) )
+  [ [ nip ] ] [ [ drop ] ] if
+
+: dynChoose ( Num Num Bool (Num -- ) (Num Num -- Num) -- Num )
+  [ if ] cons cons call
+
+: arrFns ( -- (Array (Num Num -- Num)) )
+  < [ drop ] [ nip ] >
+
+: chainField ( Box -- Str )
+  [ inner>> name>> ] call
+
+: getter ( -- (Person -- Str) )
+  [ name>> ]
+
+: allNames ( (Array Person) -- (Array Str) )
+  [ name>> ] amap
+
+: bumpAge ( Person -- Person )
+  [ dup age>> 1 nadd >>age ] call
+
+: foreign nsub ( Num Num -- Num )
+: foreign ngt ( Num Num -- Bool )
+
+: loopRec ( a (a -- Bool) (a -- a) -- a )
+  [ dup2 call ] dip swap
+  [ swapd [ call ] keep swapd loopRec ]
+  [ drop2 ] if
+
+: countDown ( Num -- Num )
+  [ 0 ngt ] [ 1 nsub ] loopRec
+
+: dupCallFn ( -- (( -- Bool ) -- ( -- Bool ) Bool) )
+  [ dup call ]
+
+& Boxable f
+  wrap ( a -- (f a) )
+
+# Boxable Array
+  wrap = wrapArr
+
+: foreign wrapArr ( a -- (Array a) )
+: foreign aconcat ( (Array a) (Array a) -- (Array a) )
+
+: dipResolvesClass ( Num (Array Num) -- (Array Num) )
+  [ [ wrap ] call ] dip aconcat
+"#,
+            r#"
+function nadd(a, b) { return a + b; }
+function nmul(a, b) { return a * b; }
+function nsub(a, b) { return a - b; }
+function ngt(a, b) { return a > b; }
+function amap(xs, f) { return xs.map(f); }
+function wrapArr(x) { return [x]; }
+function aconcat(a, b) { return a.concat(b); }
+
+const [d0, df, d1] = dup2Call(5, (x) => x * 2);
+if (d0 !== 5 || d1 !== 10 || df(7) !== 14) throw new Error("dup2Call");
+
+const [l0, lf, l1] = dup2Lit(5);
+if (l0 !== 5 || l1 !== 15 || lf(2) !== 12) throw new Error("dup2Lit");
+
+const [cf, cv] = consCopy(5, (x) => x + 3);
+if (cv !== 8 || cf() !== 8) throw new Error("consCopy");
+
+const [t0, t1] = consTwice(5, (x) => x + 3);
+if (t0 !== 8 || t1 !== 8) throw new Error("consTwice");
+
+const [z0, z1] = dupConsZero(42);
+if (z0() !== 1) throw new Error("dupConsZero z0 " + z0());
+const [za, zb] = z1();
+if (za !== 42 || zb !== 1) throw new Error("dupConsZero z1 " + [za, zb]);
+
+if (multiCons(1, 2, 3) !== 6) throw new Error("multiCons");
+if (nestedCall(4, (x) => x + 5) !== 9) throw new Error("nestedCall");
+
+const c1 = compose((x) => x + 1, (x) => x * 3);
+if (c1(4) !== 15) throw new Error("compose " + c1(4));
+
+const c2 = composeCons((x) => x + 1, (x) => x * 3);
+if (c2(4) !== 15) throw new Error("composeCons " + c2(4));
+
+if (useHigher() !== 3) throw new Error("useHigher " + useHigher());
+if (dropAsNip()(10, 20) !== 10) throw new Error("dropAsNip");
+
+let seen = 0;
+const lifted = liftParam((x) => { seen = x; });
+if (lifted(10, 20) !== 10 || seen !== 20) throw new Error("liftParam " + seen);
+
+const [lb0, lb1] = liftBoth();
+if (lb0(99) !== undefined || lb1(10, 20) !== 10) throw new Error("liftBoth");
+
+const [lq0, lq1] = liftQuote(99)(10);
+if (lq0 !== 10 || lq1 !== 99) throw new Error("liftQuote " + [lq0, lq1]);
+
+let seen2 = 0;
+if (passLifted((x) => { seen2 = x; }) !== 10 || seen2 !== 20) throw new Error("passLifted " + seen2);
+
+if (join1(true)(10, 20) !== 10 || join1(false)(10, 20) !== 20) throw new Error("join1");
+if (join2(true)(10, 20) !== 20 || join2(false)(10, 20) !== 10) throw new Error("join2");
+
+let seen3 = 0;
+const rTrue = dynChoose(10, 20, true, (x) => { seen3 = x; }, (a, b) => b);
+const rFalse = dynChoose(10, 20, false, (x) => { seen3 = x; }, (a, b) => b);
+if (rTrue !== 10 || seen3 !== 20 || rFalse !== 20) throw new Error("dynChoose");
+
+const fns = arrFns();
+if (fns[0](10, 20) !== 10 || fns[1](10, 20) !== 20) throw new Error("arrFns");
+
+const ada = Person("Ada", 36);
+const bob = Person("Bob", 40);
+if (chainField(Box(ada, 1)) !== "Ada") throw new Error("chainField");
+if (getter()(ada) !== "Ada") throw new Error("getter");
+if (allNames([ada, bob]).join(",") !== "Ada,Bob") throw new Error("allNames");
+if (bumpAge(ada).age !== 37 || ada.age !== 36) throw new Error("bumpAge");
+if (countDown(5) !== 0 || countDown(0) !== 0 || countDown(-2) !== -2) throw new Error("countDown");
+const [dcFn, dcRes] = dupCallFn()(() => true);
+if (dcRes !== true || dcFn() !== true) throw new Error("dupCallFn");
+if (dipResolvesClass(1, [2, 3]).join(",") !== "1,2,3") throw new Error("dipResolvesClass");
 "#,
         );
     }
