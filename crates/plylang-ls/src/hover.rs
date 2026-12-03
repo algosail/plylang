@@ -6,19 +6,19 @@
 
 use std::path::Path;
 
-use crate::ast::{
+use plylang::ast::{
     method_doc, method_line, scheme_string, type_string, Ctor, Data, Def, Item, Module, Place,
     Probe, Scheme, Stack, StackEffect, StackTail, Synonym, Type,
 };
-use crate::build::{load_surface, stack_sites};
-use crate::builtin;
-use crate::check::StackAt;
-use crate::lexer::tokenize;
-use crate::parser::{is_upper, parse};
-use crate::paths::mode_from_path;
-use crate::span::Span;
-use crate::surface::{self, Found};
-use crate::token::{Token, TokenKind};
+use plylang::load_surface;
+use plylang::builtin;
+use plylang::StackAt;
+use plylang::lexer::tokenize;
+use plylang::{is_upper, parse};
+use plylang::mode_from_path;
+use plylang::span::Span;
+use plylang::surface::{self, Found};
+use plylang::token::{Token, TokenKind};
 
 pub struct Hover {
     pub span: Span,
@@ -26,8 +26,9 @@ pub struct Hover {
 }
 
 /// `line` and `character` are the 0-based UTF-16 position LSP sends.
+#[cfg(test)]
 pub fn hover(source: &str, path: &Path, line: u32, character: u32) -> Option<Hover> {
-    let sites = stack_sites(path, source);
+    let sites = plylang::stack_sites(path, source);
     hover_with_sites(source, path, line, character, &sites)
 }
 
@@ -439,7 +440,7 @@ fn synonym_line(synonym: &Synonym) -> String {
         out.push_str(param);
     }
     out.push(' ');
-    out.push_str(&crate::ast::type_string(&synonym.rhs));
+    out.push_str(&type_string(&synonym.rhs));
     out
 }
 
@@ -536,7 +537,7 @@ mod tests {
     use std::path::Path;
 
     use super::hover;
-    use crate::buffer_notes;
+    use plylang::buffer_notes;
 
     #[test]
     fn hovers_a_class_method_with_its_constraint() {
@@ -1096,8 +1097,49 @@ mod tests {
         let character = source[line_start..offset].encode_utf16().count() as u32;
         (line, character)
     }
+
+    #[test]
+    fn hovers_a_local_import_with_doc() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "plylang-hover-local-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("src/Data")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{
+  "name": "app",
+  "type": "module",
+  "ply": { "source": "src", "out": "dist", "foreign": "foreign", "language": 1 },
+  "exports": {
+    "./Data/Num": { "ply": "./dist/Data/Num.d.ply", "import": "./dist/Data/Num.js" },
+    "./App": { "ply": "./dist/App.d.ply", "import": "./dist/App.js" }
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/Data/Num.ply"),
+            "@ add\n\n.. Add two integers.\n: add ( Int Int -- Int )\n  drop\n",
+        )
+        .unwrap();
+        let app_source = "@ twice\n~ \"Data/Num\" add\n\n: twice ( Int -- Int )\n  dup add\n";
+        let app_path = dir.join("src/App.ply");
+        std::fs::write(&app_path, app_source).unwrap();
+        let line = app_source.lines().nth(4).unwrap();
+        let found = hover(app_source, &app_path, 4, line.find("add").unwrap() as u32).unwrap();
+        assert_eq!(
+            found.contents,
+            "```ply\n: add ( Int Int -- Int )\n```\n\nAdd two integers.\n\n```ply\nInt Int\nInt\n```"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn offset_at(source: &str, line: u32, character: u32) -> u32 {
-    crate::span::byte_offset(source, line, character)
+    plylang::byte_offset(source, line, character)
 }

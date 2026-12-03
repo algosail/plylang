@@ -14,7 +14,7 @@ use crate::ast::{
     Type,
 };
 
-pub(crate) enum Found {
+pub enum Found {
     Data(Data),
     Synonym(Synonym),
     Def(Def),
@@ -24,7 +24,7 @@ pub(crate) enum Found {
 
 /// `true` when this file declares `name` as a type, constructor, synonym,
 /// word, class, or method. The `@` list is not consulted.
-pub(crate) fn defines(module: &Module, name: &str) -> bool {
+pub fn defines(module: &Module, name: &str) -> bool {
     module.items.iter().any(|item| match item {
         Item::Data(data) => data.name == name || data.ctors.iter().any(|ctor| ctor.name == name),
         Item::Synonym(synonym) => synonym.name == name,
@@ -55,7 +55,7 @@ fn local_instance_word(module: &Module, name: &str) -> bool {
 }
 
 /// Names this module itself publishes. Re-exports are not included.
-pub(crate) fn own_public_names(module: &Module) -> Vec<String> {
+pub fn own_public_names(module: &Module) -> Vec<String> {
     match &module.exports {
         Exports::List(list) => {
             let mut names = Vec::new();
@@ -164,7 +164,7 @@ fn push(names: &mut Vec<String>, seen: &mut HashSet<String>, name: String) {
 type Load<'a> = dyn FnMut(&Path, &str) -> Option<(PathBuf, Module)> + 'a;
 
 /// Names on this module's `@` list.
-pub(crate) fn public_names(module: &Module) -> Vec<String> {
+pub fn public_names(module: &Module) -> Vec<String> {
     match &module.exports {
         Exports::List(list) => {
             let mut names = Vec::new();
@@ -179,7 +179,7 @@ pub(crate) fn public_names(module: &Module) -> Vec<String> {
 }
 
 /// The file that publishes `name`. An unlisted definition is not a result.
-pub(crate) fn lookup(
+pub fn lookup(
     module: &Module,
     from: &Path,
     name: &str,

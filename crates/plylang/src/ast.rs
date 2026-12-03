@@ -157,7 +157,7 @@ pub struct Ctor {
 }
 
 impl Ctor {
-    pub(crate) fn field_tys(&self) -> Vec<Type> {
+    pub fn field_tys(&self) -> Vec<Type> {
         self.fields.iter().map(|field| field.ty.clone()).collect()
     }
 }
@@ -761,7 +761,7 @@ fn write_ctor_fields(formatter: &mut fmt::Formatter<'_>, fields: &[CtorField]) -
     )
 }
 
-pub(crate) fn type_string(ty: &Type) -> String {
+pub fn type_string(ty: &Type) -> String {
     match ty {
         Type::Var(name) | Type::Ctor(name) => name.clone(),
         Type::App(head, args) => {

@@ -1,0 +1,2312 @@
+use std::fs;
+use std::process::Command;
+
+use super::{javascript, to_anf};
+use crate::parser::parse;
+use crate::paths::ParseMode;
+
+fn module(body: &str) -> crate::ast::Module {
+    parse(body, ParseMode::Source).unwrap_or_else(|error| panic!("{}\n{body}", error.message))
+}
+
+fn anf(body: &str) -> String {
+    let module = module(body);
+    to_anf(&module)
+        .unwrap_or_else(|error| panic!("{}\n{body}", error.message))
+        .to_string()
+}
+
+fn js(body: &str) -> String {
+    let module = module(body);
+    javascript(&module).unwrap_or_else(|error| panic!("{}\n{body}", error.message))
+}
+
+/// JavaScript for the foreign words in `SERVICE_CHECKS`.
+const CHECK_JS: &str = r#"
+function isNum(v) { return typeof v === "number" }
+function isInt(v) { return typeof v === "bigint" }
+function isStr(v) { return typeof v === "string" }
+function isBool(v) { return typeof v === "boolean" }
+function isUnit(v) { return v === undefined }
+function isArray(v) { return Array.isArray(v) }
+function everyArray(xs, pred) {
+  for (let i = 0; i < xs.length; i += 1) {
+    if (!pred(xs[i])) return false
+  }
+  return true
+}
+"#;
+
+fn checks(body: &str) -> String {
+    format!("{}{body}", super::super::SERVICE_CHECKS)
+}
+
+fn js_err(body: &str) -> String {
+    let module = module(body);
+    javascript(&module).expect_err(body).message
+}
+
+fn next_js_test() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn run(body: &str, footer: &str) {
+    let code = js(body);
+    let dir = std::env::temp_dir().join(format!("plylang-js-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("mod-{}.mjs", next_js_test()));
+    fs::write(&path, format!("{code}\n{footer}")).unwrap();
+    let output = Command::new("node").arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "js:\n{code}\nstderr:\n{}\nstdout:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn double_reuses_one_value() {
+    assert_eq!(
+        anf(": double ( Int -- Int )\n  dup drop"),
+        "def double(v0) {\n  return v0\n}"
+    );
+    assert_eq!(
+        js(": double ( Int -- Int )\n  dup drop"),
+        "export function double(v0) {\n  return v0;\n}\n"
+    );
+}
+
+/// `docs/Algebra.md`. A shuffle reuses the operands already on the stack, so
+/// an inverse pair disappears. A quotation written at its use is inlined.
+/// The assertion renumbers locals, so a quotation that was inlined matches
+/// the same body written on its own.
+#[test]
+fn stack_algebra_cancels() {
+    fn renumber(code: &str) -> String {
+        let mut map = std::collections::HashMap::<String, usize>::new();
+        let mut next = 0usize;
+        let chars: Vec<char> = code.chars().collect();
+        let mut out = String::with_capacity(code.len());
+        let mut index = 0;
+        while index < chars.len() {
+            let boundary = index == 0 || !chars[index - 1].is_ascii_alphanumeric();
+            if boundary && chars[index] == 'v' {
+                let mut end = index + 1;
+                if end < chars.len() && chars[end].is_ascii_digit() {
+                    while end < chars.len() && chars[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    let name: String = chars[index..end].iter().collect();
+                    let id = *map.entry(name).or_insert_with(|| {
+                        let id = next;
+                        next += 1;
+                        id
+                    });
+                    out.push_str(&format!("v{id}"));
+                    index = end;
+                    continue;
+                }
+            }
+            out.push(chars[index]);
+            index += 1;
+        }
+        out
+    }
+
+    fn canonical(body: &str) -> String {
+        renumber(&js(body))
+    }
+
+    let same = |left: &str, right: &str| {
+        assert_eq!(canonical(left), canonical(right), "\n{left}\n---\n{right}");
+    };
+
+    let identity = |scheme: &str, body: &str, signature: &str, returned: &str| {
+        let source = format!(": restored {scheme}\n  {body}");
+        let code = canonical(&source);
+        assert_eq!(
+            code,
+            format!("export function restored{signature} {{\n{returned}}}\n"),
+            "{body}\n{code}"
+        );
+        assert!(!code.contains("=>"), "{body}\n{code}");
+    };
+
+    identity(
+        "( Int Int -- Int Int )",
+        "swap swap",
+        "(v0, v1)",
+        "  return [v0, v1];\n",
+    );
+    identity("( Int -- Int )", "dup drop", "(v0)", "  return v0;\n");
+    identity("( Int -- Int )", "quote call", "(v0)", "  return v0;\n");
+    identity("( Int -- Int )", "[ ] call", "(v0)", "  return v0;\n");
+    identity("( Int -- Int )", "[ ] dip", "(v0)", "  return v0;\n");
+    identity("( Int -- Int )", "[ drop ] keep", "(v0)", "  return v0;\n");
+    identity(
+        "( Int -- Int )",
+        "dup [ drop ] dip",
+        "(v0)",
+        "  return v0;\n",
+    );
+    identity(
+        "( Int Int Int -- Int Int Int )",
+        "rot unrot",
+        "(v0, v1, v2)",
+        "  return [v0, v1, v2];\n",
+    );
+    identity(
+        "( Int Int Int -- Int Int Int )",
+        "unrot rot",
+        "(v0, v1, v2)",
+        "  return [v0, v1, v2];\n",
+    );
+    identity(
+        "( Int Int Int -- Int Int Int )",
+        "[ swap swap ] dip",
+        "(v0, v1, v2)",
+        "  return [v0, v1, v2];\n",
+    );
+    identity(
+        "( Int Int -- Int Int )",
+        "[ swap swap ] call",
+        "(v0, v1)",
+        "  return [v0, v1];\n",
+    );
+
+    let top = "export function restored(v0, v1) {\n  return v1;\n}\n";
+    assert_eq!(canonical(": restored ( Int Int -- Int )\n  nip"), top);
+    assert_eq!(canonical(": restored ( Int Int -- Int )\n  swap drop"), top);
+    assert_eq!(
+        canonical(": restored ( Int Int -- Int )\n  [ drop ] dip"),
+        top
+    );
+
+    let copied = "export function restored(v0, v1) {\n  return [v0, v1, v0];\n}\n";
+    assert_eq!(
+        canonical(": restored ( Int Int -- Int Int Int )\n  over"),
+        copied
+    );
+    assert_eq!(
+        canonical(": restored ( Int Int -- Int Int Int )\n  dupd swap"),
+        copied
+    );
+
+    let tucked = "export function restored(v0, v1) {\n  return [v1, v0, v1];\n}\n";
+    assert_eq!(
+        canonical(": restored ( Int Int -- Int Int Int )\n  tuck"),
+        tucked
+    );
+    assert_eq!(
+        canonical(": restored ( Int Int -- Int Int Int )\n  swap over"),
+        tucked
+    );
+
+    let gone = "export function restored(v0, v1) {\n}\n";
+    assert_eq!(canonical(": restored ( Int Int -- )\n  drop drop"), gone);
+    assert_eq!(canonical(": restored ( Int Int -- )\n  drop2"), gone);
+
+    let foreign = ": foreign iadd ( Int Int -- Int )\n";
+    same(
+        &format!("{foreign}: restored ( Int Int -- Int )\n  iadd"),
+        &format!("{foreign}: restored ( Int Int -- Int )\n  [ iadd ] call"),
+    );
+    let added = canonical(&format!("{foreign}: restored ( Int Int -- Int )\n  iadd"));
+    assert_eq!(
+        added,
+        "export function restored(v0, v1) {\n  const v2 = iadd(v0, v1);\n  return v2;\n}\n"
+    );
+
+    same(
+        ": restored ( -- Int )\n  5n",
+        ": restored ( -- Int )\n  5n quote call",
+    );
+
+    let next = ": foreign next ( -- Int )\n";
+    let once = format!("{next}: restored ( -- Int )\n  next");
+    same(
+        &once,
+        &format!("{next}: restored ( -- Int )\n  next dup drop"),
+    );
+    same(
+        &once,
+        &format!("{next}: restored ( -- Int )\n  next quote call"),
+    );
+    same(
+        &once,
+        &format!("{next}: restored ( -- Int )\n  [ next ] call"),
+    );
+    assert_eq!(canonical(&once).matches("next(").count(), 1);
+
+    let ordered = ": foreign left ( -- Int )\n: foreign right ( -- Int )\n";
+    same(
+        &format!("{ordered}: restored ( -- Int Int )\n  left right"),
+        &format!("{ordered}: restored ( -- Int Int )\n  left right swap swap"),
+    );
+    let order = canonical(&format!("{ordered}: restored ( -- Int Int )\n  left right"));
+    assert_eq!(
+        order,
+        "export function restored() {\n  const v0 = left();\n  const v1 = right();\n  return [v0, v1];\n}\n"
+    );
+
+    assert_eq!(
+        canonical(": restored ( -- ( Int Int -- Int Int ) )\n  [ swap swap ]"),
+        "export function restored() {\n  const v0 = (v1, v2) => [v1, v2];\n  return v0;\n}\n"
+    );
+    assert_eq!(
+        canonical(": restored ( Int Int -- ( -- Int Int ) )\n  [ swap swap ] cons cons"),
+        "export function restored(v0, v1) {\n  const v2 = () => [v0, v1];\n  return v2;\n}\n"
+    );
+
+    let defined = canonical(
+        ": exchange ( a b. a b -- b a )\n  swap\n: restored ( Int Int -- Int Int )\n  exchange exchange",
+    );
+    assert_eq!(
+        defined,
+        "export function exchange(v0, v1) {\n  return [v1, v0];\n}\n\nexport function restored(v2, v3) {\n  const [v4, v5] = exchange(v2, v3);\n  const [v6, v7] = exchange(v4, v5);\n  return [v6, v7];\n}\n"
+    );
+
+    let dynamic = canonical(": restored ( a b. a b (a b -- b a) -- b a )\n  call");
+    assert_eq!(
+        dynamic,
+        "export function restored(v0, v1, v2) {\n  const [v3, v4] = v2(v0, v1);\n  return [v3, v4];\n}\n"
+    );
+
+    let both = canonical(
+        ": foreign twice ( Int -- Int )\n: foreign thrice ( Int -- Int )\n: restored ( Int -- Int Int )\n  [ twice ] [ thrice ] bi",
+    );
+    assert_eq!(
+        both,
+        "export function restored(v0) {\n  const v1 = twice(v0);\n  const v2 = thrice(v0);\n  return [v1, v2];\n}\n"
+    );
+
+    let branch = canonical(": restored ( Int Int Bool -- Int )\n  [ drop ] [ nip ] if");
+    assert_eq!(
+        branch,
+        "export function restored(v0, v1, v2) {\n  let v3;\n  if (v2) {\n    v3 = v0;\n  } else {\n    v3 = v1;\n  }\n  return v3;\n}\n"
+    );
+}
+
+#[test]
+fn javascript_runs_the_fragment() {
+    run(
+        r#"
+: foreign iadd ( Int Int -- Int )
+: foreign isub ( Int Int -- Int )
+: foreign imul ( Int Int -- Int )
+: foreign ieq ( Int Int -- Bool )
+: foreign not ( Bool -- Bool )
+: foreign nadd ( Num Num -- Num )
+
+; Maybe a = Nothing | Just a
+; Pair a b = Pair frs : a, snd : b
+
+: double ( Int -- Int )
+  dup iadd
+
+: fromMaybe ( a. a (Maybe a) -- a )
+  (Nothing ..) ->
+  (Just ..) -> nip
+
+: mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) )
+  (Nothing ..) q -> q drop Nothing
+  (Just x) q -> x q call Just
+
+: bumpUnder ( (Int) (Int) -- (Int) (Int) )
+  [ 1n iadd ] dip
+
+: held ( a. a -- a )
+  [ ] dip
+
+: twice ( a. a (a -- a) -- a )
+  call
+
+: runDup ( a. a -- a a )
+  [ dup ] call
+
+: chosen ( a. a a Bool -- a )
+  [ drop ] [ nip ] if
+
+: fact ( Int -- Int )
+  dup 0n ieq [ drop 1n ] [ dup 1n isub fact imul ] if
+
+: takeSnd ( (Pair a b) -- b )
+  (Pair _ y) -> y
+
+: pairSnd ( a b. a b -- b )
+  Pair takeSnd
+
+: lone ( -- Unit )
+  unit
+
+: label ( -- Str )
+  "hi"
+
+: flag ( Bool -- Bool )
+  not
+
+: sub ( (Int) (Int) -- Int )
+  isub
+
+: wrapCall ( a. a -- a )
+  quote call
+
+: addn ( (Num) (Num) -- Num )
+  nadd
+
+: under ( a b. a b (a -- b) -- b b )
+  dip
+
+: choose ( a. a a (Bool) (a a -- a) (a a -- a) -- a )
+  if
+
+: fromRight ( a b. b (Either a b) -- b )
+  (Left ..) -> drop
+  (Right ..) -> nip
+
+; Either a b = Left a | Right b
+"#,
+        r#"
+function iadd(a, b) { return a + b; }
+function isub(a, b) { return a - b; }
+function imul(a, b) { return a * b; }
+function ieq(a, b) { return a === b; }
+function not(a) { return !a; }
+function nadd(a, b) { return a + b; }
+const [lo, hi] = bumpUnder(20n, 5n);
+const [a, b] = runDup(7n);
+const wrapped = pairSnd(1n, 2n);
+if (double(21n) !== 42n) throw new Error("double");
+if (fromMaybe(1n, Nothing) !== 1n) throw new Error("from nothing");
+if (fromMaybe(1n, Just(2n)) !== 2n) throw new Error("from just");
+if (mapMaybe(Nothing, double).$$tag !== "Nothing") throw new Error("map nothing");
+const mapped = mapMaybe(Just(21n), double);
+if (mapped.$$tag !== "Just" || mapped.value !== 42n) throw new Error("map just");
+if (lo !== 21n || hi !== 5n) throw new Error("dip " + lo + " " + hi);
+if (held(7n) !== 7n) throw new Error("held");
+if (twice(21n, double) !== 42n) throw new Error("call");
+if (a !== 7n || b !== 7n) throw new Error("runDup");
+if (chosen(1n, 2n, true) !== 1n) throw new Error("chosen true");
+if (chosen(1n, 2n, false) !== 2n) throw new Error("chosen false");
+if (fact(0n) !== 1n) throw new Error("fact0");
+if (fact(5n) !== 120n) throw new Error("fact5 " + fact(5n));
+if (wrapped !== 2n) throw new Error("pair");
+const pair = Pair(1n, 2n);
+if (pair.frs !== 1n || pair.snd !== 2n || pair.value0 !== undefined) throw new Error("pair fields");
+if (lone() !== undefined) throw new Error("unit");
+if (label() !== "hi") throw new Error("string");
+if (flag(true) !== false) throw new Error("not");
+if (sub(5n, 1n) !== 4n) throw new Error("sub");
+if (wrapCall(9n) !== 9n) throw new Error("quote");
+if (addn(1.5, 2) !== 3.5) throw new Error("number");
+const dipped = under(3n, 1n, (n) => n + n);
+if (dipped[0] !== 6n || dipped[1] !== 1n) throw new Error("dynamic dip");
+const keepBottom = (x, y) => x;
+const keepTop = (x, y) => y;
+if (choose(1n, 2n, true, keepBottom, keepTop) !== 1n) throw new Error("dynamic if");
+if (choose(1n, 2n, false, keepBottom, keepTop) !== 2n) throw new Error("dynamic if false");
+if (fromRight(0n, Left(1n)) !== 0n) throw new Error("left");
+if (fromRight(0n, Right(2n)) !== 2n) throw new Error("right");
+console.log("ok");
+"#,
+    );
+}
+
+#[test]
+fn javascript_runs_stack_words() {
+    let source = r#"
+: foreign iadd ( Int Int -- Int )
+: foreign imul ( Int Int -- Int )
+: foreign nadd ( Num Num -- Num )
+: foreign nmul ( Num Num -- Num )
+
+: rotated ( Int Int Int -- Int Int Int )
+  rot
+
+: unrotated ( Int Int Int -- Int Int Int )
+  unrot
+
+: doubled ( Int Int -- Int Int Int Int )
+  dup2
+
+: tucked ( Int Int -- Int Int Int )
+  tuck
+
+: dipped ( Int Int Int -- Int Int Int )
+  [ 1n iadd ] dip2
+
+: kept ( Int -- Int Int )
+  [ 1n iadd ] keep
+
+: both ( Num -- Num Num )
+  [ 2 nmul ] [ 3 nadd ] bi
+
+: each ( Num Num -- Num Num )
+  [ 1 nadd ] bia
+
+: spread ( Int Int -- Int Int )
+  [ 1n iadd ] [ 2n imul ] bis
+
+: three ( Int -- Int Int Int )
+  [ 1n iadd ] [ 2n imul ] [ 3n iadd ] tri
+
+: applyBi ( Num (Num -- Num) (Num -- Num) -- Num Num )
+  bi
+
+: hold ( Int (Int -- Int) -- Int Int )
+  keep
+
+: added ( Num -- Num )
+  [ 1 nadd ] cons call
+
+: pushed ( Num -- Num Num )
+  [ 1 ] cons call
+
+: summed ( Num Num -- Num )
+  [ nadd ] cons call
+
+: wrapped ( Num -- Num )
+  [ ] cons call
+
+: closed ( Num (Num -- Num) -- ( -- Num ) )
+  cons
+
+: closed2 ( Num (Num Num -- Num) -- ( Num -- Num ) )
+  cons
+
+: applied ( Num (Num -- Num) -- Num )
+  [ call ] cons call
+
+: applied2 ( Num Num (Num Num -- Num) -- Num )
+  [ call ] cons call
+
+: choose ( Num Num Bool -- Num )
+  [ drop ] [ nip ] [ if ] cons cons call
+"#;
+    let code = js(source);
+    assert!(!code.contains("rot("), "shuffle became a call:\n{code}");
+    assert!(!code.contains("cons("), "cons became a call:\n{code}");
+    assert_eq!(
+        js(": rotated ( Int Int Int -- Int Int Int )\n  rot"),
+        "export function rotated(v0, v1, v2) {\n  return [v1, v2, v0];\n}\n"
+    );
+    run(
+        source,
+        r#"
+function iadd(a, b) { return a + b; }
+function imul(a, b) { return a * b; }
+function nadd(a, b) { return a + b; }
+function nmul(a, b) { return a * b; }
+const [rb, rc, ra] = rotated(1n, 2n, 3n);
+if (ra !== 1n || rb !== 2n || rc !== 3n) throw new Error("rot " + [ra, rb, rc]);
+const [uc, ua, ub] = unrotated(1n, 2n, 3n);
+if (uc !== 3n || ua !== 1n || ub !== 2n) throw new Error("unrot " + [uc, ua, ub]);
+const [d0, d1, d2, d3] = doubled(4n, 5n);
+if (d0 !== 4n || d1 !== 5n || d2 !== 4n || d3 !== 5n) throw new Error("dup2");
+const [t0, t1, t2] = tucked(8n, 9n);
+if (t0 !== 9n || t1 !== 8n || t2 !== 9n) throw new Error("tuck " + [t0, t1, t2]);
+const [x, y, z] = dipped(10n, 20n, 30n);
+if (x !== 11n || y !== 20n || z !== 30n) throw new Error("dip2 " + [x, y, z]);
+const [k0, k1] = kept(5n);
+if (k0 !== 6n || k1 !== 5n) throw new Error("keep " + [k0, k1]);
+const [b0, b1] = both(5);
+if (b0 !== 10 || b1 !== 8) throw new Error("bi " + [b0, b1]);
+const [e0, e1] = each(4, 5);
+if (e0 !== 5 || e1 !== 6) throw new Error("bia " + [e0, e1]);
+const [s0, s1] = spread(3n, 4n);
+if (s0 !== 4n || s1 !== 8n) throw new Error("bis " + [s0, s1]);
+const [h0, h1, h2] = three(3n);
+if (h0 !== 4n || h1 !== 6n || h2 !== 6n) throw new Error("tri " + [h0, h1, h2]);
+const [p, q] = applyBi(5, (n) => n * 2, (n) => n + 3);
+if (p !== 10 || q !== 8) throw new Error("dynamic bi " + [p, q]);
+const [held, saved] = hold(5n, (n) => n + 1n);
+if (held !== 6n || saved !== 5n) throw new Error("dynamic keep " + [held, saved]);
+if (added(5) !== 6) throw new Error("cons add " + added(5));
+const [p0, p1] = pushed(5);
+if (p0 !== 5 || p1 !== 1) throw new Error("cons push " + [p0, p1]);
+if (summed(3, 5) !== 8) throw new Error("cons sum " + summed(3, 5));
+if (wrapped(5) !== 5) throw new Error("cons wrap " + wrapped(5));
+const f = closed(5, (n) => n + 1);
+if (f() !== 6) throw new Error("cons fun " + f());
+const g = closed2(5, (a, b) => a * 10 + b);
+if (g(3) !== 35) throw new Error("cons fun2 " + g(3));
+if (applied(5, (n) => n + 1) !== 6) throw new Error("applied " + applied(5, (n) => n + 1));
+if (applied2(3, 5, (a, b) => a * 10 + b) !== 35) throw new Error("applied2");
+if (choose(1, 2, true) !== 1) throw new Error("choose true " + choose(1, 2, true));
+if (choose(1, 2, false) !== 2) throw new Error("choose false " + choose(1, 2, false));
+"#,
+    );
+}
+
+#[test]
+fn javascript_runs_the_maybe_example() {
+    let source = "; Maybe a = Nothing | Just a\n\n: fromMaybe ( a (Maybe a) -- a )\n  (Nothing ..) ->\n  (Just ..) -> nip\n\n: mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) )\n  (Nothing ..) q -> q drop Nothing\n  (Just x) q -> x q call Just\n";
+    let module = parse(source, ParseMode::Source).unwrap();
+    let code = javascript(&module).unwrap_or_else(|error| panic!("{}", error.message));
+    let dir = std::env::temp_dir().join(format!("plylang-maybe-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mod.mjs");
+    fs::write(
+        &path,
+        format!(
+            "{code}\n{}",
+            r#"
+const double = (n) => n + n;
+if (fromMaybe(1n, Nothing) !== 1n) throw new Error("from nothing");
+if (fromMaybe(1n, Just(2n)) !== 2n) throw new Error("from just");
+if (mapMaybe(Nothing, double).$$tag !== "Nothing") throw new Error("map nothing");
+const mapped = mapMaybe(Just(21n), double);
+if (mapped.$$tag !== "Just" || mapped.value !== 42n) throw new Error("map just " + mapped.value);
+"#
+        ),
+    )
+    .unwrap();
+    let output = Command::new("node").arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "js:\n{code}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn javascript_runs_a_type_test() {
+    let code = js(&checks(
+        r#"
+; Option a = None | Some a
+
+: take ( (Option (Array Num)) -- (Array Num) )
+  (Some (Array Num) items) -> items
+  (None ..) -> < >
+"#,
+    ));
+    assert!(
+        !code.contains("isArray") && !code.contains("isNum") && !code.contains("everyArray"),
+        "{code}"
+    );
+    let code = js(&checks(
+        r#"
+; Option a = None | Some a
+
+: normalized ( (Option a) -- (Array Num) )
+  (Some (Array Num) items) -> items
+  (Some (Array (Array Num)) _) -> < >
+  _ -> drop < >
+"#,
+    ));
+    assert!(
+        code.contains("isArray(v0.value)")
+            && code.contains("everyArray(v0.value, isNum)")
+            && code.contains("everyArray(e0, isNum)")
+            && !code.contains(".every")
+            && !code.contains("typeof"),
+        "{code}"
+    );
+    run(
+        &checks(
+            r#"
+; Option a = None | Some a
+
+: normalized ( (Option a) -- (Array Num) )
+  (Some (Array Num) items) -> items
+  (Some (Array Str) _) -> < 1 >
+  _ -> drop < 2 >
+
+: kind ( (Option a) -- Num )
+  (Some (Bool) _) -> 1
+  (Some (Int) _) -> 2
+  (Some (Str) _) -> 3
+  (Some (Num) _) -> 4
+  (Some (Array (Array Num)) _) -> 5
+  _ -> drop 0
+"#,
+        ),
+        &format!(
+            "{CHECK_JS}{}",
+            r#"
+const nums = normalized(Some([1, 2]));
+if (nums.length !== 2 || nums[0] !== 1 || nums[1] !== 2) throw new Error("nums " + nums);
+if (normalized(Some([])).length !== 0) throw new Error("empty");
+const strs = normalized(Some(["a"]));
+if (strs.length !== 1 || strs[0] !== 1) throw new Error("strs " + strs);
+const mixed = normalized(Some([1, "a"]));
+if (mixed.length !== 1 || mixed[0] !== 2) throw new Error("mixed " + mixed);
+const none = normalized(None);
+if (none.length !== 1 || none[0] !== 2) throw new Error("none " + none);
+const other = normalized(Some(true));
+if (other.length !== 1 || other[0] !== 2) throw new Error("other " + other);
+const big = normalized(Some([1n]));
+if (big.length !== 1 || big[0] !== 2) throw new Error("bigint elem " + big);
+if (kind(Some(true)) !== 1) throw new Error("bool");
+if (kind(Some(false)) !== 1) throw new Error("bool false");
+if (kind(Some(1n)) !== 2) throw new Error("int");
+if (kind(Some("a")) !== 3) throw new Error("str");
+if (kind(Some(1)) !== 4) throw new Error("num");
+if (kind(Some(NaN)) !== 4) throw new Error("nan");
+if (kind(Some([[1, 2]])) !== 5) throw new Error("grid");
+if (kind(Some([["a"]])) !== 0) throw new Error("grid str");
+if (kind(Some([1, 2])) !== 0) throw new Error("flat");
+if (kind(None) !== 0) throw new Error("kind none");
+"#
+        ),
+    );
+}
+
+#[test]
+fn javascript_tests_a_host_shape() {
+    let unit = js(": both ( Unit Bool -- Bool )\n  unit true -> true\n  unit false -> false\n");
+    assert!(unit.contains("=== undefined"), "{unit}");
+    assert!(!unit.contains(".tag"), "{unit}");
+    run(
+        &checks(
+            r#"
+: held ( a. a -- a )
+  Num ->
+  x -> x
+
+: kind ( a. a -- Num )
+  Num -> drop 1
+  Int -> drop 2
+  Str -> drop 3
+  Bool -> drop 4
+  Array -> drop 5
+  Unit -> drop 6
+  _ -> drop 0
+
+: nums ( a. a -- Num )
+  (Array Num) -> drop 1
+  _ -> drop 0
+"#,
+        ),
+        &format!(
+            "{CHECK_JS}{}",
+            r#"
+if (held(1) !== 1) throw new Error("held num");
+if (held("hi") !== "hi") throw new Error("held str");
+if (kind(1) !== 1) throw new Error("num");
+if (kind(1n) !== 2) throw new Error("int");
+if (kind("a") !== 3) throw new Error("str");
+if (kind(true) !== 4) throw new Error("bool");
+if (kind(false) !== 4) throw new Error("bool false");
+if (kind([1, "a"]) !== 5) throw new Error("array");
+if (kind(undefined) !== 6) throw new Error("unit");
+if (kind(null) !== 0) throw new Error("null");
+if (nums([1, 2]) !== 1) throw new Error("nums");
+if (nums([1, "a"]) !== 0) throw new Error("mixed");
+if (nums("a") !== 0) throw new Error("not array");
+"#
+        ),
+    );
+}
+
+#[test]
+fn javascript_runs_a_spilled_type_test() {
+    let concrete = js(&checks(
+        r#"
+; Option a = None | Some a
+; Age == Age Num
+
+: take ( (Option Num) -- Num )
+  (Some (Num) ..) ->
+  (None ..) -> 0
+
+: years ( Age -- Num )
+  (Age (Num) ..) ->
+"#,
+    ));
+    assert!(
+        !concrete.contains("isNum") && !concrete.contains("everyArray"),
+        "{concrete}"
+    );
+    run(
+        &checks(
+            r#"
+; Option a = None | Some a
+; Pair a b = Pair frs : a, snd : b
+; Age == Age Num
+
+: amount ( (Option a) -- Num )
+  (Some (Num) ..) ->
+  _ -> drop 0
+
+: items ( (Option a) -- (Array Num) )
+  (Some (Array Num) ..) ->
+  _ -> drop < 0 >
+
+: halves ( a b. (Pair a b) -- Num Str )
+  (Pair (Num) .. (Str) ..) ->
+  _ -> drop 0 ""
+
+: take ( (Option Num) -- Num )
+  (Some (Num) ..) ->
+  (None ..) -> 0
+
+: years ( Age -- Num )
+  (Age (Num) ..) ->
+"#,
+        ),
+        &format!(
+            "{CHECK_JS}{}",
+            r#"
+if (amount(Some(1)) !== 1) throw new Error("one");
+if (amount(Some("a")) !== 0) throw new Error("str");
+if (amount(None) !== 0) throw new Error("none");
+if (!Number.isNaN(amount(Some(NaN)))) throw new Error("nan");
+const empty = items(Some([]));
+if (empty.length !== 0) throw new Error("empty " + empty);
+const nums = items(Some([1, 2]));
+if (nums.length !== 2 || nums[0] !== 1 || nums[1] !== 2) throw new Error("nums " + nums);
+const other = items(Some(["a"]));
+if (other.length !== 1 || other[0] !== 0) throw new Error("other " + other);
+const mixed = items(Some([1, "a"]));
+if (mixed.length !== 1 || mixed[0] !== 0) throw new Error("mixed " + mixed);
+if (items(None).length !== 1 || items(None)[0] !== 0) throw new Error("items none");
+const both = halves(Pair(1, "a"));
+if (both[0] !== 1 || both[1] !== "a") throw new Error("both " + both);
+const bad = halves(Pair("a", 1));
+if (bad[0] !== 0 || bad[1] !== "") throw new Error("bad " + bad);
+if (take(Some(4)) !== 4) throw new Error("take");
+if (take(None) !== 0) throw new Error("take none");
+if (years(36) !== 36) throw new Error("years");
+"#
+        ),
+    );
+}
+
+#[test]
+fn javascript_leaves_a_wild_slot() {
+    run(
+        &checks(
+            r#"
+: kept ( a. a -- a )
+  Num ->
+  _ ->
+: tag ( a. a -- Num )
+  Num -> drop 1
+  _ -> drop 0
+"#,
+        ),
+        &format!(
+            "{CHECK_JS}{}",
+            r#"
+if (kept(1) !== 1) throw new Error("num");
+if (kept("hi") !== "hi") throw new Error("str");
+if (tag(1) !== 1) throw new Error("tag num");
+if (tag("hi") !== 0) throw new Error("tag str");
+if (tag(null) !== 0) throw new Error("tag null");
+"#
+        ),
+    );
+}
+
+#[test]
+fn javascript_calls_a_buffer_check() {
+    let code = js(&checks(
+        r#"
+; foreign Buffer
+: foreign isBuffer ( b. b -- Bool )
+: foreign sizeBuffer ( Buffer -- Num )
+# Nullary Buffer
+  checkNullary = isBuffer
+
+: bytes ( b. b -- Num )
+  Buffer -> sizeBuffer
+  _ -> drop 0
+"#,
+    ));
+    assert!(code.contains("isBuffer("), "{code}");
+    assert!(!code.contains("typeof"), "{code}");
+}
+
+#[test]
+fn javascript_calls_a_binary_check() {
+    let code = js(&checks(
+        r#"
+; foreign Map k a
+: foreign isMap ( b. b -- Bool )
+: foreign keyMap ( k a. (Map k a) (k -- Bool) -- Bool )
+: foreign valMap ( k a. (Map k a) (a -- Bool) -- Bool )
+# Binary Map
+  checkBinary = isMap
+  checkBinary_1 = keyMap
+  checkBinary_2 = valMap
+
+: picked ( b. b -- Num )
+  (Map Str Num) -> drop 1
+  _ -> drop 0
+"#,
+    ));
+    assert!(
+        code.contains("isMap(")
+            && code.contains("keyMap(")
+            && code.contains("valMap(")
+            && code.contains("isStr")
+            && code.contains("isNum")
+            && !code.contains(".every")
+            && !code.contains("typeof"),
+        "{code}"
+    );
+}
+
+#[test]
+fn javascript_runs_based_literals() {
+    run(
+        r#"
+: bin ( -- Num )
+  0b1010
+
+: oct ( -- Num )
+  0o10
+
+: hex ( -- Num )
+  0xFF
+
+: grouped ( -- Num )
+  1_000
+
+: frac ( -- Num )
+  1.5_0
+
+: exp ( -- Num )
+  1e1_2
+
+: bits ( -- Int )
+  0b1010n
+
+: wide ( -- Int )
+  -0x10n
+
+: mask ( -- Int )
+  0xFF_FFn
+
+: seen ( Num -- Num )
+  0b1010 -> 1
+  0x10 -> 2
+  _ -> drop 0
+
+: seenInt ( Int -- Int )
+  0o10n -> 1n
+  _ -> drop 0n
+"#,
+        r#"
+if (bin() !== 10) throw new Error("bin");
+if (oct() !== 8) throw new Error("oct");
+if (hex() !== 255) throw new Error("hex");
+if (grouped() !== 1000) throw new Error("grouped");
+if (frac() !== 1.5) throw new Error("frac");
+if (exp() !== 1e12) throw new Error("exp");
+if (bits() !== 10n) throw new Error("bits");
+if (wide() !== -16n) throw new Error("wide");
+if (mask() !== 65535n) throw new Error("mask");
+if (seen(10) !== 1) throw new Error("seen bin");
+if (seen(16) !== 2) throw new Error("seen hex");
+if (seen(3) !== 0) throw new Error("seen other");
+if (seenInt(8n) !== 1n) throw new Error("seen int");
+if (seenInt(9n) !== 0n) throw new Error("seen int other");
+"#,
+    );
+}
+
+#[test]
+fn javascript_runs_a_three_arm_match() {
+    run(
+        r#"
+; Color = Red | Green | Blue
+
+: code ( Color -- Int )
+  (Red ..) -> 1n
+  (Green ..) -> 2n
+  (Blue ..) -> 3n
+"#,
+        r#"
+if (code(Red) !== 1n) throw new Error("red");
+if (code(Green) !== 2n) throw new Error("green");
+if (code(Blue) !== 3n) throw new Error("blue");
+"#,
+    );
+}
+
+#[test]
+fn class_method_calls_the_instance_word() {
+    let body = r#"
+: foreign ieq ( Int Int -- Bool )
+: foreign ineg ( Int -- Int )
+: foreign idiv ( Int Int -- Int )
+
+; Maybe a = Nothing | Just a
+
+& Eq a
+  eq ( a a -- Bool )
+
+: eqInt ( Int Int -- Bool )
+  ieq
+
+# Eq Int
+  eq = eqInt
+
+: use ( Int Int -- Bool )
+  eq
+
+: same ( a. Eq a => a a -- Bool )
+  eq
+
+: useSame ( Int Int -- Bool )
+  same
+
+& Functor f
+  map ( a b. (f a) (a -- b) -- (f b) )
+
+: mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) )
+  (Nothing ..) q -> q drop Nothing
+  (Just x) q -> x q call Just
+
+# Functor Maybe
+  map = mapMaybe
+
+: negate ( (Maybe Int) -- (Maybe Int) )
+  [ ineg ] map
+
+: divInt ( Int Int -- (Maybe Int) )
+  dup 0n ieq [ drop drop Nothing ] [ idiv Just ] if
+"#;
+    let code = js(body);
+    assert!(code.contains("eqInt("), "{code}");
+    assert!(!code.contains("function eq("), "{code}");
+    assert!(code.contains(".eq"), "{code}");
+    assert!(code.contains("eq: eqInt"), "{code}");
+    assert!(code.contains("mapMaybe("), "{code}");
+    assert!(!code.contains("function map("), "{code}");
+    run(
+        body,
+        r#"
+function ieq(a, b) { return a === b; }
+function ineg(a) { return -a; }
+function idiv(a, b) { return a / b; }
+if (use(1n, 1n) !== true) throw new Error("eq");
+if (use(1n, 2n) !== false) throw new Error("neq");
+if (useSame(1n, 1n) !== true) throw new Error("same");
+const negated = negate(Just(3n));
+if (negated.$$tag !== "Just" || negated.value !== -3n) throw new Error("map");
+if (negate(Nothing).$$tag !== "Nothing") throw new Error("map nothing");
+const quotient = divInt(6n, 2n);
+if (quotient.$$tag !== "Just" || quotient.value !== 3n) throw new Error("div");
+if (divInt(1n, 0n).$$tag !== "Nothing") throw new Error("div0");
+"#,
+    );
+}
+
+#[test]
+fn maybe_equality_closes_over_the_inner_dictionary() {
+    let body = r#"
+: foreign ieq ( Int Int -- Bool )
+
+; Maybe a = Nothing | Just a
+
+& Eq a
+  eq ( a a -- Bool )
+
+: eqInt ( Int Int -- Bool )
+  ieq
+
+# Eq Int
+  eq = eqInt
+
+: eqMaybe ( a. Eq a => (Maybe a) (Maybe a) -- Bool )
+  (Nothing ..) (Nothing ..) -> true
+  (Just _) (Nothing ..) -> false
+  (Nothing ..) (Just _) -> false
+  (Just x) (Just y) -> x y eq
+
+# Eq (Maybe a)
+  eq = eqMaybe
+
+: same ( a. Eq a => a a -- Bool )
+  eq
+
+: useEq ( (Maybe Int) (Maybe Int) -- Bool )
+  eq
+
+: useSame ( (Maybe Int) (Maybe Int) -- Bool )
+  same
+"#;
+    let code = js(body);
+    assert!(code.contains("eqMaybe("), "{code}");
+    assert!(code.contains("eq: eqInt"), "{code}");
+    assert!(code.contains("=>"), "{code}");
+    run(
+        body,
+        r#"
+function ieq(a, b) { return a === b; }
+const yes = Just(1n);
+const no = Just(2n);
+if (useEq(yes, yes) !== true) throw new Error("jj");
+if (useEq(yes, no) !== false) throw new Error("jne");
+if (useEq(Nothing, Nothing) !== true) throw new Error("nn");
+if (useEq(Nothing, yes) !== false) throw new Error("nj");
+if (useEq(yes, Nothing) !== false) throw new Error("jn");
+if (useSame(yes, no) !== false) throw new Error("same");
+if (useSame(Nothing, Nothing) !== true) throw new Error("same nn");
+"#,
+    );
+}
+
+#[test]
+fn a_superclass_dictionary_carries_the_parent() {
+    let body = r#"
+: foreign ieq ( Int Int -- Bool )
+
+& Eq a
+  eq ( a a -- Bool )
+
+& Eq a => Ord a
+  compare ( a a -- Bool )
+
+: eqInt ( Int Int -- Bool )
+  ieq
+
+: cmpInt ( Int Int -- Bool )
+  drop drop true
+
+# Eq Int
+  eq = eqInt
+
+# Ord Int
+  compare = cmpInt
+
+: both ( Ord a => a a -- Bool )
+  eq
+
+: use ( Int Int -- Bool )
+  eq
+
+: useBoth ( Int Int -- Bool )
+  both
+"#;
+    let code = js(body);
+    assert!(code.contains("eqInt("), "{code}");
+    assert!(code.contains("Eq:"), "{code}");
+    assert!(code.contains(".eq"), "{code}");
+    run(
+        body,
+        r#"
+function ieq(a, b) { return a === b; }
+if (use(1n, 1n) !== true) throw new Error("eq");
+if (use(1n, 2n) !== false) throw new Error("neq");
+if (useBoth(1n, 1n) !== true) throw new Error("both");
+if (useBoth(1n, 2n) !== false) throw new Error("both neq");
+"#,
+    );
+}
+
+#[test]
+fn a_concrete_dictionary_is_shared_at_module_scope() {
+    let body = r#"
+: foreign ieq ( Int Int -- Bool )
+
+& Eq a
+  eq ( a a -- Bool )
+
+: eqInt ( Int Int -- Bool )
+  ieq
+
+# Eq Int
+  eq = eqInt
+
+: same ( a. Eq a => a a -- Bool )
+  eq
+
+: once ( Int Int -- Bool )
+  same
+
+: twice ( Int Int Int Int -- Bool Bool )
+  [ same ] dip2 same
+
+: branch ( Int Int Bool -- Bool )
+  [ same ] [ same ] if
+
+: later ( Int Int -- ( -- Bool ) )
+  [ same ] cons cons
+
+: open ( a. Eq a => a a -- Bool )
+  same
+
+; Maybe a = Nothing | Just a
+
+: eqMaybe ( a. Eq a => (Maybe a) (Maybe a) -- Bool )
+  (Nothing ..) (Nothing ..) -> true
+  (Just _) (Nothing ..) -> false
+  (Nothing ..) (Just _) -> false
+  (Just x) (Just y) -> x y eq
+
+# Eq (Maybe a)
+  eq = eqMaybe
+
+: useOpen ( a. Eq a => (Maybe a) (Maybe a) -- Bool )
+  same
+
+: useInt ( (Maybe Int) (Maybe Int) -- Bool )
+  same
+"#;
+    let code = js(body);
+    assert_eq!(code.matches("({ eq: eqInt })").count(), 1, "{code}");
+    let head = code
+        .split("export function")
+        .next()
+        .unwrap_or(code.as_str());
+    assert!(head.contains("({ eq: eqInt })"), "{code}");
+    assert!(head.contains("eqMaybe("), "{code}");
+    let body_of = |name: &str| -> String {
+        let marker = format!("function {name}");
+        let rest = code
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name}\n{code}"));
+        rest.split("\nexport function ").next().unwrap().to_string()
+    };
+    let dict_at = |text: &str, at: usize| -> String {
+        let rest = &text[at + "same(".len()..];
+        let end = rest
+            .find(|ch: char| ch == ',' || ch == ')')
+            .unwrap_or_else(|| panic!("same call\n{text}"));
+        rest[..end].to_string()
+    };
+    let same_dicts = |name: &str| -> Vec<String> {
+        let text = body_of(name);
+        text.match_indices("same(")
+            .map(|(at, _)| dict_at(&text, at))
+            .collect()
+    };
+    let shared = same_dicts("once");
+    assert_eq!(shared.len(), 1, "{code}");
+    let shared = &shared[0];
+    for name in ["twice", "branch", "later"] {
+        let dicts = same_dicts(name);
+        assert!(!dicts.is_empty(), "{name}\n{code}");
+        assert!(
+            dicts.iter().all(|dict| dict == shared),
+            "{name} {dicts:?}\n{code}"
+        );
+    }
+    for name in ["once", "twice", "branch", "later", "useInt"] {
+        assert!(
+            !body_of(name).contains("({"),
+            "{name} rebuilt a dictionary\n{code}"
+        );
+    }
+    let open = body_of("open");
+    assert!(!open.contains("({"), "{open}");
+    assert_ne!(
+        dict_at(&open, open.find("same(").expect("open same")),
+        *shared
+    );
+    let use_open = body_of("useOpen");
+    assert!(use_open.contains("({"), "{use_open}");
+    assert!(use_open.contains("eqMaybe("), "{use_open}");
+    assert!(!use_open.contains("eqInt"), "{use_open}");
+    let maybe = &same_dicts("useInt")[0];
+    assert_ne!(maybe, shared);
+    assert!(head.contains(&format!("eqMaybe({shared},")), "{code}");
+    let lowered = to_anf(&module(body)).expect("anf");
+    let names = crate::anf::referenced_words(&lowered);
+    assert!(names.iter().any(|name| name == "eqInt"), "{names:?}");
+    assert!(names.iter().any(|name| name == "eqMaybe"), "{names:?}");
+    run(
+        body,
+        r#"
+function ieq(a, b) { return a === b; }
+if (once(1n, 1n) !== true) throw new Error("once");
+if (once(1n, 2n) !== false) throw new Error("once ne");
+const pair = twice(1n, 1n, 2n, 3n);
+if (pair[0] !== true || pair[1] !== false) throw new Error("twice " + pair);
+if (branch(1n, 1n, true) !== true) throw new Error("branch yes");
+if (branch(1n, 2n, false) !== false) throw new Error("branch no");
+if (later(4n, 4n)() !== true) throw new Error("later");
+if (open({ eq: ieq }, 1n, 2n) !== false) throw new Error("open");
+if (useOpen({ eq: ieq }, Nothing, Nothing) !== true) throw new Error("open nothing");
+if (useOpen({ eq: ieq }, Just(1n), Just(1n)) !== true) throw new Error("open just");
+if (useOpen({ eq: ieq }, Just(1n), Just(2n)) !== false) throw new Error("open ne");
+if (useOpen({ eq: ieq }, Nothing, Just(1n)) !== false) throw new Error("open mixed");
+if (useInt(Just(1n), Just(1n)) !== true) throw new Error("useInt");
+if (useInt(Nothing, Nothing) !== true) throw new Error("useInt nothing");
+if (useInt(Just(1n), Nothing) !== false) throw new Error("useInt mixed");
+"#,
+    );
+}
+
+#[test]
+fn result_type_picks_empty_and_pure() {
+    let body = r#"
+: foreign scat ( Str Str -- Str )
+: foreign iadd ( Int Int -- Int )
+
+& Neutral a
+  empty ( -- a )
+
+& Appendable a
+  append ( a a -- a )
+
+& Liftable f
+  pure ( a -- (f a) )
+
+& Chainable m
+  bind ( (m a) (a -- (m b)) -- (m b) )
+
+: emptyString ( -- Str )
+  ""
+
+: appendString ( Str Str -- Str )
+  scat
+
+# Neutral Str
+  empty = emptyString
+
+# Appendable Str
+  append = appendString
+
+: blank ( -- Str )
+  empty
+
+: beside ( Str -- Str )
+  empty swap append
+
+; Maybe a = Nothing | Just a
+
+: pureMaybe ( a -- (Maybe a) )
+  Just
+
+: bindMaybe ( (Maybe a) (a -- (Maybe b)) -- (Maybe b) )
+  (Nothing ..) _ -> drop Nothing
+  (Just x) f -> x f call
+
+# Liftable Maybe
+  pure = pureMaybe
+
+# Chainable Maybe
+  bind = bindMaybe
+
+: wrapped ( Int -- (Maybe Int) )
+  pure
+
+: chainInc ( (Maybe Int) -- (Maybe Int) )
+  [ 1n iadd pure ] bind
+"#;
+    let code = js(body);
+    assert!(code.contains("emptyString("), "{code}");
+    assert!(code.contains("pureMaybe("), "{code}");
+    assert!(code.contains("bindMaybe("), "{code}");
+    run(
+        body,
+        r#"
+function scat(a, b) { return a + b; }
+function iadd(a, b) { return a + b; }
+if (blank() !== "") throw new Error("blank");
+if (beside("a") !== "a") throw new Error("beside");
+const one = wrapped(1n);
+if (one.$$tag !== "Just" || one.value !== 1n) throw new Error("pure");
+const inc = chainInc(Just(2n));
+if (inc.$$tag !== "Just" || inc.value !== 3n) throw new Error("chain");
+if (chainInc(Nothing).$$tag !== "Nothing") throw new Error("chain nothing");
+"#,
+    );
+}
+
+#[test]
+fn a_product_field_is_property_access() {
+    assert_eq!(
+        js("; Person = Person name : Str, age : Num\n\n: nameOf ( Person -- Str )\n  name>>"),
+        "export const Person = (v0, v1) => ({ $$tag: \"Person\", name: v0, age: v1 });\n\nexport function nameOf(v0) {\n  const v1 = v0.name;\n  return v1;\n}\n"
+    );
+}
+
+#[test]
+fn named_constructor_field_is_a_property() {
+    assert_eq!(
+        js("; Entry = Entry id : Num, at : Num\n\n: get ( Entry -- Num )\n  at>>\n"),
+        "export const Entry = (v0, v1) => ({ $$tag: \"Entry\", id: v0, at: v1 });\n\nexport function get(v0) {\n  const v1 = v0.at;\n  return v1;\n}\n"
+    );
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+
+; Entry = Entry id : Num, at : Num
+
+: shift ( Entry -- Entry )
+  dup at>> 1 nadd >>at
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+const first = Entry(1, 10);
+const next = shift(first);
+if (first.at !== 10 || first.id !== 1) throw new Error("old " + JSON.stringify(first));
+if (next.at !== 11 || next.id !== 1 || next.$$tag !== "Entry") throw new Error("next " + JSON.stringify(next));
+"#,
+    );
+    let tagged = js(
+        "; Entry = Entry tag : Num, at : Num | Nope\n\n: read ( Entry -- Num )\n  (Entry n _) -> n\n  (Nope ..) -> 0\n",
+    );
+    assert!(tagged.contains("$$tag: \"Entry\""), "{tagged}");
+    assert!(tagged.contains("tag: v0"), "{tagged}");
+    assert!(tagged.contains(".$$tag === \"Entry\""), "{tagged}");
+    assert!(tagged.contains(".tag"), "{tagged}");
+    // `$tag:` is a substring of `$$tag:`. The old rename was a space or a dot before one `$`.
+    assert!(!tagged.contains(" $tag:"), "{tagged}");
+    assert!(!tagged.contains(".$tag"), "{tagged}");
+    run(
+        r#"
+; Entry = Entry tag : Num, at : Num | Nope
+
+: kind ( Entry -- Int )
+  (Entry _ _) -> 0n
+  (Nope ..) -> 1n
+
+: read ( Entry -- Num )
+  (Entry n _) -> n
+  (Nope ..) -> 0
+"#,
+        r#"
+const row = Entry(7, 10);
+if (row.$$tag !== "Entry" || row.tag !== 7 || row.at !== 10) throw new Error("stored " + JSON.stringify(row));
+if (kind(row) !== 0n) throw new Error("kind " + kind(row));
+if (kind(Nope) !== 1n) throw new Error("nope");
+if (read(row) !== 7) throw new Error("read");
+"#,
+    );
+    run(
+        r#"
+; Row = Row tag : Num, at : Num
+
+: read ( Row -- Num )
+  tag>>
+
+: move ( Row Num -- Row )
+  >>tag
+"#,
+        r#"
+const row = Row(7, 10);
+if (row.$$tag !== "Row" || row.tag !== 7 || row.at !== 10) throw new Error("stored " + JSON.stringify(row));
+if (read(row) !== 7) throw new Error("read");
+const next = move(row, 8);
+if (row.tag !== 7 || next.tag !== 8 || next.$$tag !== "Row" || next.at !== 10) throw new Error("moved " + JSON.stringify(next));
+"#,
+    );
+}
+
+#[test]
+fn a_bare_constructor_keeps_and_updates_its_value() {
+    let source = "\
+; Response = Sent status : Num, body : Str | Redirect status : Num, location : Str
+
+: emptied ( Response -- Response )
+  Sent -> \"\" >>body
+  Redirect ->
+
+: bodyOf ( Response -- Str )
+  Sent -> body>>
+  Redirect -> location>>
+
+: spill ( Response -- Num Str )
+  (Sent ..) ->
+  (Redirect ..) ->
+";
+    let code = js(source);
+    assert!(code.contains(".$$tag === \"Sent\""), "{code}");
+    assert!(code.contains("body:"), "{code}");
+    run(
+        source,
+        r#"
+const sent = Sent(200, "hello");
+const cleared = emptied(sent);
+if (sent.body !== "hello") throw new Error("old " + JSON.stringify(sent));
+if (cleared.$$tag !== "Sent" || cleared.body !== "" || cleared.status !== 200) {
+  throw new Error("cleared " + JSON.stringify(cleared));
+}
+if (bodyOf(sent) !== "hello") throw new Error("body");
+const redirect = Redirect(301, "/away");
+if (emptied(redirect) !== redirect && JSON.stringify(emptied(redirect)) !== JSON.stringify(redirect)) {
+  throw new Error("redirect " + JSON.stringify(emptied(redirect)));
+}
+const spilled = spill(sent);
+if (spilled[0] !== 200 || spilled[1] !== "hello") throw new Error("spill " + JSON.stringify(spilled));
+"#,
+    );
+}
+
+#[test]
+fn javascript_reads_product_fields() {
+    run(
+        r#"
+; Person = Person name : Str, age : Int
+
+: foreign person ( -- Person )
+
+: nameOf ( Person -- Str )
+  name>>
+
+: ageOf ( Person -- Int )
+  age>>
+
+: keepName ( Person -- Person Str )
+  dup name>>
+
+: quoted ( Person -- Str )
+  [ name>> ] call
+
+: personName ( -- Str )
+  person name>>
+"#,
+        r#"
+function person() { return { $$tag: "Person", name: "Ada", age: 36n }; }
+const value = { $$tag: "Person", name: "Ada", age: 36n };
+if (nameOf(value) !== "Ada") throw new Error("name");
+if (ageOf(value) !== 36n) throw new Error("age");
+const both = keepName(value);
+if (both[0].name !== "Ada" || both[1] !== "Ada") throw new Error("dup");
+if (quoted(value) !== "Ada") throw new Error("quote");
+if (personName() !== "Ada") throw new Error("foreign");
+"#,
+    );
+}
+
+#[test]
+fn javascript_runs_a_local_captured_by_a_quotation() {
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+: foreign amap ( (Array a) (a -- b) -- (Array b) )
+
+: addToAll ( Num (Array Num) -- (Array Num) )
+  n xs ->
+    xs [ n nadd ] amap
+
+: curry ( a b c. a (a b -- c) -- (b -- c) )
+  x q ->
+    [ x swap q call ]
+
+: addOne ( Num -- Num )
+  1 [ nadd ] curry call
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+function amap(arr, fn) { return arr.map(fn); }
+const summed = addToAll(10, [1, 2, 3]);
+if (summed.join(",") !== "11,12,13") throw new Error("addToAll " + summed);
+
+const addTwo = curry(2, (x, y) => x + y);
+if (addTwo(3) !== 5) throw new Error("curry " + addTwo(3));
+if (addOne(4) !== 5) throw new Error("addOne");
+"#,
+    );
+}
+
+#[test]
+fn call_runs_a_quotation_returned_by_call() {
+    run(
+        r#"
+: applyTo ( a b. ( -- a ) ( -- (a -- b) ) -- b )
+  act getF ->
+    act call getF call call
+
+: later ( a b. ( -- a ) ( -- (a -- b) ) -- ( -- b ) )
+  act getF ->
+    [ act call getF call call ]
+"#,
+        r#"
+const result = applyTo(() => 1, () => (n) => n + 1);
+if (result !== 2) throw new Error("applyTo " + result);
+const suspended = later(() => 1, () => (n) => n + 1);
+if (suspended() !== 2) throw new Error("later " + suspended());
+"#,
+    );
+}
+
+#[test]
+fn reserved_name_is_exported_as_the_ply_word() {
+    assert_eq!(
+        js(": new ( Num -- Num )\n  dup drop"),
+        "\
+function ply_new(v0) {
+  return v0;
+}
+export { ply_new as new };
+"
+    );
+}
+
+#[test]
+fn call_runs_each_step_of_a_curried_quotation() {
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+
+: curry ( a b c d. (a b c -- d) -- (a -- (b -- (c -- d))) )
+  f ->
+    [ a -> [ b -> [ c -> a b c f call ] ] ]
+
+: use ( -- Num )
+  3 2 1 [ nadd nadd ] curry call call call
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+if (use() !== 6) throw new Error("curry " + use());
+"#,
+    );
+}
+
+#[test]
+fn call_uses_function_arity_without_a_binder() {
+    js(r#"
+: foreign nadd ( Num Num -- Num )
+: run ( Num (Num -- Num) -- Num )
+  [ call ] call
+: use ( -- Num )
+  2 [ 3 nadd ] run
+"#);
+}
+
+#[test]
+fn call_runs_a_function_bound_in_the_quotation() {
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+: foreign reduce ( a b. (Array a) b (b a -- b) -- b )
+: foreign push ( (Array a) a -- (Array a) )
+
+: run ( Num (Num -- Num) -- Num )
+  [ call ] call
+
+: applyArray ( a b. (Array a) (Array (a -- b)) -- (Array b) )
+  xs fs ->
+    fs <> [ acc f -> xs acc [ ys x -> ys x f call push ] reduce ] reduce
+
+: use ( -- Num )
+  2 [ 3 nadd ] run
+
+: both ( -- (Array Num) )
+  < 1 2 > < [ 10 nadd ] [ 20 nadd ] > applyArray
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+function reduce(arr, acc, fn) {
+  for (const x of arr) acc = fn(acc, x);
+  return acc;
+}
+function push(arr, x) { return arr.concat([x]); }
+if (use() !== 5) throw new Error("run " + use());
+const got = both().join(",");
+if (got !== "11,12,21,22") throw new Error("apply " + got);
+"#,
+    );
+}
+
+#[test]
+fn call_runs_a_function_read_from_a_field() {
+    run(
+        r#"
+; Task = Task (Num -- Num)
+
+: runTask ( Task Num -- Num )
+  (Task go) n -> n go call
+
+: later ( Task Num -- ( -- Num ) )
+  (Task go) n -> n go [ call ] cons cons
+"#,
+        r#"
+const task = Task((n) => n + 1);
+if (runTask(task, 3) !== 4) throw new Error("runTask");
+if (later(task, 3)() !== 4) throw new Error("later");
+"#,
+    );
+}
+
+#[test]
+fn call_runs_a_function_synonym() {
+    run(
+        "\
+- Task ( Num -- Num )
+
+: run ( Num Task -- Num )
+  call
+",
+        "\
+const inc = (n) => n + 1;
+if (run(3, inc) !== 4) throw new Error(\"run \" + run(3, inc));
+",
+    );
+}
+
+#[test]
+fn call_runs_a_quotation_returned_by_a_word() {
+    assert_eq!(
+        js(
+            ": foreign print ( Str -- )\n\n: printer ( -- (Str --) )\n  [ print ]\n\n: say ( Str -- )\n  printer call\n"
+        ),
+        "\
+export function printer() {
+  const v1 = (v0) => {
+    print(v0);
+  };
+  return v1;
+}
+
+export function say(v2) {
+  const v3 = printer();
+  v3(v2);
+}
+"
+    );
+}
+
+#[test]
+fn io_foreign_stays_a_plain_call() {
+    assert_eq!(
+        js(": foreign read ( -- Str )\n\n: line ( -- Str )\n  read\n"),
+        "export function line() {\n  const v0 = read();\n  return v0;\n}\n"
+    );
+}
+
+#[test]
+fn javascript_reports_checker_errors() {
+    assert_eq!(
+        js_err(": bad ( Str -- Int )\n  dup drop"),
+        "type mismatch: expected Int, found Str"
+    );
+    assert_eq!(
+        js_err(": bad ( ..s -- ..s )\n  [ [ dup ] call ] drop"),
+        "quotation arity is not known"
+    );
+}
+
+#[test]
+fn javascript_runs_arrays_and_products() {
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+: foreign iadd ( Int Int -- Int )
+: foreign amap ( (Array a) (a -- b) -- (Array b) )
+: foreign push ( (Array a) a -- (Array a) )
+
+: one ( -- Num )
+  1
+
+: two ( -- Num )
+  2
+
+: paired ( -- (Array Num) )
+  < 1 dup >
+
+: summed ( -- (Array Num) )
+  < 1 2 nadd >
+
+: bothWords ( -- (Array Num) )
+  < one two >
+
+: twin ( -- Num Num )
+  4 5
+
+: fromTwin ( -- (Array Num) )
+  < twin >
+
+: kept ( -- (Array Num) )
+  < 1 9 drop 2 >
+
+: repeat ( Num -- (Array Num) )
+  n -> < n dup >
+
+: hidden ( Num -- (Array Num) )
+  drop < 4 dup >
+
+: shift ( -- (Array Num) )
+  < 1 2 3 > [ 1 nadd ] amap
+
+: exact ( -- (Array Int) )
+  < 1n 2n 3n > [ 1n iadd ] amap
+
+: nums ( -- (Array Num) )
+  < 1 2 >
+
+: grow ( (Array Num) -- (Array Num) )
+  3 push
+
+; Person = Person name : Str, age : Num
+
+: person ( -- Person )
+  "Ada" 36 Person
+
+: older ( Person -- Person )
+  37 >>age
+
+: bump ( Num Num -- Num Num )
+  [ 1 nadd ] dip
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+function iadd(a, b) { return a + b; }
+function amap(arr, fn) { return arr.map(fn); }
+function push(arr, elt) { return [...arr, elt]; }
+const shifted = shift();
+if (shifted.join(",") !== "2,3,4") throw new Error("shift " + shifted);
+const ints = exact();
+if (ints[0] !== 2n || ints[2] !== 4n) throw new Error("exact");
+const base = nums();
+const grown = grow(base);
+if (base.length !== 2 || grown.length !== 3 || grown[2] !== 3) throw new Error("push");
+if (paired().join(",") !== "1,1") throw new Error("paired");
+if (summed().join(",") !== "3") throw new Error("summed");
+if (bothWords().join(",") !== "1,2") throw new Error("words");
+if (fromTwin().join(",") !== "4,5") throw new Error("fromTwin");
+if (kept().join(",") !== "1,2") throw new Error("kept");
+if (repeat(5).join(",") !== "5,5") throw new Error("repeat");
+if (hidden(9).join(",") !== "4,4") throw new Error("hidden");
+const p = person();
+const q = older(p);
+if (p.age !== 36 || q.age !== 37 || q.name !== "Ada" || p.$$tag !== "Person") throw new Error("product");
+const pair = bump(20, 5);
+if (pair[0] !== 21 || pair[1] !== 5) throw new Error("dip " + pair);
+"#,
+    );
+}
+
+#[test]
+fn javascript_rejects_a_record() {
+    let braces =
+        parse(": bad ( -- Str )\n  { name: \"Ada\" }\n", ParseMode::Source).unwrap_err();
+    assert_eq!(braces.message, "unexpected character");
+    let plus = parse(": bad ( Int -- Int )\n  +city\n", ParseMode::Source).unwrap_err();
+    assert_eq!(plus.message, "unexpected character");
+}
+
+#[test]
+fn at_is_an_ordinary_call() {
+    let indexed =
+        js(": foreign at ( (Array a) Num -- a )\n\n: second ( (Array Num) -- Num )\n  1 at\n");
+    assert!(indexed.contains("at(v"));
+    assert!(!indexed.contains("function at"));
+    assert!(!indexed.contains("array index out of range"));
+}
+
+#[test]
+fn a_foreign_type_emits_nothing() {
+    let code =
+        js("; foreign Hub a\n; Box = Box\n\n: pass ( (Hub a) -- (Hub a) )\n  hub -> hub\n");
+    assert_eq!(
+        code,
+        "export const Box = { $$tag: \"Box\" };\n\nexport function pass(v0) {\n  let v1;\n  v1 = v0;\n  return v1;\n}\n"
+    );
+    run(
+        r#"
+; foreign Box a
+
+: foreign make ( a. a -- (Box a) )
+: foreign open ( a. (Box a) -- a )
+
+: round ( a. a -- a )
+  make open
+"#,
+        r#"
+function make(value) { return { value }; }
+function open(box) { return box.value; }
+if (round(7) !== 7) throw new Error("round");
+"#,
+    );
+}
+
+#[test]
+fn javascript_erases_a_newtype_and_expands_a_synonym() {
+    let code = js("; Age == Age Num\n\n: older ( Age -- Age )\n  (Age ..) -> Age\n");
+    assert!(code.contains("export const Age = (value) => value;"));
+    assert!(!code.contains("tag: \"Age\""));
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+
+; Person = Person name : Str, age : Num
+- Human Person
+
+: olderPerson ( Human -- Human )
+  37 >>age
+
+; Age == Age Num
+
+: olderAge ( Age -- Age )
+  (Age ..) -> 1 nadd Age
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+const person = Person("Ada", 36);
+const older = olderPerson(person);
+if (person.age !== 36 || older.name !== "Ada" || older.age !== 37) throw new Error("synonym");
+if (Age(36) !== 36) throw new Error("identity");
+if (olderAge(36) !== 37) throw new Error("age");
+"#,
+    );
+}
+
+#[test]
+fn javascript_runs_clauses() {
+    let code = js(
+        ": foreign at ( (Array a) Num -- a )\n\n; Maybe a = Nothing | Just a\n\n: second ( (Maybe (Array Num)) -- Num )\n  (Nothing ..) -> 0\n  (Just xs) -> xs 0 at\n",
+    );
+    assert!(code.contains("at("), "{code}");
+    assert!(!code.contains("function at"), "{code}");
+    run(
+        r#"
+: foreign isub ( Int Int -- Int )
+: foreign imul ( Int Int -- Int )
+: foreign idiv ( Int Int -- Int )
+: foreign iadd ( Int Int -- Int )
+: foreign at ( (Array a) Num -- a )
+
+; Maybe a = Nothing | Just a
+
+: toString ( Bool -- Str )
+  true -> "true"
+  false -> "false"
+
+: fact ( Int -- Int )
+  0n -> 1n
+  n -> n dup 1n isub fact imul
+
+: mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) )
+  (Nothing ..) q -> q drop Nothing
+  (Just x) q -> x q call Just
+
+: divInt ( Int Int -- (Maybe Int) )
+  x 0n -> Nothing
+  x y -> x y idiv Just
+
+: fromMaybe ( a. a (Maybe a) -- a )
+  x (Nothing ..) -> x
+  x (Just y) -> y
+
+: flatten ( a. (Maybe (Maybe a)) -- (Maybe a) )
+  (Nothing ..) -> Nothing
+  (Just (Nothing ..)) -> Nothing
+  (Just (Just x)) -> x Just
+
+: fromJust ( (Maybe Int) -- Int )
+  (Nothing ..) -> 0n
+  (Just ..) ->
+
+: isJust ( a. (Maybe a) -- Bool )
+  (Nothing ..) -> false
+  (Just _) -> true
+
+: swapped ( a b. a b -- b a )
+  x y -> y x
+
+: bump ( Int -- Int )
+  0n -> 1n
+  n -> [ n 1n iadd ] call
+
+; Age == Age Num
+
+: years ( Age -- Num )
+  (Age n) -> n
+
+: second ( (Maybe (Array Num)) -- Num )
+  (Nothing ..) -> 0
+  (Just xs) -> xs 0 at
+
+: isEmpty ( (Array a) -- Bool )
+  <> -> true
+  _ -> drop false
+
+: takeFive ( (Array Int) -- Int )
+  < 0n 1n a b _ > -> a b imul
+  _ -> drop 0n
+
+: onlyJust ( (Array (Maybe Int)) -- Int )
+  < (Just x) > -> x
+  _ -> drop 0n
+
+: nested ( (Array (Array Num)) -- Num )
+  < < a > > -> a
+  _ -> drop 0
+"#,
+        r#"
+function isub(a, b) { return a - b; }
+function imul(a, b) { return a * b; }
+function idiv(a, b) { return a / b; }
+function iadd(a, b) { return a + b; }
+function at(arr, i) { return arr[i]; }
+const double = (n) => n + n;
+if (toString(true) !== "true" || toString(false) !== "false") throw new Error("bool");
+if (fact(0n) !== 1n || fact(5n) !== 120n) throw new Error("fact " + fact(5n));
+if (mapMaybe(Nothing, double).$$tag !== "Nothing") throw new Error("map nothing");
+const mapped = mapMaybe(Just(21n), double);
+if (mapped.$$tag !== "Just" || mapped.value !== 42n) throw new Error("map just");
+if (divInt(4n, 0n).$$tag !== "Nothing") throw new Error("div zero");
+const quarter = divInt(4n, 2n);
+if (quarter.$$tag !== "Just" || quarter.value !== 2n) throw new Error("div");
+if (fromMaybe(1n, Nothing) !== 1n) throw new Error("from nothing");
+if (fromMaybe(1n, Just(2n)) !== 2n) throw new Error("from just");
+if (flatten(Nothing).$$tag !== "Nothing") throw new Error("flat nothing");
+if (flatten(Just(Nothing)).$$tag !== "Nothing") throw new Error("flat just nothing");
+const flat = flatten(Just(Just(3n)));
+if (flat.$$tag !== "Just" || flat.value !== 3n) throw new Error("flat just just");
+if (fromJust(Nothing) !== 0n) throw new Error("fromJust nothing");
+if (fromJust(Just(4n)) !== 4n) throw new Error("fromJust");
+if (isJust(Nothing) !== false || isJust(Just(1n)) !== true) throw new Error("isJust");
+const pair = swapped(1n, 2n);
+if (pair[0] !== 2n || pair[1] !== 1n) throw new Error("swap");
+if (bump(0n) !== 1n || bump(4n) !== 5n) throw new Error("bump");
+if (years(41) !== 41) throw new Error("age");
+if (second(Nothing) !== 0) throw new Error("second nothing");
+if (second(Just([9, 8])) !== 9) throw new Error("second");
+if (isEmpty([]) !== true || isEmpty([1]) !== false) throw new Error("empty");
+if (takeFive([0n, 1n, 2n, 3n, 4n]) !== 6n) throw new Error("take five " + takeFive([0n, 1n, 2n, 3n, 4n]));
+if (takeFive([1n, 2n, 3n, 4n, 5n]) !== 0n) throw new Error("take other");
+if (takeFive([]) !== 0n) throw new Error("take empty");
+if (takeFive([0n, 1n, 2n, 3n, 4n, 5n]) !== 0n) throw new Error("take long");
+if (onlyJust([Just(4n)]) !== 4n) throw new Error("just");
+if (onlyJust([Nothing]) !== 0n || onlyJust([]) !== 0n) throw new Error("just miss");
+if (nested([[7]]) !== 7) throw new Error("nested");
+if (nested([[]]) !== 0 || nested([]) !== 0 || nested([[1, 2]]) !== 0) throw new Error("nested miss");
+"#,
+    );
+    assert_eq!(
+        js_err(": bad ( Int -- Int )\n  0n -> 1n\n"),
+        "non-exhaustive match: Int"
+    );
+}
+
+#[test]
+fn javascript_runs_named_field_patterns() {
+    let code = js(
+        "; Person = Person name : Str, year : Int\n\n: nameOf ( Person -- Str )\n  (Person n _) -> n\n",
+    );
+    assert!(code.contains(".name"), "{code}");
+    assert!(!code.contains(".value"), "{code}");
+    run(
+        r#"
+; Person = Person name : Str, year : Int
+
+: nameOf ( Person -- Str )
+  (Person n _) -> n
+
+: born ( Person -- Str )
+  (Person n 1815n) -> n
+  (Person n _) -> n
+"#,
+        r#"
+const ada = Person("Ada", 36n);
+if (nameOf(ada) !== "Ada") throw new Error("name");
+if (born(Person("Ada", 1815n)) !== "Ada") throw new Error("ada");
+if (born(Person("Grace", 1906n)) !== "Grace") throw new Error("grace");
+"#,
+    );
+}
+
+#[test]
+fn a_method_constraint_is_passed_at_the_call() {
+    run(
+        r#"
+& Comparable a
+  eq ( a a -- Bool )
+
+: eqInt ( Int Int -- Bool )
+  drop drop true
+
+# Comparable Int
+  eq = eqInt
+
+& Wrappable f
+  wrap ( a -- (f a) )
+
+; Box a = Mk a
+
+: wrapBox ( a -- (Box a) )
+  Mk
+
+# Wrappable Box
+  wrap = wrapBox
+
+& Walk t
+  step ( f. Wrappable f => (t Int) -- (f (t Int)) )
+
+: stepBox ( f. Comparable Int, Wrappable f => (Box Int) -- (f (Box Int)) )
+  wrap
+
+# Walk Box
+  step = stepBox
+
+: use ( (Box Int) -- (Box (Box Int)) )
+  step
+
+: usePoly ( t f. Walk t, Wrappable f => (t Int) -- (f (t Int)) )
+  step
+
+: useVia ( (Box Int) -- (Box (Box Int)) )
+  usePoly
+"#,
+        r#"
+const once = use(Mk(1n));
+if (once.$$tag !== "Mk" || once.value.$$tag !== "Mk" || once.value.value !== 1n) {
+  throw new Error("use " + JSON.stringify(once));
+}
+const twice = useVia(Mk(2n));
+if (twice.$$tag !== "Mk" || twice.value.$$tag !== "Mk" || twice.value.value !== 2n) {
+  throw new Error("via " + JSON.stringify(twice));
+}
+"#,
+    );
+}
+
+#[test]
+fn javascript_runs_a_place() {
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+: foreign nmul ( Num Num -- Num )
+: foreign boom ( -- Num )
+
+= base Num
+  10
+
+: seed ( -- Num )
+  base
+
+= scale Num
+  seed
+
+: bumped ( -- Num )
+  base 1 nadd dup =base
+
+: held ( Num -- Num )
+  [ base ] =>base
+
+: poke ( Num -- Num )
+  [ 4 =base ] =>base
+  base
+
+: nest ( -- Num )
+  20 [ 3 [ base scale nmul ] =>scale ] =>base
+
+: addTo ( Num Num -- Num )
+  [ base nadd ] =>base
+
+: explode ( Num ( -- Num ) -- Num )
+  =>base
+
+: outer ( -- Num )
+  base
+
+: scaled ( -- Num )
+  scale
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+function nmul(a, b) { return a * b; }
+function boom() { throw new Error("boom"); }
+if (base() !== 10) throw new Error("init " + base());
+if (scale() !== 10) throw new Error("scale init " + scale());
+if (held(4) !== 4) throw new Error("held " + held(4));
+if (base() !== 10) throw new Error("held leaked " + base());
+if (poke(20) !== 10) throw new Error("poke");
+if (base() !== 10) throw new Error("poke leaked " + base());
+if (nest() !== 60) throw new Error("nest " + nest());
+if (base() !== 10 || scale() !== 10) throw new Error("nest leaked");
+if (addTo(3, 20) !== 23) throw new Error("add " + addTo(3, 20));
+if (base() !== 10) throw new Error("add leaked " + base());
+let threw = false;
+try { explode(5, boom); } catch (e) { threw = e.message === "boom"; }
+if (!threw) throw new Error("no throw");
+if (base() !== 10) throw new Error("throw leaked " + base());
+if (bumped() !== 11) throw new Error("bumped " + bumped());
+if (base() !== 11) throw new Error("stored " + base());
+if (outer() !== 11) throw new Error("outer " + outer());
+if (scaled() !== 10) throw new Error("scale stayed " + scaled());
+"#,
+    );
+}
+
+#[test]
+fn javascript_runs_quotation_arithmetic() {
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+: foreign nmul ( Num Num -- Num )
+: foreign amap ( (Array a) (a -- b) -- (Array b) )
+
+; Person = Person name : Str, age : Num
+; Box = Box inner : Person, tag : Num
+
+: dup2Call ( Num (Num -- Num) -- Num (Num -- Num) Num )
+  dup2 call
+
+: dup2Lit ( Num -- Num (Num -- Num) Num )
+  [ 10 nadd ] dup2 call
+
+: consCopy ( Num (Num -- Num) -- ( -- Num ) Num )
+  cons dup call
+
+: consTwice ( Num (Num -- Num) -- Num Num )
+  cons dup call swap call
+
+: dupConsZero ( Num -- ( -- Num ) ( -- Num Num ) )
+  [ 1 ] dup rot swap cons
+
+: multiCons ( Num Num Num -- Num )
+  [ nadd nadd ] cons cons cons call
+
+: nestedCall ( Num (Num -- Num) -- Num )
+  [ [ call ] call ] call
+
+: compose ( a b c. (a -- b) (b -- c) -- (a -- c) )
+  f g -> [ f call g call ]
+
+: composeCons ( a b c. (a -- b) (b -- c) -- (a -- c) )
+  [ [ call ] dip call ] cons cons
+
+: higher ( a b. ((a -- b) -- b) (a -- b) -- b )
+  swap call
+
+: useHigher ( -- Num )
+  [ 1 swap call ] [ 2 nadd ] higher
+
+: dropAsNip ( -- (Num Num -- Num) )
+  [ drop ]
+
+: liftParam ( (Num -- ) -- (Num Num -- Num) )
+  dup drop
+
+: liftBoth ( -- (Num -- ) (Num Num -- Num) )
+  [ drop ] dup
+
+: liftQuote ( Num -- (Num -- Num Num) )
+  quote
+
+: run2 ( Num Num (Num Num -- Num) -- Num )
+  call
+
+: passLifted ( (Num -- ) -- Num )
+  10 20 rot run2
+
+: join1 ( Bool -- (Num Num -- Num) )
+  [ [ drop ] ] [ [ nip ] ] if
+
+: join2 ( Bool -- (Num Num -- Num) )
+  [ [ nip ] ] [ [ drop ] ] if
+
+: dynChoose ( Num Num Bool (Num -- ) (Num Num -- Num) -- Num )
+  [ if ] cons cons call
+
+: arrFns ( -- (Array (Num Num -- Num)) )
+  < [ drop ] [ nip ] >
+
+: chainField ( Box -- Str )
+  [ inner>> name>> ] call
+
+: getter ( -- (Person -- Str) )
+  [ name>> ]
+
+: allNames ( (Array Person) -- (Array Str) )
+  [ name>> ] amap
+
+: bumpAge ( Person -- Person )
+  [ dup age>> 1 nadd >>age ] call
+
+: foreign nsub ( Num Num -- Num )
+: foreign ngt ( Num Num -- Bool )
+
+: loopRec ( a (a -- Bool) (a -- a) -- a )
+  [ dup2 call ] dip swap
+  [ swapd [ call ] keep swapd loopRec ]
+  [ drop2 ] if
+
+: countDown ( Num -- Num )
+  [ 0 ngt ] [ 1 nsub ] loopRec
+
+: dupCallFn ( -- (( -- Bool ) -- ( -- Bool ) Bool) )
+  [ dup call ]
+
+& Boxable f
+  wrap ( a -- (f a) )
+
+# Boxable Array
+  wrap = wrapArr
+
+: foreign wrapArr ( a -- (Array a) )
+: foreign aconcat ( (Array a) (Array a) -- (Array a) )
+
+: dipResolvesClass ( Num (Array Num) -- (Array Num) )
+  [ [ wrap ] call ] dip aconcat
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+function nmul(a, b) { return a * b; }
+function nsub(a, b) { return a - b; }
+function ngt(a, b) { return a > b; }
+function amap(xs, f) { return xs.map(f); }
+function wrapArr(x) { return [x]; }
+function aconcat(a, b) { return a.concat(b); }
+
+const [d0, df, d1] = dup2Call(5, (x) => x * 2);
+if (d0 !== 5 || d1 !== 10 || df(7) !== 14) throw new Error("dup2Call");
+
+const [l0, lf, l1] = dup2Lit(5);
+if (l0 !== 5 || l1 !== 15 || lf(2) !== 12) throw new Error("dup2Lit");
+
+const [cf, cv] = consCopy(5, (x) => x + 3);
+if (cv !== 8 || cf() !== 8) throw new Error("consCopy");
+
+const [t0, t1] = consTwice(5, (x) => x + 3);
+if (t0 !== 8 || t1 !== 8) throw new Error("consTwice");
+
+const [z0, z1] = dupConsZero(42);
+if (z0() !== 1) throw new Error("dupConsZero z0 " + z0());
+const [za, zb] = z1();
+if (za !== 42 || zb !== 1) throw new Error("dupConsZero z1 " + [za, zb]);
+
+if (multiCons(1, 2, 3) !== 6) throw new Error("multiCons");
+if (nestedCall(4, (x) => x + 5) !== 9) throw new Error("nestedCall");
+
+const c1 = compose((x) => x + 1, (x) => x * 3);
+if (c1(4) !== 15) throw new Error("compose " + c1(4));
+
+const c2 = composeCons((x) => x + 1, (x) => x * 3);
+if (c2(4) !== 15) throw new Error("composeCons " + c2(4));
+
+if (useHigher() !== 3) throw new Error("useHigher " + useHigher());
+if (dropAsNip()(10, 20) !== 10) throw new Error("dropAsNip");
+
+let seen = 0;
+const lifted = liftParam((x) => { seen = x; });
+if (lifted(10, 20) !== 10 || seen !== 20) throw new Error("liftParam " + seen);
+
+const [lb0, lb1] = liftBoth();
+if (lb0(99) !== undefined || lb1(10, 20) !== 10) throw new Error("liftBoth");
+
+const [lq0, lq1] = liftQuote(99)(10);
+if (lq0 !== 10 || lq1 !== 99) throw new Error("liftQuote " + [lq0, lq1]);
+
+let seen2 = 0;
+if (passLifted((x) => { seen2 = x; }) !== 10 || seen2 !== 20) throw new Error("passLifted " + seen2);
+
+if (join1(true)(10, 20) !== 10 || join1(false)(10, 20) !== 20) throw new Error("join1");
+if (join2(true)(10, 20) !== 20 || join2(false)(10, 20) !== 10) throw new Error("join2");
+
+let seen3 = 0;
+const rTrue = dynChoose(10, 20, true, (x) => { seen3 = x; }, (a, b) => b);
+const rFalse = dynChoose(10, 20, false, (x) => { seen3 = x; }, (a, b) => b);
+if (rTrue !== 10 || seen3 !== 20 || rFalse !== 20) throw new Error("dynChoose");
+
+const fns = arrFns();
+if (fns[0](10, 20) !== 10 || fns[1](10, 20) !== 20) throw new Error("arrFns");
+
+const ada = Person("Ada", 36);
+const bob = Person("Bob", 40);
+if (chainField(Box(ada, 1)) !== "Ada") throw new Error("chainField");
+if (getter()(ada) !== "Ada") throw new Error("getter");
+if (allNames([ada, bob]).join(",") !== "Ada,Bob") throw new Error("allNames");
+if (bumpAge(ada).age !== 37 || ada.age !== 36) throw new Error("bumpAge");
+if (countDown(5) !== 0 || countDown(0) !== 0 || countDown(-2) !== -2) throw new Error("countDown");
+const [dcFn, dcRes] = dupCallFn()(() => true);
+if (dcRes !== true || dcFn() !== true) throw new Error("dupCallFn");
+if (dipResolvesClass(1, [2, 3]).join(",") !== "1,2,3") throw new Error("dipResolvesClass");
+"#,
+    );
+}

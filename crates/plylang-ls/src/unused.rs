@@ -8,11 +8,11 @@
 
 use std::collections::HashSet;
 
-use crate::ast::{
+use plylang::ast::{
     Constraint, Exports, Import, Item, Module, Pattern, Scheme, Stack, Term, TermNode, Type,
 };
-use crate::check::{KnownModule, ResolvedImport};
-use crate::diagnostic::Hint;
+use plylang::{KnownModule, ResolvedImport};
+use plylang::Hint;
 
 pub(crate) fn unused_imports(module: &Module, resolved: &[ResolvedImport<'_>]) -> Vec<Hint> {
     let uses = uses_of(module);
@@ -290,7 +290,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::{buffer_notes, check_buffer};
+    use plylang::{buffer_notes_editor_with, check_buffer};
 
     struct Temp(PathBuf);
 
@@ -354,7 +354,7 @@ mod tests {
         temp.write("src/Host.ply", HOST);
         temp.write("src/App.ply", source);
         let path = temp.0.join("src/App.ply");
-        let notes = buffer_notes(&path, source);
+        let notes = buffer_notes_editor_with(&path, source, &[], super::unused_imports);
         notes
             .hints
             .iter()
@@ -434,7 +434,7 @@ mod tests {
         let path = temp.0.join("src/App.ply");
         temp.write("src/Host.ply", HOST);
         temp.write("src/App.ply", source);
-        let notes = buffer_notes(&path, source);
+        let notes = buffer_notes_editor_with(&path, source, &[], super::unused_imports);
         assert!(notes.error.is_some(), "the word still fails");
         assert_eq!(
             notes
@@ -454,7 +454,7 @@ mod tests {
         temp.write("src/Host.ply", "@ Box\n~ \"Data\" Box\n");
         let source = "@\n~ \"Host\" Box\n\n: main ( -- Unit )\n  unit\n";
         temp.write("src/App.ply", source);
-        let notes = buffer_notes(&temp.0.join("src/App.ply"), source);
+        let notes = buffer_notes_editor_with(&temp.0.join("src/App.ply"), source, &[], super::unused_imports);
         assert!(notes.error.is_none(), "{:?}", notes.error);
         assert_eq!(
             notes
@@ -464,7 +464,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["unused type Box"]
         );
-        let host = buffer_notes(&temp.0.join("src/Host.ply"), "@ Box\n~ \"Data\" Box\n");
+        let host = buffer_notes_editor_with(&temp.0.join("src/Host.ply"), "@ Box\n~ \"Data\" Box\n", &[], super::unused_imports);
         assert!(host.hints.is_empty(), "{:?}", host.hints);
     }
 }

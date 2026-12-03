@@ -1,0 +1,1410 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::ast::{
+    Class, Def, Exports, Import, ImportedName, Item, Module, Place, Scheme, Stack, StackEffect,
+    StackTail, Synonym, Term, TermNode, Type, Vis,
+};
+use crate::codes::Error;
+use crate::diagnostic::{Diagnostic, Related};
+use crate::span::Span;
+
+use super::{
+    file_key, Checker, CtorInfo, CtorWord, DataType, EffectId, KindId, KnownModule, Scope,
+    SemScheme, StackId, SynBody, TyId, TyNode,
+};
+
+impl Checker {
+    /// A public name may mention an exported type, a builtin, or an imported type.
+    /// A type declared here and absent from `@` would be printed without a definition.
+    pub(super) fn check_closed_surface(&mut self, module: &Module) -> Result<(), Diagnostic> {
+        let Some(list) = module.exports.list() else {
+            return Ok(());
+        };
+        for item in &module.items {
+            let (span, hidden) = match item {
+                Item::Def(def) if list.has(&def.name) => {
+                    (def.name_span, hidden_in_scheme(module, &def.scheme))
+                }
+                Item::Data(data) => {
+                    let mut hidden = None;
+                    for ctor in &data.ctors {
+                        if !list.has(&ctor.name) {
+                            continue;
+                        }
+                        for field in &ctor.fields {
+                            if let Some(name) = hidden_type(module, &field.ty) {
+                                hidden = Some(name);
+                                break;
+                            }
+                        }
+                    }
+                    (data.name_span, hidden)
+                }
+                Item::Synonym(synonym) if list.has(&synonym.name) => {
+                    (synonym.name_span, hidden_type(module, &synonym.rhs))
+                }
+                Item::Place(place) if list.has(&place.name) => {
+                    (place.name_span, hidden_type(module, &place.ty))
+                }
+                Item::Class(class)
+                    if list.has(&class.name)
+                        || class.methods.iter().any(|method| list.has(&method.name)) =>
+                {
+                    let mut hidden = None;
+                    for method in &class.methods {
+                        if let Some(name) = hidden_in_scheme(module, &method.scheme) {
+                            hidden = Some(name);
+                            break;
+                        }
+                    }
+                    (class.name_span, hidden)
+                }
+                _ => continue,
+            };
+            if let Some(name) = hidden {
+                return Err(self.error(span, Error::PrivateInScheme(name)));
+            }
+        }
+        Ok(())
+    }
+
+
+    pub(super) fn install_data(&mut self, data: &crate::ast::Data) -> Result<(), Diagnostic> {
+        self.add_data(data, None, "", data.name_span)
+    }
+
+    /// `only` selects constructor words. `None` exports every constructor and
+    /// rejects a data type that is already staged. An empty set stages the
+    /// type for patterns without putting its constructors in scope.
+    /// `origin` is the declaring file. A second file with the same name is a
+    /// different type, so it is not the one already in `datas`.
+    pub(super) fn add_data(
+        &mut self,
+        data: &crate::ast::Data,
+        only: Option<&HashSet<String>>,
+        origin: &str,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if self.builtin_types.contains(&data.name) {
+            return Err(self.error(span, Error::CannotRedefineBuiltin(data.name.to_string())));
+        }
+        if let Some(stored) = self.datas.get(&data.name) {
+            if stored.origin != origin || only.is_none() {
+                return Err(self.error(span, Error::DuplicateDefinition(data.name.to_string())));
+            }
+            return self.export_ctors(&data.name, only, span);
+        }
+        if !self.installed.insert(data.name.clone()) {
+            return Err(self.error(
+                data.name_span,
+                Error::DuplicateDefinition(data.name.to_string()),
+            ));
+        }
+        let mut param_scope = Scope::new();
+        for param in &data.params {
+            if param_scope.tys.contains_key(param) {
+                return Err(self.error(
+                    data.name_span,
+                    Error::DuplicateTypeVariable(param.to_string()),
+                ));
+            }
+            let kind = self.kind_type();
+            let id = self.ty_of_kind(kind);
+            param_scope.tys.insert(param.clone(), id);
+            param_scope.quantified_tys.push((param.clone(), id));
+        }
+        let params: Vec<TyId> = param_scope
+            .quantified_tys
+            .iter()
+            .map(|(_, id)| *id)
+            .collect();
+        let mut ctors = Vec::new();
+        for ctor in &data.ctors {
+            let mut scope = Scope {
+                tys: param_scope.tys.clone(),
+                tails: HashMap::new(),
+                effects: HashMap::new(),
+                implicit_effect: None,
+                quantified_tys: param_scope.quantified_tys.clone(),
+                quantified_tails: Vec::new(),
+                quantified_effects: Vec::new(),
+                nested: false,
+            };
+            let mut fields = Vec::new();
+            for field in &ctor.fields {
+                fields.push(self.elab_type(&field.ty, &mut scope, ctor.span)?);
+            }
+            let tail = self.fresh_tail(&mut scope, "", false);
+            let effect = self.fresh_effect(&mut scope, "", true);
+            let mut input = tail;
+            for field in &fields {
+                input = self.stack_cons(input, *field);
+            }
+            let result = self.ty_ctor(&data.name, params.clone());
+            let output = self.stack_cons(tail, result);
+            let scheme = SemScheme {
+                tys: scope.quantified_tys,
+                tails: scope.quantified_tails,
+                constraints: Vec::new(),
+                input,
+                output,
+                effect_vars: scope.quantified_effects,
+                effect,
+            };
+            let export = match only {
+                None => true,
+                Some(names) => names.contains(&ctor.name),
+            };
+            if export {
+                let word_span = if only.is_none() { ctor.span } else { span };
+                self.export_word(&ctor.name, scheme.clone(), word_span)?;
+                self.note_ctor(&data.name, &ctor.name, fields.len());
+            }
+            ctors.push(CtorInfo {
+                name: ctor.name.clone(),
+                names: ctor.fields.iter().map(|field| field.name.clone()).collect(),
+                fields,
+                word: Some(scheme),
+            });
+        }
+        self.datas.insert(
+            data.name.clone(),
+            DataType {
+                params,
+                ctors,
+                newtype: data.newtype,
+                origin: origin.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn register_synonym(&mut self, synonym: &Synonym) -> Result<(), Diagnostic> {
+        if self.builtin_types.contains(&synonym.name) {
+            return Err(self.error(
+                synonym.name_span,
+                Error::CannotRedefineBuiltin(synonym.name.to_string()),
+            ));
+        }
+        if self.type_arity.contains_key(&synonym.name) {
+            return Err(self.error(
+                synonym.name_span,
+                Error::DuplicateDefinition(synonym.name.to_string()),
+            ));
+        }
+        self.type_arity
+            .insert(synonym.name.clone(), synonym.params.len());
+        self.synonyms
+            .insert(synonym.name.clone(), SynBody::from(synonym, false));
+        Ok(())
+    }
+
+    /// Every synonym is registered first, so a right-hand side may name another.
+    pub(super) fn check_synonym_bodies(&mut self, module: &Module) -> Result<(), Diagnostic> {
+        let names: Vec<(String, usize, Span)> = module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Synonym(synonym) => Some((
+                    synonym.name.clone(),
+                    synonym.params.len(),
+                    synonym.name_span,
+                )),
+                _ => None,
+            })
+            .collect();
+        for (name, count, span) in names {
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let kind = self.kind_type();
+                args.push(self.ty_of_kind(kind));
+            }
+            let (ty, kind) = self.expand_synonym(&name, &args, span)?;
+            self.demand_type(ty, kind, span)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn export_ctors(
+        &mut self,
+        data_name: &str,
+        only: Option<&HashSet<String>>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let stored = self.datas.get(data_name).cloned().expect("data was staged");
+        for ctor in &stored.ctors {
+            let export = match only {
+                None => true,
+                Some(names) => names.contains(&ctor.name),
+            };
+            if !export {
+                continue;
+            }
+            let Some(scheme) = ctor.word.clone() else {
+                continue;
+            };
+            self.export_word(&ctor.name, scheme, span)?;
+            self.note_ctor(data_name, &ctor.name, ctor.fields.len());
+        }
+        Ok(())
+    }
+
+    pub(super) fn note_ctor(&mut self, type_name: &str, ctor: &str, fields: usize) {
+        self.ctor_words.insert(
+            ctor.to_string(),
+            CtorWord {
+                type_name: type_name.to_string(),
+                fields,
+            },
+        );
+    }
+
+    /// The name the provider published, when this spelling was renamed or aliased.
+    pub(super) fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
+        self.renamed.get(name).map(String::as_str).unwrap_or(name)
+    }
+
+    /// The constructor word in scope builds `type_name`.
+    pub(super) fn constructor_open(&self, type_name: &str, ctor: &str) -> Result<(), Error> {
+        match self.ctor_words.get(ctor) {
+            Some(word) if word.type_name == type_name => Ok(()),
+            Some(_) => Err(Error::ConstructorNotOf {
+                name: ctor.to_string(),
+                type_name: type_name.to_string(),
+            }),
+            None => Err(Error::UndefinedWord(ctor.to_string())),
+        }
+    }
+
+    pub(super) fn export_ctors_named(
+        &mut self,
+        provider: &Module,
+        remote: &str,
+        local: &str,
+        span: Span,
+        origin: &str,
+    ) -> Result<(), Diagnostic> {
+        let data = data_of_ctor(provider, remote).expect("constructor was found");
+        if let Some(stored) = self.datas.get(&data.name) {
+            if stored.origin != origin {
+                return Err(self.error(span, Error::DuplicateDefinition(data.name.to_string())));
+            }
+        } else {
+            let none = HashSet::new();
+            self.add_data(data, Some(&none), origin, span)?;
+        }
+        let stored = self
+            .datas
+            .get(&data.name)
+            .cloned()
+            .expect("data was staged");
+        let Some(ctor) = stored.ctors.iter().find(|ctor| ctor.name == remote) else {
+            return Ok(());
+        };
+        let Some(scheme) = ctor.word.clone() else {
+            return Ok(());
+        };
+        self.export_word(local, scheme, span)?;
+        self.note_ctor(&data.name, local, ctor.fields.len());
+        Ok(())
+    }
+
+    pub(super) fn export_word(&mut self, name: &str, scheme: SemScheme, span: Span) -> Result<(), Diagnostic> {
+        if self.builtin_words.contains(name) {
+            return Err(self.error(span, Error::CannotRedefineBuiltin(name.to_string())));
+        }
+        if self.words.contains_key(name) {
+            return Err(self.error(span, Error::DuplicateDefinition(name.to_string())));
+        }
+        self.words.insert(name.to_string(), scheme);
+        Ok(())
+    }
+
+    /// Bring the selected public names of `provider` into scope.
+    /// `known` includes `provider` and the modules its signatures mention.
+    /// The first missing name fails the check. `plylang check` uses this.
+    pub(crate) fn import_resolved(
+        &mut self,
+        provider: &Module,
+        import: &Import,
+        known: &[KnownModule],
+    ) -> Result<(), Diagnostic> {
+        self.import_names(provider, import, known, false)
+            .map(|_| ())
+    }
+
+    /// Editor path. A missing name is recorded and skipped. The names that
+    /// are published still bind. Staging a type or a class still fails the check.
+    pub(super) fn import_noting(
+        &mut self,
+        provider: &Module,
+        import: &Import,
+        known: &[KnownModule],
+    ) -> Result<Vec<Diagnostic>, Diagnostic> {
+        self.import_names(provider, import, known, true)
+    }
+
+    pub(super) fn import_names(
+        &mut self,
+        provider: &Module,
+        import: &Import,
+        known: &[KnownModule],
+        noting: bool,
+    ) -> Result<Vec<Diagnostic>, Diagnostic> {
+        let saved = std::mem::take(&mut self.extra_arity);
+        for known_module in known {
+            for item in &known_module.module.items {
+                match item {
+                    Item::Data(data) => {
+                        self.extra_arity
+                            .entry(data.name.clone())
+                            .or_insert(data.params.len());
+                    }
+                    Item::Synonym(synonym) => {
+                        self.extra_arity
+                            .entry(synonym.name.clone())
+                            .or_insert(synonym.params.len());
+                    }
+                    Item::Def(_)
+                    | Item::Class(_)
+                    | Item::Instance(_)
+                    | Item::Place(_)
+                    | Item::Probe(_) => {}
+                }
+            }
+        }
+        let result = self.import_with_extra(provider, import, known, noting);
+        self.extra_arity = saved;
+        result
+    }
+
+    pub(super) fn import_with_extra(
+        &mut self,
+        _provider: &Module,
+        import: &Import,
+        known: &[KnownModule],
+        noting: bool,
+    ) -> Result<Vec<Diagnostic>, Diagnostic> {
+        self.stash_known_synonyms(known);
+        let none = HashSet::new();
+        for known_module in known {
+            for item in &known_module.module.items {
+                if let Item::Data(data) = item {
+                    // A type absent from `@` stays in its file. A public constructor
+                    // is staged when that name is imported.
+                    if !type_is_public(&known_module.module, &data.name) {
+                        continue;
+                    }
+                    self.add_data(data, Some(&none), &known_module.origin, import.span)?;
+                }
+            }
+        }
+        // A superclass module is installed before the class that extends it.
+        // Within one module, source order still applies.
+        for module in dependency_order(known) {
+            for item in &module.items {
+                if let Item::Class(class) = item {
+                    self.ensure_class(class)?;
+                }
+            }
+        }
+        self.hide_unlisted_types(known);
+        let origin = known
+            .first()
+            .map(|known_module| known_module.origin.as_str())
+            .unwrap_or("");
+        let surface = surface_names(origin, known);
+        let mut noted = Vec::new();
+        if import.alias.is_none() {
+            for imported in &import.names {
+                if surface.iter().any(|have| have == &imported.remote) {
+                    continue;
+                }
+                let error = if noting {
+                    self.missing_name(import, imported, origin, known)
+                } else {
+                    self.import_missing(import, &imported.remote)
+                };
+                if !noting {
+                    return Err(error);
+                }
+                noted.push(error);
+            }
+        }
+        for (remote, local) in import.bindings(&surface) {
+            if let Err(error) =
+                self.export_surface_name(origin, &remote, &local, &remote, import, known)
+            {
+                let error = if noting {
+                    self.pin_missing(error, import, &local, &remote, origin, known)
+                } else {
+                    error
+                };
+                if !noting {
+                    return Err(error);
+                }
+                noted.push(error);
+            }
+        }
+        Ok(noted)
+    }
+
+    /// Instances of `known`, after this module's classes exist.
+    /// A `#` in an imported file can implement a class declared here.
+    pub(crate) fn import_instances(&mut self, known: &[KnownModule]) -> Result<(), Diagnostic> {
+        let saved = std::mem::take(&mut self.extra_arity);
+        for known_module in known {
+            for item in &known_module.module.items {
+                match item {
+                    Item::Data(data) => {
+                        self.extra_arity
+                            .entry(data.name.clone())
+                            .or_insert(data.params.len());
+                    }
+                    Item::Synonym(synonym) => {
+                        self.extra_arity
+                            .entry(synonym.name.clone())
+                            .or_insert(synonym.params.len());
+                    }
+                    Item::Def(_)
+                    | Item::Class(_)
+                    | Item::Instance(_)
+                    | Item::Place(_)
+                    | Item::Probe(_) => {}
+                }
+            }
+        }
+        let origin = known
+            .first()
+            .map(|known_module| known_module.origin.as_str())
+            .unwrap_or("");
+        let result = self.import_instance_surface(origin, known);
+        self.extra_arity = saved;
+        result
+    }
+
+    /// Arity of every type and synonym in this file, before imports.
+    /// An imported class scheme can name one of them.
+    pub(super) fn stage_local_types(&mut self, module: &Module) -> Result<(), Diagnostic> {
+        for item in &module.items {
+            match item {
+                Item::Data(data) => {
+                    if !self.builtin_types.contains(&data.name) {
+                        self.type_arity.insert(data.name.clone(), data.params.len());
+                    }
+                }
+                Item::Synonym(synonym) => {
+                    if !self.synonyms.contains_key(&synonym.name) {
+                        self.register_synonym(synonym)?;
+                    }
+                }
+                Item::Def(_)
+                | Item::Class(_)
+                | Item::Instance(_)
+                | Item::Place(_)
+                | Item::Probe(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn register_local_classes(&mut self, module: &Module) -> Result<(), Diagnostic> {
+        for item in &module.items {
+            if let Item::Class(class) = item {
+                self.register_class(class)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring one published name into scope. `name` is what `origin` publishes.
+    /// `local` is the spelling in the module being checked. A provider that
+    /// renamed the name on its own import is followed by that import's remote.
+    pub(super) fn export_surface_name(
+        &mut self,
+        origin: &str,
+        name: &str,
+        local: &str,
+        asked: &str,
+        import: &Import,
+        known: &[KnownModule],
+    ) -> Result<(), Diagnostic> {
+        let Some(known_module) = known_at(known, origin) else {
+            return Err(self.import_missing(import, asked));
+        };
+        let module = &known_module.module;
+        if !name_on_surface(module, name) {
+            return Err(self.import_missing(import, asked));
+        }
+        if module_has_public(module, name) {
+            return self.export_imported(module, name, local, import, origin);
+        }
+        for (index, child) in module.imports.iter().enumerate() {
+            let Some(dep) = known_module.deps.get(index) else {
+                continue;
+            };
+            let Some(remote) = child.remote_of(name) else {
+                continue;
+            };
+            return self.export_surface_name(dep, remote, local, asked, import, known);
+        }
+        Err(self.import_missing(import, asked))
+    }
+
+    pub(super) fn import_missing(&self, import: &Import, name: &str) -> Diagnostic {
+        self.error(
+            import.span,
+            Error::ImportNotExported {
+                path: import.path.to_string(),
+                name: name.to_string(),
+            },
+        )
+    }
+
+    /// The editor underlines the imported name and jumps to the `@` that lost it.
+    pub(super) fn missing_name(
+        &self,
+        import: &Import,
+        imported: &ImportedName,
+        origin: &str,
+        known: &[KnownModule],
+    ) -> Diagnostic {
+        let error = self.error(
+            imported.span,
+            Error::ImportNotExported {
+                path: import.path.to_string(),
+                name: imported.remote.clone(),
+            },
+        );
+        match self.export_break(origin, &imported.remote, &imported.remote, known) {
+            Some(related) => error.relate(related),
+            None => error,
+        }
+    }
+
+    pub(super) fn pin_missing(
+        &self,
+        mut error: Diagnostic,
+        import: &Import,
+        local: &str,
+        remote: &str,
+        origin: &str,
+        known: &[KnownModule],
+    ) -> Diagnostic {
+        if let Some(name) = import.names.iter().find(|item| item.local == local) {
+            error.span = name.span;
+        }
+        if error.code == "PL0091" {
+            if let Some(related) = self.export_break(origin, remote, remote, known) {
+                error.related = Some(related);
+            }
+        }
+        error
+    }
+
+    /// The module whose `@` drops `name`. A re-export is followed to that module.
+    pub(super) fn export_break(
+        &self,
+        origin: &str,
+        name: &str,
+        asked: &str,
+        known: &[KnownModule],
+    ) -> Option<Related> {
+        self.export_break_seen(origin, name, asked, known, &mut HashSet::new())
+    }
+
+    pub(super) fn export_break_seen(
+        &self,
+        origin: &str,
+        name: &str,
+        asked: &str,
+        known: &[KnownModule],
+        seen: &mut HashSet<String>,
+    ) -> Option<Related> {
+        if !seen.insert(origin.to_string()) {
+            return None;
+        }
+        let known_module = known_at(known, origin)?;
+        let module = &known_module.module;
+        let here = Related {
+            path: known_module.origin.clone(),
+            span: public_mark(module),
+            message: format!("does not export {asked}"),
+        };
+        if !name_on_surface(module, name) || module_has_public(module, name) {
+            return Some(here);
+        }
+        for (index, child) in module.imports.iter().enumerate() {
+            let Some(dep) = known_module.deps.get(index) else {
+                continue;
+            };
+            let Some(remote) = child.remote_of(name) else {
+                continue;
+            };
+            if let Some(found) = self.export_break_seen(dep, remote, asked, known, seen) {
+                return Some(found);
+            }
+        }
+        Some(here)
+    }
+
+    /// A published scheme may name a type from the import closure. A type that
+    /// this package kept off the `@` list is not one of those.
+    pub(super) fn hide_unlisted_types(&mut self, known: &[KnownModule]) {
+        let mut published = HashSet::new();
+        let mut hidden = HashSet::new();
+        for known_module in known {
+            for item in &known_module.module.items {
+                let name = match item {
+                    Item::Data(data) => data.name.clone(),
+                    Item::Synonym(synonym) => synonym.name.clone(),
+                    _ => continue,
+                };
+                if type_is_public(&known_module.module, &name) {
+                    published.insert(name);
+                } else {
+                    hidden.insert(name);
+                }
+            }
+        }
+        for name in hidden {
+            if !published.contains(&name) {
+                self.extra_arity.remove(&name);
+            }
+        }
+    }
+
+    pub(super) fn check_export_list(&mut self, module: &Module) -> Result<(), Diagnostic> {
+        let Some(list) = module.exports.list() else {
+            return Ok(());
+        };
+        let mut seen = HashSet::new();
+        for item in &list.names {
+            if !seen.insert(item.name.clone()) {
+                return Err(self.error(item.span, Error::DuplicateDefinition(item.name.clone())));
+            }
+            if crate::surface::defines(module, &item.name) || self.imported_name(&item.name) {
+                continue;
+            }
+            return Err(self.error(item.span, Error::PublicName(item.name.clone())));
+        }
+        Ok(())
+    }
+
+    pub(super) fn imported_name(&self, name: &str) -> bool {
+        if self.builtin_words.contains(name) || self.builtin_types.contains(name) {
+            return false;
+        }
+        self.words.contains_key(name)
+            || self.type_arity.contains_key(name)
+            || self.visible_classes.contains(name)
+    }
+
+    pub(super) fn export_imported(
+        &mut self,
+        provider: &Module,
+        remote: &str,
+        local: &str,
+        import: &Import,
+        origin: &str,
+    ) -> Result<(), Diagnostic> {
+        if local != remote {
+            self.renamed.insert(local.to_string(), remote.to_string());
+        }
+        let mut found = false;
+        if let Some(data) = find_data(provider, remote) {
+            self.publish_type(data, local, import.span)?;
+            found = true;
+        }
+        if let Some(synonym) = find_synonym(provider, remote) {
+            self.publish_synonym(synonym, local, import.span)?;
+            found = true;
+        }
+        if data_of_ctor(provider, remote).is_some() {
+            self.export_ctors_named(provider, remote, local, import.span, origin)?;
+            found = true;
+        }
+        if let Some(def) = find_def(provider, remote) {
+            let mut def = def.clone();
+            def.name = local.to_string();
+            def.name_span = import.span;
+            let saved = self.relax_visibility;
+            self.relax_visibility = true;
+            let registered = self.register_def(&def);
+            self.relax_visibility = saved;
+            registered?;
+            found = true;
+        }
+        if let Some(place) = find_place(provider, remote) {
+            let mut place = place.clone();
+            place.name = local.to_string();
+            place.name_span = import.span;
+            place.body.clear();
+            let saved = self.relax_visibility;
+            self.relax_visibility = true;
+            let registered = self.register_place(&place);
+            self.relax_visibility = saved;
+            registered?;
+            found = true;
+        }
+        if find_class_item(provider, remote).is_some() {
+            self.visible_classes.insert(local.to_string());
+            found = true;
+        }
+        if self.export_imported_method(provider, remote, local, import.span)? {
+            found = true;
+        }
+        if !found {
+            return Err(self.error(
+                import.span,
+                Error::ImportNotExported {
+                    path: import.path.to_string(),
+                    name: remote.to_string(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_type(
+        &mut self,
+        data: &crate::ast::Data,
+        local: &str,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if self.builtin_types.contains(local) {
+            return Err(self.error(span, Error::CannotRedefineBuiltin(local.to_string())));
+        }
+        if self.type_arity.contains_key(local) {
+            return Err(self.error(span, Error::DuplicateDefinition(local.to_string())));
+        }
+        self.type_arity.insert(local.to_string(), data.params.len());
+        Ok(())
+    }
+
+    pub(super) fn publish_synonym(
+        &mut self,
+        synonym: &Synonym,
+        local: &str,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if self.builtin_types.contains(local) {
+            return Err(self.error(span, Error::CannotRedefineBuiltin(local.to_string())));
+        }
+        if self.type_arity.contains_key(local) {
+            return Err(self.error(span, Error::DuplicateDefinition(local.to_string())));
+        }
+        self.type_arity
+            .insert(local.to_string(), synonym.params.len());
+        self.synonyms
+            .entry(local.to_string())
+            .or_insert_with(|| SynBody::from(synonym, true));
+        Ok(())
+    }
+
+    pub(super) fn stash_known_synonyms(&mut self, known: &[KnownModule]) {
+        for known_module in known {
+            for item in &known_module.module.items {
+                if let Item::Synonym(synonym) = item {
+                    if !type_is_public(&known_module.module, &synonym.name) {
+                        continue;
+                    }
+                    self.synonyms
+                        .entry(synonym.name.clone())
+                        .or_insert_with(|| SynBody::from(synonym, true));
+                }
+            }
+        }
+    }
+
+    pub(super) fn syn_in_scope(&self, name: &str) -> bool {
+        self.synonyms.contains_key(name)
+            && (self.type_arity.contains_key(name)
+                || self.extra_arity.contains_key(name)
+                || self.hidden_type_visible())
+    }
+
+    /// An imported synonym is expanded in its declaring module. A name written
+    /// in this module still has to be imported.
+    pub(super) fn hidden_type_visible(&self) -> bool {
+        self.expanding
+            .iter()
+            .any(|name| self.synonyms.get(name).is_some_and(|body| body.open))
+    }
+
+    /// Elaborate a saturated synonym. The caller has already checked the arity.
+    pub(super) fn expand_synonym(
+        &mut self,
+        name: &str,
+        args: &[TyId],
+        span: Span,
+    ) -> Result<(TyId, KindId), Diagnostic> {
+        if self.expanding.iter().any(|have| have == name) {
+            return Err(self.error(span, Error::CyclicType(name.to_string())));
+        }
+        let body = self
+            .synonyms
+            .get(name)
+            .cloned()
+            .expect("synonym is in scope");
+        self.expanding.push(name.to_string());
+        let mut scope = Scope::new();
+        for (param, arg) in body.params.iter().zip(args) {
+            scope.tys.insert(param.clone(), *arg);
+            if !self.ty_kind.contains_key(arg) {
+                let kind = self.kind_type();
+                self.ty_kind.insert(*arg, kind);
+            }
+        }
+        let elaborated = self.elab_ty(&body.rhs, &mut scope, span);
+        self.expanding.pop();
+        let (body_ty, kind) = elaborated?;
+        let alias = self.push_ty(TyNode::Alias {
+            name: name.to_string(),
+            args: args.to_vec(),
+            body: body_ty,
+        });
+        Ok((alias, kind))
+    }
+
+    pub(super) fn register_def(&mut self, def: &crate::ast::Def) -> Result<(), Diagnostic> {
+        if self.builtin_words.contains(&def.name) {
+            return Err(self.error(
+                def.name_span,
+                Error::CannotRedefineBuiltin(def.name.to_string()),
+            ));
+        }
+        if self.words.contains_key(&def.name) {
+            return Err(self.error(
+                def.name_span,
+                Error::DuplicateDefinition(def.name.to_string()),
+            ));
+        }
+        let scheme = self.elaborate_scheme(&def.scheme, def.name_span)?;
+        self.words.insert(def.name.clone(), scheme);
+        Ok(())
+    }
+
+    /// The reader is `( -- Type )`: one shared implicit tail, the same shape as
+    /// a parsed `( -- a )`. `=name` and `=>name` are terms, not words.
+    /// The stored type is elaborated as written, so a free variable is PL0058.
+    pub(super) fn register_place(&mut self, place: &Place) -> Result<(), Diagnostic> {
+        if self.builtin_words.contains(&place.name) {
+            return Err(self.error(
+                place.name_span,
+                Error::CannotRedefineBuiltin(place.name.clone()),
+            ));
+        }
+        if self.words.contains_key(&place.name) {
+            return Err(self.error(
+                place.name_span,
+                Error::DuplicateDefinition(place.name.clone()),
+            ));
+        }
+        let mut scope = Scope::new();
+        let ty = self.elab_type(&place.ty, &mut scope, place.name_span)?;
+        // A fresh Empty would be `. -- . a` and would not unify with a word's
+        // implicit tail. One quantified tail is `( ..s -- ..s a )`.
+        let tail = self.fresh_tail(&mut scope, "", true);
+        let effect = self.implicit_effect(&mut scope);
+        let output = self.stack_cons(tail, ty);
+        self.words.insert(
+            place.name.clone(),
+            SemScheme {
+                tys: scope.quantified_tys,
+                tails: scope.quantified_tails,
+                constraints: Vec::new(),
+                input: tail,
+                output,
+                effect_vars: scope.quantified_effects,
+                effect,
+            },
+        );
+        self.places.insert(place.name.clone());
+        Ok(())
+    }
+
+    /// A fresh copy of the stored type, the same way a read instantiates it.
+    pub(super) fn instantiate_place(
+        &mut self,
+        span: Span,
+        name: &str,
+    ) -> Result<(TyId, EffectId), Diagnostic> {
+        if !self.places.contains(name) {
+            return Err(self.error(span, Error::UndefinedPlace(name.to_string())));
+        }
+        let scheme = self.words.get(name).cloned().expect("a place has a reader");
+        let (_, output, effect, _) = self.instantiate_scheme(&scheme, false);
+        self.join_effect(effect, span)?;
+        let Some((_, ty)) = self.top_slot(output) else {
+            panic!("place {name} has no output");
+        };
+        Ok((ty, effect))
+    }
+
+    pub(super) fn check_place_set(
+        &mut self,
+        span: Span,
+        name: &str,
+        stack: StackId,
+    ) -> Result<StackId, Diagnostic> {
+        let (ty, effect) = self.instantiate_place(span, name)?;
+        let (rest, got) = self.pop_slot(stack, span)?;
+        self.unify_ty(got, ty)
+            .map_err(|message| self.error(span, message))?;
+        self.pending_here = Some((stack, rest, effect));
+        Ok(rest)
+    }
+
+    /// Value under the quotation. The quotation runs on the stack under that
+    /// value, and its outputs are the result. The value is not restored.
+    pub(super) fn check_place_bind(
+        &mut self,
+        span: Span,
+        name: &str,
+        stack: StackId,
+    ) -> Result<StackId, Diagnostic> {
+        let (place_ty, place_effect) = self.instantiate_place(span, name)?;
+        let (below, func) = self.pop_slot(stack, span)?;
+        let (rest, value) = self.pop_slot(below, span)?;
+        self.unify_ty(value, place_ty)
+            .map_err(|message| self.error(span, message))?;
+        let func = self.expose(func);
+        if !matches!(
+            self.tys[func.0 as usize],
+            TyNode::Var | TyNode::Fun { .. }
+        ) {
+            return Err(self.error(
+                span,
+                Error::TypeMismatch {
+                    expected: "a quotation".to_string(),
+                    found: self.show_ty(func),
+                },
+            ));
+        }
+        let output = self.stack_var();
+        let effect = self.effect_var();
+        let expected = self.ty_fun(rest, output, effect);
+        self.unify_ty(func, expected)
+            .map_err(|message| self.error(span, message))?;
+        self.settle_ready_fields()?;
+        self.settle_deferred_quotes()?;
+        self.settle_ready_fields()?;
+        self.join_effect(effect, span)?;
+        let _ = place_effect;
+        self.pending_here = Some((stack, output, effect));
+        Ok(output)
+    }
+
+    pub(super) fn reject_unready_place(
+        &self,
+        place: &Place,
+        unready: &HashSet<String>,
+        graph: &HashMap<String, BTreeSet<String>>,
+    ) -> Result<(), Diagnostic> {
+        if let Some((span, name)) = unready_mention(&place.body, unready, graph) {
+            return Err(self.error(span, Error::PlaceNotReady(name)));
+        }
+        Ok(())
+    }
+
+}
+
+/// Modules in an import closure, dependencies first.
+/// The closure walk lists the provider first and is not a topological order:
+/// a later import can be installed before the superclass it names.
+pub(super) fn dependency_order(known: &[KnownModule]) -> Vec<&Module> {
+    let mut by_key = HashMap::new();
+    for (index, known_module) in known.iter().enumerate() {
+        by_key.insert(file_key(&known_module.origin), index);
+    }
+    let mut edges = vec![Vec::new(); known.len()];
+    for (index, known_module) in known.iter().enumerate() {
+        for import in &known_module.module.imports {
+            let Some(dep) = by_key.get(&file_key(&import.path)).copied() else {
+                continue;
+            };
+            if dep != index {
+                edges[index].push(dep);
+            }
+        }
+    }
+    let mut seen = vec![false; known.len()];
+    let mut order = Vec::with_capacity(known.len());
+    for index in 0..known.len() {
+        visit_dependency(index, &edges, &mut seen, &mut order);
+    }
+    order
+        .into_iter()
+        .map(|index| &known[index].module)
+        .collect()
+}
+
+pub(super) fn visit_dependency(index: usize, edges: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
+    if seen[index] {
+        return;
+    }
+    seen[index] = true;
+    for dep in &edges[index] {
+        visit_dependency(*dep, edges, seen, order);
+    }
+    order.push(index);
+}
+
+/// `Ply/Applicable.ply`, `dist/Ply/Applicable.d.ply`, and `Ply/Applicable`
+/// all key as `Applicable`. An interface path has to lose `.d.ply` whole.
+/// Stripping `.ply` first leaves `Applicable.d`, and the superclass is missed.
+
+pub(super) fn hidden_in_scheme(module: &Module, scheme: &Scheme) -> Option<String> {
+    for constraint in &scheme.constraints {
+        for arg in &constraint.args {
+            if let Some(name) = hidden_type(module, arg) {
+                return Some(name);
+            }
+        }
+    }
+    for ty in scheme
+        .effect
+        .input
+        .items
+        .iter()
+        .chain(&scheme.effect.output.items)
+    {
+        if let Some(name) = hidden_type(module, ty) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// `name` is a type or synonym declared in this module and absent from `@`.
+pub(super) fn hidden_type(module: &Module, ty: &Type) -> Option<String> {
+    match ty {
+        Type::Var(_) => None,
+        Type::Ctor(name) => hidden_local(module, name),
+        Type::App(head, args) => hidden_type(module, head)
+            .or_else(|| args.iter().find_map(|arg| hidden_type(module, arg))),
+        Type::Fun(effect) => hidden_in_stacks(module, effect),
+    }
+}
+
+pub(super) fn hidden_in_stacks(module: &Module, effect: &StackEffect) -> Option<String> {
+    effect
+        .input
+        .items
+        .iter()
+        .chain(&effect.output.items)
+        .find_map(|ty| hidden_type(module, ty))
+}
+
+pub(super) fn hidden_local(module: &Module, name: &str) -> Option<String> {
+    let local = module.items.iter().any(|item| match item {
+        Item::Data(data) => data.name == name,
+        Item::Synonym(synonym) => synonym.name == name,
+        _ => false,
+    });
+    if local && !type_is_public(module, name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+pub(super) fn place_def(place: &Place) -> Def {
+    Def {
+        span: place.span,
+        name_span: place.name_span,
+        vis: Vis::PUBLIC,
+        name: place.name.clone(),
+        scheme: Scheme {
+            vars: Vec::new(),
+            constraints: Vec::new(),
+            effect: StackEffect {
+                input: Stack {
+                    tail: StackTail::Empty,
+                    items: Vec::new(),
+                },
+                output: Stack {
+                    tail: StackTail::Empty,
+                    items: vec![place.ty.clone()],
+                },
+                effects: None,
+            },
+        },
+        body: place.body.clone(),
+        clauses: Vec::new(),
+        doc: place.doc.clone(),
+    }
+}
+
+pub(super) fn unready_mention(
+    terms: &[Term],
+    unready: &HashSet<String>,
+    graph: &HashMap<String, BTreeSet<String>>,
+) -> Option<(Span, String)> {
+    for term in terms {
+        match &term.node {
+            TermNode::Word(name) | TermNode::PlaceSet(name) | TermNode::PlaceBind(name)
+                if unready.contains(name) =>
+            {
+                return Some((term.span, name.clone()));
+            }
+            TermNode::Word(name) => {
+                if let Some(places) = graph.get(name) {
+                    if let Some(place) = places.iter().find(|place| unready.contains(*place)) {
+                        return Some((term.span, place.clone()));
+                    }
+                }
+            }
+            TermNode::Quote(inner) | TermNode::Array(inner) => {
+                if let Some(found) = unready_mention(inner, unready, graph) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Places a word can reach through its body and the words it calls.
+pub(super) fn place_graph(module: &Module) -> HashMap<String, BTreeSet<String>> {
+    let place_names: HashSet<String> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Place(place) => Some(place.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut direct: HashMap<String, (BTreeSet<String>, BTreeSet<String>)> = HashMap::new();
+    for item in &module.items {
+        let Item::Def(def) = item else {
+            continue;
+        };
+        let mut places = BTreeSet::new();
+        let mut calls = BTreeSet::new();
+        collect_place_uses(&def.body, &place_names, &mut places, &mut calls);
+        for clause in &def.clauses {
+            collect_place_uses(&clause.body, &place_names, &mut places, &mut calls);
+        }
+        direct.insert(def.name.clone(), (places, calls));
+    }
+    let mut graph = HashMap::new();
+    for name in direct.keys() {
+        let mut seen = HashSet::new();
+        let mut found = BTreeSet::new();
+        walk_places(name, &direct, &mut seen, &mut found);
+        graph.insert(name.clone(), found);
+    }
+    graph
+}
+
+pub(super) fn walk_places(
+    name: &str,
+    direct: &HashMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+    seen: &mut HashSet<String>,
+    found: &mut BTreeSet<String>,
+) {
+    if !seen.insert(name.to_string()) {
+        return;
+    }
+    let Some((places, calls)) = direct.get(name) else {
+        return;
+    };
+    found.extend(places.iter().cloned());
+    let calls: Vec<String> = calls.iter().cloned().collect();
+    for call in calls {
+        walk_places(&call, direct, seen, found);
+    }
+}
+
+pub(super) fn collect_place_uses(
+    terms: &[Term],
+    place_names: &HashSet<String>,
+    places: &mut BTreeSet<String>,
+    calls: &mut BTreeSet<String>,
+) {
+    for term in terms {
+        match &term.node {
+            TermNode::Word(name) | TermNode::PlaceSet(name) | TermNode::PlaceBind(name)
+                if place_names.contains(name) =>
+            {
+                places.insert(name.clone());
+            }
+            TermNode::Word(name) => {
+                calls.insert(name.clone());
+            }
+            TermNode::Quote(inner) | TermNode::Array(inner) => {
+                collect_place_uses(inner, place_names, places, calls);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn known_at<'a>(known: &'a [KnownModule], origin: &str) -> Option<&'a KnownModule> {
+    known
+        .iter()
+        .find(|known_module| known_module.origin == origin)
+}
+
+pub(super) fn instance_key(known_module: &KnownModule) -> String {
+    if known_module.module_key.is_empty() {
+        known_module.origin.clone()
+    } else {
+        known_module.module_key.clone()
+    }
+}
+
+pub(super) fn module_has_public(module: &Module, name: &str) -> bool {
+    crate::surface::own_public_names(module)
+        .iter()
+        .any(|have| have == name)
+}
+
+/// `name` is on the surface an importer can ask for. A list that omits it is closed.
+pub(super) fn name_on_surface(module: &Module, name: &str) -> bool {
+    match &module.exports {
+        Exports::List(list) => list.has(name),
+        Exports::Closed => false,
+    }
+}
+
+/// The `@` token, or a zero-width span at the start when the file has no list.
+pub(super) fn public_mark(module: &Module) -> Span {
+    match &module.exports {
+        Exports::List(list) => list.span,
+        Exports::Closed => Span::new(module.span.start as usize, module.span.start as usize),
+    }
+}
+
+pub(super) fn type_is_public(module: &Module, name: &str) -> bool {
+    match &module.exports {
+        Exports::List(list) => list.has(name),
+        Exports::Closed => false,
+    }
+}
+
+/// Names of `origin` an importer can ask for. That is the `@` list.
+pub(super) fn surface_names(origin: &str, known: &[KnownModule]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = HashSet::new();
+    collect_surface(origin, known, &mut names, &mut seen, &mut stack);
+    names
+}
+
+pub(super) fn collect_surface(
+    origin: &str,
+    known: &[KnownModule],
+    names: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    stack: &mut HashSet<String>,
+) {
+    if !stack.insert(origin.to_string()) {
+        return;
+    }
+    let Some(known_module) = known_at(known, origin) else {
+        stack.remove(origin);
+        return;
+    };
+    match &known_module.module.exports {
+        Exports::List(list) => {
+            for item in &list.names {
+                if seen.insert(item.name.clone()) {
+                    names.push(item.name.clone());
+                }
+            }
+        }
+        Exports::Closed => {}
+    }
+    stack.remove(origin);
+}
+
+pub(super) fn find_class_item<'a>(module: &'a Module, name: &str) -> Option<&'a Class> {
+    module.items.iter().find_map(|item| match item {
+        Item::Class(class) if class.name == name => Some(class),
+        _ => None,
+    })
+}
+
+impl SynBody {
+    pub(super) fn from(synonym: &Synonym, open: bool) -> Self {
+        Self {
+            params: synonym.params.clone(),
+            rhs: synonym.rhs.clone(),
+            open,
+        }
+    }
+}
+
+pub(super) fn subst_type(ty: &Type, params: &[String], args: &[Type]) -> Type {
+    match ty {
+        Type::Var(name) => params
+            .iter()
+            .position(|param| param == name)
+            .map(|index| args[index].clone())
+            .unwrap_or_else(|| ty.clone()),
+        Type::Ctor(_) => ty.clone(),
+        Type::App(head, app_args) => Type::App(
+            Box::new(subst_type(head, params, args)),
+            app_args
+                .iter()
+                .map(|arg| subst_type(arg, params, args))
+                .collect(),
+        ),
+        Type::Fun(effect) => Type::Fun(Box::new(StackEffect {
+            input: subst_stack(&effect.input, params, args),
+            output: subst_stack(&effect.output, params, args),
+            effects: effect.effects.clone(),
+        })),
+    }
+}
+
+pub(super) fn subst_stack(stack: &Stack, params: &[String], args: &[Type]) -> Stack {
+    Stack {
+        tail: stack.tail.clone(),
+        items: stack
+            .items
+            .iter()
+            .map(|ty| subst_type(ty, params, args))
+            .collect(),
+    }
+}
+
+pub(super) fn find_synonym<'a>(module: &'a Module, name: &str) -> Option<&'a Synonym> {
+    module.items.iter().find_map(|item| match item {
+        Item::Synonym(synonym) if synonym.name == name => Some(synonym),
+        _ => None,
+    })
+}
+
+pub(super) fn find_data<'a>(module: &'a Module, name: &str) -> Option<&'a crate::ast::Data> {
+    module.items.iter().find_map(|item| match item {
+        Item::Data(data) if data.name == name => Some(data),
+        _ => None,
+    })
+}
+
+pub(super) fn data_of_ctor<'a>(module: &'a Module, name: &str) -> Option<&'a crate::ast::Data> {
+    module.items.iter().find_map(|item| match item {
+        Item::Data(data) if data.ctors.iter().any(|ctor| ctor.name == name) => Some(data),
+        _ => None,
+    })
+}
+
+pub(super) fn find_def<'a>(module: &'a Module, name: &str) -> Option<&'a crate::ast::Def> {
+    module.items.iter().find_map(|item| match item {
+        Item::Def(def) if def.name == name => Some(def),
+        _ => None,
+    })
+}
+
+pub(super) fn find_place<'a>(module: &'a Module, name: &str) -> Option<&'a Place> {
+    module.items.iter().find_map(|item| match item {
+        Item::Place(place) if place.name == name => Some(place),
+        _ => None,
+    })
+}
+

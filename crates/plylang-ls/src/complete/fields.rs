@@ -1,0 +1,706 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use plylang::ast::{Item, Module, Scheme, Stack, StackEffect, StackTail, Type};
+use plylang::lexer::tokenize;
+use plylang::span::Span;
+use plylang::{load_provider, mode_from_path, parse, stack_sites, StackAt};
+
+use super::items::{entry, push};
+use super::walk::{in_string, tokens_before, walk, Place};
+use super::{Completion, CompletionKind};
+
+struct FieldEdit {
+    /// Byte index of `>>` in `>>name`.
+    mark: usize,
+    /// Byte index just after the field name, including characters after the cursor.
+    name_end: usize,
+    replace: Span,
+}
+
+pub(super) fn complete_fields(source: &str, path: &Path, offset: usize) -> Option<Vec<Completion>> {
+    let edit = field_edit(source, offset)?;
+    if in_string(source, edit.mark) {
+        return Some(Vec::new());
+    }
+    if !in_body(source, edit.mark) {
+        return None;
+    }
+    let mut items = Vec::new();
+    for (name, detail) in fields_at(path, source, &edit) {
+        push(
+            &mut items,
+            entry(
+                &name,
+                &name,
+                CompletionKind::Field,
+                &detail,
+                "",
+                "1",
+                edit.replace,
+            ),
+        );
+    }
+    Some(items)
+}
+
+/// `>>` plus the field name around the cursor. The `>>` itself stays put.
+/// `name>>` is a reader and is not completed here. `=>` is not a setter.
+fn field_edit(source: &str, offset: usize) -> Option<FieldEdit> {
+    let bytes = source.as_bytes();
+    if offset > bytes.len() {
+        return None;
+    }
+    let mut name_start = offset;
+    while name_start > 0 && is_ident_byte(bytes[name_start - 1]) {
+        name_start -= 1;
+    }
+    if name_start < offset && !is_ident_start_byte(bytes[name_start]) {
+        return None;
+    }
+    if name_start < 2 || bytes[name_start - 1] != b'>' || bytes[name_start - 2] != b'>' {
+        return None;
+    }
+    // `name>>` is a reader. The setter is `>>` that does not follow an ident.
+    if name_start >= 3 && is_ident_byte(bytes[name_start - 3]) {
+        return None;
+    }
+    let mark = name_start - 2;
+    let mut name_end = offset;
+    while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    Some(FieldEdit {
+        mark,
+        name_end,
+        replace: Span::new(name_start, name_end),
+    })
+}
+
+fn in_body(source: &str, hash: usize) -> bool {
+    let Ok(tokens) = tokenize(&source[..hash]) else {
+        return false;
+    };
+    let before = tokens_before(&tokens, hash, None);
+    matches!(
+        walk(&before).state,
+        Place::Body | Place::ProbePicture | Place::ProbeProgram
+    )
+}
+
+/// Fields of the one-constructor type under `>>name`. An unsolved top uses types in this def.
+fn fields_at(path: &Path, source: &str, edit: &FieldEdit) -> Vec<(String, String)> {
+    let env = field_env(path, source, edit.mark);
+    let mut probe = String::new();
+    probe.push_str(&source[..edit.mark]);
+    probe.push(' ');
+    let marker = probe.len();
+    probe.push_str("dup");
+    probe.push(' ');
+    probe.push_str(&source[edit.name_end..]);
+    if let Some(site) = marked_site(path, &probe, marker as u32) {
+        // The new value is on top. The product is under it, or on top when the value is not written yet.
+        let under = under_top(&site.before).filter(|slot| !is_bottom(slot));
+        let slot = under.or_else(|| top_slot(&site.before));
+        let ctor = ctor_at(&site, under.is_some());
+        if let Some(top) = slot {
+            if let Some(fields) = fields_for(top, ctor, &env) {
+                return fields;
+            }
+            if !is_open_stack(top) {
+                return Vec::new();
+            }
+        }
+    }
+    signature_fields(path, source, edit.mark, &env)
+}
+
+/// `name>>` for the value on top, offered while a word or a reader is being typed.
+/// A setter `>>name` is handled by `field_edit` and yields nothing here.
+pub(super) fn reader_fields(path: &Path, source: &str, offset: usize) -> Vec<(String, String)> {
+    let bytes = source.as_bytes();
+    let end = offset.min(bytes.len());
+    let mut name_start = end;
+    while name_start > 0 && is_ident_byte(bytes[name_start - 1]) {
+        name_start -= 1;
+    }
+    // The cursor may sit on the `>>` of `name>>`.
+    if name_start == end && end >= 2 && bytes[end - 1] == b'>' && bytes[end - 2] == b'>' {
+        name_start = end - 2;
+        while name_start > 0 && is_ident_byte(bytes[name_start - 1]) {
+            name_start -= 1;
+        }
+    }
+    if name_start < end && !is_ident_start_byte(bytes[name_start]) {
+        return Vec::new();
+    }
+    if name_start >= 2 && bytes[name_start - 1] == b'>' && bytes[name_start - 2] == b'>' {
+        return Vec::new();
+    }
+    let mut name_end = end;
+    while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    if name_end + 1 < bytes.len() && bytes[name_end] == b'>' && bytes[name_end + 1] == b'>' {
+        name_end += 2;
+    }
+    let mut probe = String::new();
+    probe.push_str(&source[..name_start]);
+    let marker = probe.len();
+    probe.push_str("dup ");
+    probe.push_str(&source[name_end..]);
+    let Some(site) = marked_site(path, &probe, marker as u32) else {
+        return Vec::new();
+    };
+    let Some(top) = top_slot(&site.before) else {
+        return Vec::new();
+    };
+    let env = field_env(path, source, name_start);
+    let ctor = ctor_at(&site, false);
+    fields_for(top, ctor, &env).unwrap_or_default()
+}
+
+fn marked_site(path: &Path, source: &str, marker: u32) -> Option<StackAt> {
+    stack_sites(path, source)
+        .into_iter()
+        .find(|site| site.span.start == marker)
+}
+
+/// `under` is the product beneath a value already written for `>>name`.
+fn ctor_at(site: &StackAt, under: bool) -> Option<&str> {
+    let index = if under {
+        site.ctors.len().checked_sub(2)?
+    } else {
+        site.ctors.len().checked_sub(1)?
+    };
+    site.ctors.get(index)?.as_deref()
+}
+
+fn fields_for(top: &str, ctor: Option<&str>, env: &FieldEnv) -> Option<Vec<(String, String)>> {
+    if let Some(ctor) = ctor {
+        if let Some(fields) = fields_of_printed_ctor(top, ctor, env, 0) {
+            return Some(fields);
+        }
+    }
+    fields_of_printed(top, env, 0)
+}
+
+fn common_fields(ctors: &[(String, Vec<(String, Type)>)]) -> Vec<(String, Type)> {
+    let Some((_, first)) = ctors.first() else {
+        return Vec::new();
+    };
+    first
+        .iter()
+        .filter(|(name, ty)| {
+            ctors.iter().skip(1).all(|(_, fields)| {
+                fields
+                    .iter()
+                    .any(|(other, other_ty)| other == name && other_ty == ty)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+fn signature_fields(
+    path: &Path,
+    source: &str,
+    hash: usize,
+    env: &FieldEnv,
+) -> Vec<(String, String)> {
+    let Some(module) = module_around(path, source, hash) else {
+        return Vec::new();
+    };
+    let Some(def) = module.items.iter().rev().find_map(|item| match item {
+        Item::Def(def) if def.span.start <= hash as u32 => Some(def),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    collect_scheme(&def.scheme, env, &mut fields);
+    fields
+}
+
+fn module_around(path: &Path, source: &str, hash: usize) -> Option<Module> {
+    let mode = mode_from_path(&path.to_string_lossy());
+    if let Ok(module) = parse(source, mode) {
+        return Some(module);
+    }
+    let line_start = source[..hash]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let mut head = source[..line_start].to_string();
+    if !head.ends_with('\n') {
+        head.push('\n');
+    }
+    head.push_str("  dup\n");
+    parse(&head, mode).ok()
+}
+
+fn collect_scheme(scheme: &Scheme, env: &FieldEnv, out: &mut Vec<(String, String)>) {
+    collect_stack(&scheme.effect.input, env, out);
+    collect_stack(&scheme.effect.output, env, out);
+    for constraint in &scheme.constraints {
+        for arg in &constraint.args {
+            collect_type(arg, env, out);
+        }
+    }
+}
+
+fn collect_stack(stack: &Stack, env: &FieldEnv, out: &mut Vec<(String, String)>) {
+    for item in &stack.items {
+        collect_type(item, env, out);
+    }
+}
+
+fn collect_type(ty: &Type, env: &FieldEnv, out: &mut Vec<(String, String)>) {
+    if let Some(fields) = fields_of_type(ty, &HashMap::new(), env, 0) {
+        for field in fields {
+            if out.iter().any(|(name, _)| name == &field.0) {
+                continue;
+            }
+            out.push(field);
+        }
+    }
+    match ty {
+        Type::App(_, args) => {
+            for arg in args {
+                collect_type(arg, env, out);
+            }
+        }
+        Type::Fun(effect) => {
+            collect_stack(&effect.input, env, out);
+            collect_stack(&effect.output, env, out);
+        }
+        Type::Var(_) | Type::Ctor(_) => {}
+    }
+}
+
+struct ProductDecl {
+    name: String,
+    params: Vec<String>,
+    /// Fields offered when the value is not narrowed. A sum contributes the
+    /// names that every constructor has, with the same type.
+    fields: Vec<(String, Type)>,
+    ctors: Vec<(String, Vec<(String, Type)>)>,
+}
+
+struct SynonymDecl {
+    name: String,
+    params: Vec<String>,
+    rhs: Type,
+}
+
+struct FieldEnv {
+    products: Vec<ProductDecl>,
+    synonyms: Vec<SynonymDecl>,
+}
+
+/// Data and synonyms of this file and of the modules it imports.
+fn field_env(path: &Path, source: &str, hash: usize) -> FieldEnv {
+    let Some(module) = module_around(path, source, hash) else {
+        return FieldEnv {
+            products: Vec::new(),
+            synonyms: Vec::new(),
+        };
+    };
+    let mut env = FieldEnv {
+        products: Vec::new(),
+        synonyms: Vec::new(),
+    };
+    add_fields(&mut env, &module);
+    for import in &module.imports {
+        if let Some(provider) = load_provider(path, &import.path) {
+            add_fields(&mut env, &provider);
+        }
+    }
+    env
+}
+
+fn add_fields(env: &mut FieldEnv, module: &Module) {
+    for item in &module.items {
+        match item {
+            Item::Data(data) => {
+                if env.products.iter().any(|have| have.name == data.name) {
+                    continue;
+                }
+                if data.foreign || data.ctors.is_empty() {
+                    continue;
+                }
+                let ctors: Vec<(String, Vec<(String, Type)>)> = data
+                    .ctors
+                    .iter()
+                    .map(|ctor| {
+                        (
+                            ctor.name.clone(),
+                            ctor.fields
+                                .iter()
+                                .filter_map(|field| {
+                                    field.name.clone().map(|name| (name, field.ty.clone()))
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                if ctors.iter().all(|(_, fields)| fields.is_empty()) {
+                    continue;
+                }
+                let fields = if ctors.len() == 1 {
+                    ctors[0].1.clone()
+                } else {
+                    common_fields(&ctors)
+                };
+                env.products.push(ProductDecl {
+                    name: data.name.clone(),
+                    params: data.params.clone(),
+                    fields,
+                    ctors,
+                });
+            }
+            Item::Synonym(synonym) => {
+                if env.synonyms.iter().any(|have| have.name == synonym.name) {
+                    continue;
+                }
+                env.synonyms.push(SynonymDecl {
+                    name: synonym.name.clone(),
+                    params: synonym.params.clone(),
+                    rhs: synonym.rhs.clone(),
+                });
+            }
+            Item::Def(_) | Item::Class(_) | Item::Instance(_) | Item::Place(_) | Item::Probe(_) => {
+            }
+        }
+    }
+}
+
+/// `None` when the slot is still `_` or `.._`. A known non-product is an empty list.
+fn fields_of_printed(ty: &str, env: &FieldEnv, depth: usize) -> Option<Vec<(String, String)>> {
+    let (head, args) = split_printed(ty)?;
+    if head.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(fields_of_head(&head, &args, env, depth).unwrap_or_default())
+}
+
+fn fields_of_head(
+    head: &str,
+    args: &[String],
+    env: &FieldEnv,
+    depth: usize,
+) -> Option<Vec<(String, String)>> {
+    if depth > 8 {
+        return Some(Vec::new());
+    }
+    if let Some(product) = env.products.iter().find(|item| item.name == head) {
+        if args.len() != product.params.len() {
+            return Some(Vec::new());
+        }
+        let mut map = HashMap::new();
+        for (param, arg) in product.params.iter().zip(args.iter()) {
+            map.insert(param.clone(), arg.clone());
+        }
+        return Some(
+            product
+                .fields
+                .iter()
+                .map(|(name, ty)| (name.clone(), show_subst(ty, &map)))
+                .collect(),
+        );
+    }
+    if let Some(synonym) = env.synonyms.iter().find(|item| item.name == head) {
+        if args.len() != synonym.params.len() {
+            return Some(Vec::new());
+        }
+        let mut map = HashMap::new();
+        for (param, arg) in synonym.params.iter().zip(args.iter()) {
+            map.insert(param.clone(), arg.clone());
+        }
+        return fields_of_type(&synonym.rhs, &map, env, depth + 1);
+    }
+    None
+}
+
+fn fields_of_type(
+    ty: &Type,
+    map: &HashMap<String, String>,
+    env: &FieldEnv,
+    depth: usize,
+) -> Option<Vec<(String, String)>> {
+    match ty {
+        Type::Var(name) | Type::Ctor(name) => {
+            let shown = map.get(name).cloned().unwrap_or_else(|| name.clone());
+            fields_of_printed(&shown, env, depth)
+        }
+        Type::App(head, args) => {
+            let head = show_subst(head, map);
+            if head.contains('(') || head.contains(' ') {
+                return Some(Vec::new());
+            }
+            let args: Vec<String> = args.iter().map(|arg| show_subst(arg, map)).collect();
+            Some(fields_of_head(&head, &args, env, depth).unwrap_or_default())
+        }
+        Type::Fun(_) => Some(Vec::new()),
+    }
+}
+
+fn split_printed(ty: &str) -> Option<(String, Vec<String>)> {
+    let ty = ty.trim();
+    if ty == "_" || ty == ".._" {
+        return None;
+    }
+    if let Some(inner) = ty.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) {
+        if inner.contains("--") {
+            return Some((String::new(), Vec::new()));
+        }
+        let parts = split_args(inner);
+        let Some(head) = parts.first() else {
+            return Some((String::new(), Vec::new()));
+        };
+        if head.is_empty() || head.starts_with('(') {
+            return Some((String::new(), Vec::new()));
+        }
+        return Some((head.clone(), parts.into_iter().skip(1).collect()));
+    }
+    if ty.contains(' ') || ty.contains('(') {
+        return Some((String::new(), Vec::new()));
+    }
+    Some((ty.to_string(), Vec::new()))
+}
+
+fn split_args(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b' ' if depth == 0 => {
+                if index > start {
+                    let part = text[start..index].trim();
+                    if !part.is_empty() {
+                        parts.push(part.to_string());
+                    }
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < bytes.len() {
+        let part = text[start..].trim();
+        if !part.is_empty() {
+            parts.push(part.to_string());
+        }
+    }
+    parts
+}
+
+fn show_subst(ty: &Type, map: &HashMap<String, String>) -> String {
+    match ty {
+        Type::Var(name) | Type::Ctor(name) => {
+            map.get(name).cloned().unwrap_or_else(|| name.clone())
+        }
+        Type::App(head, args) => {
+            let mut out = format!("({}", show_subst(head, map));
+            for arg in args {
+                out.push(' ');
+                out.push_str(&show_subst(arg, map));
+            }
+            out.push(')');
+            out
+        }
+        Type::Fun(effect) => format!("({})", show_effect(effect, map)),
+    }
+}
+
+fn show_effect(effect: &StackEffect, map: &HashMap<String, String>) -> String {
+    let input = show_stack(&effect.input, map);
+    let output = show_stack(&effect.output, map);
+    let mut out = if input.is_empty() && output.is_empty() {
+        "--".to_string()
+    } else if input.is_empty() {
+        format!("-- {output}")
+    } else if output.is_empty() {
+        format!("{input} --")
+    } else {
+        format!("{input} -- {output}")
+    };
+    if let Some(effects) = &effect.effects {
+        out.push_str(" ! ");
+        if effects.labels.is_empty() && effects.tail.is_none() {
+            out.push_str("{}");
+        } else {
+            out.push_str("{ ");
+            out.push_str(&effects.labels.join(", "));
+            if let Some(name) = &effects.tail {
+                if !effects.labels.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str("| ");
+                out.push_str(name);
+            }
+            out.push_str(" }");
+        }
+    }
+    out
+}
+
+fn show_stack(stack: &Stack, map: &HashMap<String, String>) -> String {
+    let mut parts = Vec::new();
+    match &stack.tail {
+        StackTail::Implicit => {}
+        StackTail::Empty => parts.push(".".to_string()),
+        StackTail::Var(name) => parts.push(format!("..{name}")),
+    }
+    for item in &stack.items {
+        parts.push(show_subst(item, map));
+    }
+    parts.join(" ")
+}
+
+fn top_slot(stack: &str) -> Option<&str> {
+    let bytes = stack.as_bytes();
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut last = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'{' | b'(' => depth += 1,
+            b'}' | b')' => depth -= 1,
+            b' ' if depth == 0 => {
+                if index > start {
+                    last = Some(&stack[start..index]);
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < bytes.len() {
+        last = Some(&stack[start..]);
+    }
+    last.map(str::trim).filter(|slot| !slot.is_empty())
+}
+
+/// The slot under the top. `>>name` reads the product there: the new value is on top.
+fn under_top(stack: &str) -> Option<&str> {
+    let bytes = stack.as_bytes();
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut previous = None;
+    let mut last = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'{' | b'(' => depth += 1,
+            b'}' | b')' => depth -= 1,
+            b' ' if depth == 0 => {
+                if index > start {
+                    previous = last;
+                    last = Some(&stack[start..index]);
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < bytes.len() {
+        previous = last;
+    }
+    previous.map(str::trim).filter(|slot| !slot.is_empty())
+}
+
+fn is_open_stack(top: &str) -> bool {
+    top == "_" || top == ".._"
+}
+
+fn is_bottom(slot: &str) -> bool {
+    slot == "." || slot == ".." || slot.starts_with("..")
+}
+
+fn fields_of_printed_ctor(
+    ty: &str,
+    ctor: &str,
+    env: &FieldEnv,
+    depth: usize,
+) -> Option<Vec<(String, String)>> {
+    let (head, args) = split_printed(ty)?;
+    if head.is_empty() {
+        return Some(Vec::new());
+    }
+    fields_of_ctor(&head, &args, ctor, env, depth)
+}
+
+fn fields_of_ctor(
+    head: &str,
+    args: &[String],
+    ctor: &str,
+    env: &FieldEnv,
+    depth: usize,
+) -> Option<Vec<(String, String)>> {
+    if depth > 8 {
+        return Some(Vec::new());
+    }
+    if let Some(product) = env.products.iter().find(|item| item.name == head) {
+        if args.len() != product.params.len() {
+            return Some(Vec::new());
+        }
+        let mut map = HashMap::new();
+        for (param, arg) in product.params.iter().zip(args.iter()) {
+            map.insert(param.clone(), arg.clone());
+        }
+        let (_, fields) = product.ctors.iter().find(|(name, _)| name == ctor)?;
+        return Some(
+            fields
+                .iter()
+                .map(|(name, ty)| (name.clone(), show_subst(ty, &map)))
+                .collect(),
+        );
+    }
+    if let Some(synonym) = env.synonyms.iter().find(|item| item.name == head) {
+        if args.len() != synonym.params.len() {
+            return Some(Vec::new());
+        }
+        let mut map = HashMap::new();
+        for (param, arg) in synonym.params.iter().zip(args.iter()) {
+            map.insert(param.clone(), arg.clone());
+        }
+        return fields_of_type_ctor(&synonym.rhs, &map, ctor, env, depth + 1);
+    }
+    None
+}
+
+fn fields_of_type_ctor(
+    ty: &Type,
+    map: &HashMap<String, String>,
+    ctor: &str,
+    env: &FieldEnv,
+    depth: usize,
+) -> Option<Vec<(String, String)>> {
+    match ty {
+        Type::Var(name) | Type::Ctor(name) => {
+            let shown = map.get(name).cloned().unwrap_or_else(|| name.clone());
+            fields_of_printed_ctor(&shown, ctor, env, depth)
+        }
+        Type::App(head, args) => {
+            let head = show_subst(head, map);
+            if head.contains('(') || head.contains(' ') {
+                return Some(Vec::new());
+            }
+            let args: Vec<String> = args.iter().map(|arg| show_subst(arg, map)).collect();
+            fields_of_ctor(&head, &args, ctor, env, depth)
+        }
+        Type::Fun(_) => Some(Vec::new()),
+    }
+}
+
+fn is_ident_start_byte(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}

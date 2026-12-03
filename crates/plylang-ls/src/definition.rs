@@ -3,15 +3,15 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ast::{Clause, Item, Module, Term, TermNode};
-use crate::build::{load_surface, provider_file, read_module};
+use plylang::ast::{Clause, Item, Module, Term, TermNode};
+use plylang::{load_surface, provider_file, read_module};
 use crate::complete::{is_import_path, name_space_at, NameSpace};
-use crate::lexer::tokenize;
-use crate::parser::{is_lower, is_upper, parse};
-use crate::paths::mode_from_path;
-use crate::span::{byte_offset, Span};
-use crate::surface::{self, Found};
-use crate::token::{Token, TokenKind};
+use plylang::lexer::tokenize;
+use plylang::{is_lower, is_upper, parse};
+use plylang::mode_from_path;
+use plylang::span::{byte_offset, Span};
+use plylang::surface::{self, Found};
+use plylang::token::{Token, TokenKind};
 
 pub struct Definition {
     pub path: PathBuf,
@@ -641,7 +641,7 @@ mod tests {
         definition(source, Path::new("M.ply"), at.0, at.1).unwrap()
     }
 
-    fn slice(source: &str, span: crate::span::Span) -> &str {
+    fn slice(source: &str, span: plylang::span::Span) -> &str {
         &source[span.start as usize..span.end as usize]
     }
 
