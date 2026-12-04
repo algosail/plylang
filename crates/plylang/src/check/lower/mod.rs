@@ -503,16 +503,24 @@ impl Checker {
             }
             TermNode::Field(name) => {
                 let output = self.project_field(term.span, name, stack)?;
+                let is_newtype = self
+                    .top_slot(stack)
+                    .is_some_and(|(_, ty)| self.is_newtype_ty(ty));
                 let operand = frame.pop_one(self);
                 let base = frame.force(self, operand)?;
-                let id = self.fresh_local();
-                frame.lets.push(Let {
-                    binds: vec![id],
-                    value: Value::Prop {
-                        base,
-                        name: name.clone(),
-                    },
-                });
+                let id = if is_newtype {
+                    base
+                } else {
+                    let id = self.fresh_local();
+                    frame.lets.push(Let {
+                        binds: vec![id],
+                        value: Value::Prop {
+                            base,
+                            name: name.clone(),
+                        },
+                    });
+                    id
+                };
                 // A field may be a quotation. `call` needs the arity on this local,
                 // the same way a pattern bind and a parameter already record it.
                 if let Some(ty) = self.cons_tys(output).last().copied() {
@@ -521,6 +529,7 @@ impl Checker {
                 frame.stack.push(Operand::Local(id));
                 output
             }
+            TermNode::Unpack(name) => self.lower_unpack(term.span, name, stack, frame)?,
             TermNode::FieldSet(name) => self.lower_set_field(term.span, name, stack, frame)?,
             TermNode::PlaceSet(name) => self.lower_place_set(term.span, name, stack, frame)?,
             TermNode::PlaceBind(name) => self.lower_place_bind(term.span, name, stack, frame)?,
@@ -660,6 +669,37 @@ impl Checker {
         Ok(output)
     }
 
+    fn lower_unpack(
+        &mut self,
+        span: Span,
+        name: &str,
+        stack: StackId,
+        frame: &mut Frame,
+    ) -> Result<StackId, Diagnostic> {
+        let narrowed = self.refinement_of(stack);
+        let (_, data, ctor) = self.resolve_unpack(span, name, narrowed.as_deref())?;
+        let output = self.unpack_ctor(span, name, stack)?;
+        let operand = frame.pop_one(self);
+        let base = frame.force(self, operand)?;
+        let width = ctor.fields.len();
+        let all_out_tys = self.cons_tys(output);
+        let field_tys = &all_out_tys[all_out_tys.len().saturating_sub(width)..];
+        if data.newtype {
+            if let Some(ty) = field_tys.first().copied() {
+                self.note_fn(base, ty);
+            }
+            frame.stack.push(Operand::Local(base));
+            return Ok(output);
+        }
+        for (index, field_ty) in field_tys.iter().copied().enumerate() {
+            let step = Self::field_step(index, width, ctor.names.get(index));
+            let id = self.materialize(frame, base, &[step]);
+            self.note_fn(id, field_ty);
+            frame.stack.push(Operand::Local(id));
+        }
+        Ok(output)
+    }
+
     fn lower_set_field(
         &mut self,
         span: Span,
@@ -668,19 +708,28 @@ impl Checker {
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
         let output = self.set_field(span, name, stack)?;
+        let is_newtype = self
+            .top_slot(stack)
+            .and_then(|(under, _)| self.top_slot(under))
+            .is_some_and(|(_, ty)| self.is_newtype_ty(ty));
         let value = frame.pop_one(self);
         let base = frame.pop_one(self);
         let value = frame.force(self, value)?;
         let base = frame.force(self, base)?;
-        let id = self.fresh_local();
-        frame.lets.push(Let {
-            binds: vec![id],
-            value: Value::SetProp {
-                base,
-                name: name.to_string(),
-                value,
-            },
-        });
+        let id = if is_newtype {
+            value
+        } else {
+            let id = self.fresh_local();
+            frame.lets.push(Let {
+                binds: vec![id],
+                value: Value::SetProp {
+                    base,
+                    name: name.to_string(),
+                    value,
+                },
+            });
+            id
+        };
         frame.stack.push(Operand::Local(id));
         Ok(output)
     }

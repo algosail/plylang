@@ -33,7 +33,11 @@ pub fn definition(source: &str, path: &Path, line: u32, character: u32) -> Optio
     let index = tokens.iter().position(|token| {
         token.span.start <= offset
             && offset < token.span.end
-            && matches!(token.kind, TokenKind::Ident(_) | TokenKind::String(_))
+            && match &token.kind {
+                TokenKind::Ident(_) | TokenKind::String(_) => true,
+                TokenKind::Field(name) => is_upper(name),
+                _ => false,
+            }
     })?;
     match &tokens[index].kind {
         TokenKind::String(import_path) => import_definition(path, import_path, &tokens, index),
@@ -41,6 +45,10 @@ pub fn definition(source: &str, path: &Path, line: u32, character: u32) -> Optio
             let name = qualified_name(&tokens, index, name);
             let space = name_space_at(&tokens, index);
             resolve(path, &module, &tokens, offset, &name, space)
+        }
+        TokenKind::Field(name) if is_upper(name) => {
+            let name = qualified_name(&tokens, index, name);
+            resolve(path, &module, &tokens, offset, &name, NameSpace::Value)
         }
         TokenKind::PlaceSet(name) | TokenKind::PlaceBind(name) => {
             resolve(path, &module, &tokens, offset, name, NameSpace::Value)
@@ -172,7 +180,12 @@ fn qualified_name(tokens: &[Token], index: usize, name: &str) -> String {
         }
     }
     if let Some(TokenKind::Colon) = tokens.get(index + 1).map(|token| &token.kind) {
-        if let Some(TokenKind::Ident(right)) = tokens.get(index + 2).map(|token| &token.kind) {
+        let right = match tokens.get(index + 2).map(|token| &token.kind) {
+            Some(TokenKind::Ident(right)) => Some(right.as_str()),
+            Some(TokenKind::Field(right)) if is_upper(right) => Some(right.as_str()),
+            _ => None,
+        };
+        if let Some(right) = right {
             let colon = &tokens[index + 1];
             if is_upper(name) && !(colon.line_start && colon.col == 0) {
                 return format!("{name}:{right}");
@@ -402,6 +415,15 @@ mod tests {
         assert_eq!(ctor.span, used.span);
         assert_ne!(type_name.span, used.span);
         assert_eq!(slice(source, used.span), "Box Int");
+    }
+
+    #[test]
+    fn jumps_to_a_constructor_from_unpack() {
+        let source = "; Sum a == Sum a\n\n: unwrap ( (Sum Num) -- Num )\n  Sum>>\n";
+        let ctor = jump(source, at_offset(source, source.find("== Sum").unwrap() + 3));
+        let unpack = jump(source, at(source, "Sum>>"));
+        assert_eq!(ctor.span, unpack.span);
+        assert_eq!(slice(source, unpack.span), "Sum a");
     }
 
     #[test]

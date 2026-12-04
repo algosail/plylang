@@ -884,8 +884,58 @@ impl Parser {
         Ok(params)
     }
 
+    fn instance_context_ahead(&self) -> bool {
+        let mut index = self.pos;
+        let mut depth = 0u32;
+        let mut after_comma = false;
+        while let Some(token) = self.tokens.get(index) {
+            match token.kind {
+                TokenKind::LParen => {
+                    depth += 1;
+                    after_comma = false;
+                }
+                TokenKind::RParen => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    after_comma = false;
+                }
+                TokenKind::FatArrow if depth == 0 => return true,
+                TokenKind::Comma if depth == 0 => after_comma = true,
+                TokenKind::Newline if depth == 0 => {
+                    if !after_comma {
+                        return false;
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => after_comma = false,
+            }
+            index += 1;
+        }
+        false
+    }
+
     fn parse_instance(&mut self) -> Result<Instance, Diagnostic> {
         let start = self.last_span;
+        let mut constraints = Vec::new();
+        if self.instance_context_ahead() {
+            loop {
+                let class_name = self.expect_qualified(Error::ExpectedClassName)?;
+                let args = self.parse_class_args()?;
+                if args.is_empty() {
+                    return Err(self.error(Error::ExpectedClassArgument));
+                }
+                constraints.push(Constraint { class_name, args });
+                self.skip_newlines();
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                self.skip_newlines();
+            }
+            self.expect(&TokenKind::FatArrow, Error::ExpectedFatArrow)?;
+            self.skip_newlines();
+        }
         let mut class_names = vec![self.expect_qualified(Error::ExpectedClassName)?];
         while self.eat(&TokenKind::Comma) {
             self.skip_newlines();
@@ -899,32 +949,41 @@ impl Parser {
                 break;
             }
         }
+        let newtype = self.eat(&TokenKind::EqEq);
         self.skip_newlines();
         let mut methods = Vec::new();
-        loop {
-            self.skip_newlines();
-            if self.stops_method_list() {
-                break;
+        if newtype {
+            if !self.stops_method_list() {
+                return Err(self.error(Error::NewtypeInstanceHasMethods));
             }
-            let name_span = self.cur().span;
-            let name = self.expect_ident(Error::ExpectedMethodName)?;
-            self.expect(&TokenKind::Eq, Error::ExpectedEq)?;
-            let word = self.expect_ident(Error::ExpectedWord)?;
-            let word = if is_upper(&word) {
-                self.qualify(word)
-            } else {
-                word
-            };
-            methods.push(MethodBind {
-                name,
-                name_span,
-                word,
-            });
+        } else {
+            loop {
+                self.skip_newlines();
+                if self.stops_method_list() {
+                    break;
+                }
+                let name_span = self.cur().span;
+                let name = self.expect_ident(Error::ExpectedMethodName)?;
+                self.expect(&TokenKind::Eq, Error::ExpectedEq)?;
+                let word = self.expect_ident(Error::ExpectedWord)?;
+                let word = if is_upper(&word) {
+                    self.qualify(word)
+                } else {
+                    word
+                };
+                methods.push(MethodBind {
+                    name,
+                    name_span,
+                    word,
+                });
+            }
         }
         Ok(Instance {
             span: start.merge(self.last_span),
+            constraints,
             class_names,
             args,
+            newtype,
             methods,
         })
     }

@@ -49,7 +49,11 @@ impl Parser {
             }
             TokenKind::Field(name) => {
                 self.bump();
-                Ok(self.term(start, TermNode::Field(name)))
+                if is_upper(&name) {
+                    Ok(self.term(start, TermNode::Unpack(name)))
+                } else {
+                    Ok(self.term(start, TermNode::Field(name)))
+                }
             }
             TokenKind::FieldSet(name) => {
                 self.bump();
@@ -90,6 +94,20 @@ impl Parser {
             TokenKind::Ident(name) => {
                 let upper = is_upper(&name);
                 self.bump();
+                if upper && self.is(TokenKind::Colon) && !self.at_column_0() {
+                    if let Some(next) = self.tokens.get(self.pos + 1).cloned() {
+                        if let TokenKind::Field(member) = next.kind {
+                            if is_upper(&member) {
+                                self.bump();
+                                self.bump();
+                                return Ok(self.term(
+                                    start.merge(self.last_span),
+                                    TermNode::Unpack(format!("{name}:{member}")),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let name = if upper { self.qualify(name) } else { name };
                 Ok(self.term(start.merge(self.last_span), TermNode::Word(name)))
             }

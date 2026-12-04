@@ -281,9 +281,13 @@ pub struct MethodSig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
     pub span: Span,
+    /// Constraints on the instance head: `# Number a => Semigroup (Sum a)`.
+    pub constraints: Vec<Constraint>,
     /// One head, one or more classes: `Comparable, Sortable`.
     pub class_names: Vec<String>,
     pub args: Vec<Type>,
+    /// Forwarded through a newtype (`==`): `# Eq a => Eq (Sum a) ==`.
+    pub newtype: bool,
     pub methods: Vec<MethodBind>,
 }
 
@@ -355,6 +359,8 @@ pub enum TermNode {
     Quote(Vec<Term>),
     /// `name>>` reads one field.
     Field(String),
+    /// `Ctor>>` unpacks a single-constructor data type or newtype onto the stack.
+    Unpack(String),
     /// `>>name`. The new value is above the base. The result is a new value.
     FieldSet(String),
     /// `=name` writes the current frame.
@@ -619,8 +625,22 @@ fn write_indented_doc(formatter: &mut fmt::Formatter<'_>, doc: &str) -> fmt::Res
 
 impl fmt::Display for Instance {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "# {}", self.class_names.join(", "))?;
+        write!(formatter, "# ")?;
+        if !self.constraints.is_empty() {
+            for (index, constraint) in self.constraints.iter().enumerate() {
+                if index > 0 {
+                    write!(formatter, ", ")?;
+                }
+                write!(formatter, "{}", constraint.class_name)?;
+                write_slots(formatter, &constraint.args)?;
+            }
+            write!(formatter, " => ")?;
+        }
+        write!(formatter, "{}", self.class_names.join(", "))?;
         write_slots(formatter, &self.args)?;
+        if self.newtype {
+            write!(formatter, " ==")?;
+        }
         for method in &self.methods {
             write!(formatter, "\n  {} = {}", method.name, method.word)?;
         }
@@ -880,6 +900,7 @@ fn term_string(term: &Term, indent: usize) -> String {
         TermNode::Word(name) => name.clone(),
         TermNode::Bind(names) => format!("{} ->", names.join(" ")),
         TermNode::Field(name) => format!("{name}>>"),
+        TermNode::Unpack(name) => format!("{name}>>"),
         TermNode::FieldSet(name) => format!(">>{name}"),
         TermNode::PlaceSet(name) => format!("={name}"),
         TermNode::PlaceBind(name) => format!("=>{name}"),

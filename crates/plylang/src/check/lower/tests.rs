@@ -2310,3 +2310,216 @@ if (dipResolvesClass(1, [2, 3]).join(",") !== "1,2,3") throw new Error("dipResol
 "#,
     );
 }
+
+#[test]
+fn javascript_runs_constructor_unpack_and_instance_context() {
+    let code = js("; Sum a == Sum a\n\n: unSum ( (Sum a) -- a )\n  Sum>>\n");
+    assert!(!code.contains(".value"), "{code}");
+    assert!(!code.contains("$$tag"), "{code}");
+
+    run(
+        r#"
+: foreign nadd ( Num Num -- Num )
+: foreign iadd ( Int Int -- Int )
+: foreign foldl ( (Array a) b (b a -- b) -- b )
+
+& Number a
+  add ( a a -- a )
+  zero ( -- a )
+
+: zeroNum ( -- Num )
+  0
+: zeroInt ( -- Int )
+  0n
+
+# Number Num
+  add = nadd
+  zero = zeroNum
+
+# Number Int
+  add = iadd
+  zero = zeroInt
+
+& Semigroup a
+  concat ( a a -- a )
+
+& Semigroup a => Monoid a
+  empty ( -- a )
+
+; Sum a == Sum a
+
+: concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) )
+  [ Sum>> ] dip Sum>> add Sum
+
+: emptySum ( Number a => -- (Sum a) )
+  zero Sum
+
+# Number a => Semigroup, Monoid (Sum a)
+  concat = concatSum
+  empty = emptySum
+
+: foldMap ( Monoid m => (Array a) (a -- m) -- m )
+  f -> empty [ f call concat ] foldl
+
+: sumNums ( (Array Num) -- Num )
+  [ Sum ] foldMap Sum>>
+
+: sumInts ( (Array Int) -- Int )
+  [ Sum ] foldMap Sum>>
+
+: emptyNum ( -- Num )
+  empty Sum>>
+
+; Pair a b = Pair fst : a, snd : b
+; Box a = Box a
+; Token = Token
+; Maybe a = Nothing | Just a
+
+: addPair ( (Pair Num Num) -- Num )
+  Pair>> nadd
+
+: unbox ( (Box Str) -- Str )
+  Box>>
+
+: consumeToken ( Num Token -- Num )
+  Token>>
+
+: orZero ( (Maybe Num) -- Num )
+  Nothing -> drop 0
+  Just -> Just>>
+"#,
+        r#"
+function nadd(a, b) { return a + b; }
+function iadd(a, b) { return a + b; }
+function foldl(xs, init, f) { let acc = init; for (const x of xs) acc = f(acc, x); return acc; }
+
+if (sumNums([1, 2, 3, 4]) !== 10) throw new Error("sumNums");
+if (sumNums([]) !== 0) throw new Error("sumNums empty");
+if (sumInts([10n, 20n, 30n]) !== 60n) throw new Error("sumInts");
+if (emptyNum() !== 0) throw new Error("emptyNum");
+if (addPair(Pair(3, 4)) !== 7) throw new Error("addPair");
+if (unbox(Box("hi")) !== "hi") throw new Error("unbox");
+if (consumeToken(9, Token) !== 9) throw new Error("consumeToken");
+if (orZero(Nothing) !== 0 || orZero(Just(42)) !== 42) throw new Error("orZero");
+"#,
+    );
+}
+
+#[test]
+fn javascript_runs_newtype_instance_forwarding() {
+    // Concrete forwarded call emits a direct call to `neq` with zero wrapper overhead.
+    let code = js("\
+: foreign neq ( Num Num -- Bool )
+& Eq a
+  eq ( a a -- Bool )
+# Eq Num
+  eq = neq
+; Age == Age Num
+# Eq Age ==
+: sameAge ( Age Age -- Bool )
+  eq
+");
+    assert!(code.contains("neq(v0, v1)"), "{code}");
+    assert!(!code.contains("$$tag"), "{code}");
+
+    run(
+        r#"
+: foreign neq ( Num Num -- Bool )
+: foreign ncmp ( Num Num -- Num )
+: foreign amap ( (Array a) (a -- b) -- (Array b) )
+: foreign nadd ( Num Num -- Num )
+
+& Eq a
+  eq ( a a -- Bool )
+
+& Eq a => Ord a
+  compare ( a a -- Num )
+
+# Eq Num
+  eq = neq
+
+# Ord Num
+  compare = ncmp
+
+& Functor f
+  map ( (f a) (a -- b) -- (f b) )
+
+# Functor Array
+  map = amap
+
+; Age == Age Num
+# Eq, Ord Age ==
+
+; Sum a == Sum a
+# Eq a => Eq (Sum a) ==
+# Ord a => Ord (Sum a) ==
+
+; Stack a == Stack (Array a)
+# Functor Stack ==
+
+: eqViaOrd ( Ord a => a a -- Bool )
+  eq
+
+: cmpViaOrd ( Ord a => a a -- Num )
+  compare
+
+: checkAge ( Age Age -- Bool Num )
+  dup2 eqViaOrd [ cmpViaOrd ] dip swap
+
+: checkSumPoly ( Ord a => (Sum a) (Sum a) -- Bool Num )
+  dup2 eqViaOrd [ cmpViaOrd ] dip swap
+
+: checkSumNum ( (Sum Num) (Sum Num) -- Bool Num )
+  checkSumPoly
+
+: incStack ( (Stack Num) -- (Stack Num) )
+  [ 1 nadd ] map
+
+. Custom superclass (`Eq`) with forwarded subclass (`Ord ==`): concrete and polymorphic.
+; Custom a == Custom a
+
+: alwaysFalse ( (Custom a) (Custom a) -- Bool )
+  drop drop false
+
+# Eq (Custom a)
+  eq = alwaysFalse
+
+# Ord a => Ord (Custom a) ==
+
+: checkCustomConcrete ( (Custom Num) (Custom Num) -- Bool Num )
+  dup2 eqViaOrd [ cmpViaOrd ] dip swap
+
+: checkCustomPoly ( Ord a => (Custom a) (Custom a) -- Bool Num )
+  dup2 eqViaOrd [ cmpViaOrd ] dip swap
+
+: runCustomPoly ( (Custom Num) (Custom Num) -- Bool Num )
+  checkCustomPoly
+"#,
+        r#"
+function neq(a, b) { return a === b; }
+function ncmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+function amap(xs, f) { return xs.map(f); }
+function nadd(a, b) { return a + b; }
+
+const [aeq, acmp] = checkAge(Age(5), Age(5));
+if (aeq !== true || acmp !== 0) throw new Error("age eq");
+const [aeq2, acmp2] = checkAge(Age(2), Age(9));
+if (aeq2 !== false || acmp2 !== -1) throw new Error("age lt");
+
+const [seq, scmp] = checkSumNum(Sum(7), Sum(7));
+if (seq !== true || scmp !== 0) throw new Error("sum eq");
+const [seq2, scmp2] = checkSumNum(Sum(9), Sum(3));
+if (seq2 !== false || scmp2 !== 1) throw new Error("sum gt");
+
+const st = incStack(Stack([1, 2, 3]));
+if (st.join(",") !== "2,3,4") throw new Error("stack " + st);
+
+const [ceq, ccmp] = checkCustomConcrete(Custom(5), Custom(5));
+if (ceq !== false || ccmp !== 0) throw new Error("custom concrete " + [ceq, ccmp]);
+const [peq, pcmp] = runCustomPoly(Custom(5), Custom(5));
+if (peq !== false || pcmp !== 0) throw new Error("custom poly " + [peq, pcmp]);
+const [peq2, pcmp2] = runCustomPoly(Custom(2), Custom(8));
+if (peq2 !== false || pcmp2 !== -1) throw new Error("custom poly lt " + [peq2, pcmp2]);
+"#,
+    );
+}

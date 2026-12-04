@@ -50,6 +50,10 @@ pub fn hover_with_sites(
                 let (full, span) = qualified_span(&tokens, token, name);
                 word_hover(path, &module, &full, span, &sites)
             }
+            TokenKind::Field(name) if is_upper(name) => {
+                let (full, span) = qualified_span(&tokens, token, name);
+                word_hover(path, &module, &full, span, &sites)
+            }
             TokenKind::Field(_)
             | TokenKind::FieldSet(_)
             | TokenKind::PlaceSet(_)
@@ -511,7 +515,12 @@ fn qualified_span(tokens: &[Token], token: &Token, name: &str) -> (String, Span)
         }
     }
     if let Some(TokenKind::Colon) = tokens.get(index + 1).map(|item| &item.kind) {
-        if let Some(TokenKind::Ident(right)) = tokens.get(index + 2).map(|item| &item.kind) {
+        let right = match tokens.get(index + 2).map(|item| &item.kind) {
+            Some(TokenKind::Ident(right)) => Some(right.as_str()),
+            Some(TokenKind::Field(right)) if is_upper(right) => Some(right.as_str()),
+            _ => None,
+        };
+        if let Some(right) = right {
             let colon = &tokens[index + 1];
             if is_upper(name) && !(colon.line_start && colon.col == 0) {
                 let span = token.span.merge(tokens[index + 2].span);
@@ -1137,6 +1146,17 @@ mod tests {
             "```ply\n: add ( Int Int -- Int )\n```\n\nAdd two integers.\n\n```ply\nInt Int\nInt\n```"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hovers_a_constructor_unpack() {
+        let source = ".. Additive wrapper.\n; Sum a == Sum a\n\n: unwrap ( (Sum Num) -- Num )\n  Sum>>\n";
+        let unpack = at(source, "Sum>>");
+        let hovered = hover(source, Path::new("M.ply"), unpack.0, unpack.1).unwrap();
+        assert_eq!(
+            hovered.contents,
+            "```ply\nSum : a -- (Sum a)\n```\n\nAdditive wrapper.\n\n```ply\n(Sum Num)\nNum\n```"
+        );
     }
 }
 

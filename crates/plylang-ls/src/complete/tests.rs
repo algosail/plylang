@@ -670,6 +670,38 @@ fn completes_an_instance() {
         "{methods:?}"
     );
 
+    let source = format!("{prelude}\n# Eq a => ");
+    let (line, character) = at(&source, "# Eq a => ");
+    let classes = complete(&source, Path::new("M.ply"), line, character);
+    assert!(
+        classes.iter().any(|item| item.label == "Show"),
+        "{classes:?}"
+    );
+    assert!(
+        !classes.iter().any(|item| item.label == "Maybe"),
+        "{classes:?}"
+    );
+
+    let source = format!("{prelude}\n# Eq a => Show (Maybe a)\n  ");
+    let (line, character) = at(&source, "\n  ");
+    let methods = complete(&source, Path::new("M.ply"), line, character);
+    assert!(
+        methods.iter().any(|item| item.label == "show"),
+        "{methods:?}"
+    );
+    assert!(
+        !methods.iter().any(|item| item.label == "eq"),
+        "{methods:?}"
+    );
+
+    let source = format!("{prelude}\n; Age == Age Int\n# Eq Age ==\n");
+    let (line, character) = at(&source, "==\n");
+    let after = complete(&source, Path::new("M.ply"), line, character);
+    assert!(
+        !after.iter().any(|item| item.label == "eq"),
+        "{after:?}"
+    );
+
     let source = format!("{prelude}\n# Eq Int\n  eq = eqInt\n\n: use ( Int -- Int )\n  du");
     let (line, character) = at(&source, "\n  du");
     let words = complete(&source, Path::new("M.ply"), line, character);

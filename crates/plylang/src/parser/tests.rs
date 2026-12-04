@@ -826,3 +826,64 @@ fn parses_a_place() {
         "interface declaration has a body"
     );
 }
+
+#[test]
+fn instance_context_and_constructor_unpack_parse_and_print() {
+    let text = ok("# Number a => Semigroup, Monoid (Sum a)\n  concat = concatSum\n  empty = emptySum\n");
+    assert!(
+        text.contains("# Number a => Semigroup, Monoid (Sum a)\n  concat = concatSum\n  empty = emptySum"),
+        "{text}"
+    );
+    let multi = ok("# Eq a, Show a => Printable (Pair a a)\n  print = printPair\n");
+    assert!(
+        multi.contains("# Eq a, Show a => Printable (Pair a a)\n  print = printPair"),
+        "{multi}"
+    );
+    let iface = parse(
+        "language 1\n# Number a => Semigroup, Monoid (Sum a)\n",
+        ParseMode::Interface,
+    )
+    .unwrap_or_else(|error| panic!("{}", error.message));
+    assert!(
+        iface
+            .to_string()
+            .contains("# Number a => Semigroup, Monoid (Sum a)"),
+        "{iface}"
+    );
+
+    let source = ": use ( a -- a )\n  Sum>> Pair>> Mod:Sum>> name>>\n";
+    let module = parse(source, ParseMode::Source)
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    let crate::ast::Item::Def(def) = &module.items[0] else {
+        panic!("def");
+    };
+    assert!(matches!(&def.body[0].node, crate::ast::TermNode::Unpack(n) if n == "Sum"));
+    assert!(matches!(&def.body[1].node, crate::ast::TermNode::Unpack(n) if n == "Pair"));
+    assert!(matches!(&def.body[2].node, crate::ast::TermNode::Unpack(n) if n == "Mod:Sum"));
+    assert!(matches!(&def.body[3].node, crate::ast::TermNode::Field(n) if n == "name"));
+    let printed = ok(source);
+    assert!(
+        printed.contains("Sum>> Pair>> Mod:Sum>> name>>"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn newtype_instance_forwarding_parses_and_prints() {
+    let text = ok("# Eq a => Eq (Sum a) ==\n# Eq, Ord Age ==\n.. Next.\n: id ( Int -- Int )\n  dup drop\n");
+    assert!(text.contains("# Eq a => Eq (Sum a) ==\n"), "{text}");
+    assert!(text.contains("# Eq, Ord Age ==\n"), "{text}");
+    assert!(text.contains(".. Next.\n: id"), "{text}");
+
+    let iface = parse(
+        "language 1\n# Eq a => Eq (Sum a) ==\n",
+        ParseMode::Interface,
+    )
+    .unwrap_or_else(|error| panic!("{}", error.message));
+    assert!(iface.to_string().contains("# Eq a => Eq (Sum a) =="), "{iface}");
+
+    assert_eq!(
+        err("# Eq Age ==\n  eq = eqNum\n", ParseMode::Source),
+        "newtype instance takes no methods"
+    );
+}

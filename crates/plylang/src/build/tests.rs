@@ -3334,6 +3334,92 @@ fn watch_rejects_exports() {
     assert!(!temp.0.join("dist/Lib.js").exists());
 }
 
+#[test]
+fn newtype_instance_forwarding_works_across_modules_and_interfaces() {
+    let temp = Temp::new("newtype-forward");
+    temp.write(
+        "package.json",
+        &package_json(
+            r#"
+    "./Eq": { "ply": "./dist/Eq.d.ply", "import": "./dist/Eq.js" },
+    "./Sum": { "ply": "./dist/Sum.d.ply", "import": "./dist/Sum.js" },
+    "./App": { "ply": "./dist/App.d.ply", "import": "./dist/App.js" }
+"#,
+        ),
+    );
+    temp.write(
+        "src/Eq.ply",
+        "@ Eq, eq\n\n: foreign eqNum ( Num Num -- Bool )\n\n& Eq a\n  eq ( a a -- Bool )\n\n# Eq Num\n  eq = eqNum\n",
+    );
+    temp.write(
+        "foreign/Eq.js",
+        "export function eqNum(a, b) { return a === b; }\n",
+    );
+    temp.write(
+        "src/Sum.ply",
+        "@ Sum, Age\n~ \"Eq\" Eq\n\n; Sum a == Sum a\n; Age == Age Num\n\n# Eq a => Eq (Sum a) ==\n# Eq Age ==\n",
+    );
+    temp.write(
+        "src/App.ply",
+        "@ sameSum, sameAge\n~ \"Eq\" eq\n~ \"Sum\" Sum, Age\n\n: sameSum ( (Sum Num) (Sum Num) -- Bool )\n  eq\n\n: sameAge ( Age Age -- Bool )\n  eq\n",
+    );
+    build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
+
+    let sum_iface = fs::read_to_string(temp.0.join("dist/Sum.d.ply")).unwrap();
+    assert!(sum_iface.contains("# Eq a => Eq (Sum a) =="), "{sum_iface}");
+    assert!(sum_iface.contains("# Eq Age =="), "{sum_iface}");
+    crate::parse(&sum_iface, crate::ParseMode::Interface)
+        .unwrap_or_else(|error| panic!("{}", error.render("Sum.d.ply", &sum_iface)));
+
+    let app_js = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
+    assert!(app_js.contains("import { eqNum } from \"./Eq.js\";"), "{app_js}");
+    node(
+        &temp.0,
+        "import { sameSum, sameAge } from \"./dist/App.js\";\nif (!sameSum(4, 4) || sameSum(4, 5)) throw new Error(\"sum\");\nif (!sameAge(7, 7) || sameAge(7, 8)) throw new Error(\"age\");\n",
+    );
+
+    // Consumer package reading the compiled `.d.ply` interfaces works identically.
+    let consumer = Temp::new("newtype-forward-consumer");
+    consumer.write(
+        "package.json",
+        r#"{
+  "name": "consumer",
+  "type": "module",
+  "ply": { "source": "src", "out": "dist", "language": 1 },
+  "dependencies": { "@demo/sum": "1.0.0" }
+}"#,
+    );
+    let dep = consumer.0.join("node_modules/@demo/sum");
+    fs::create_dir_all(dep.join("dist")).unwrap();
+    fs::write(
+        dep.join("package.json"),
+        r#"{
+  "name": "@demo/sum",
+  "type": "module",
+  "ply": { "source": "src", "out": "dist", "language": 1 },
+  "exports": {
+    "./Eq": { "ply": "./dist/Eq.d.ply", "import": "./dist/Eq.js" },
+    "./Sum": { "ply": "./dist/Sum.d.ply", "import": "./dist/Sum.js" }
+  }
+}"#,
+    )
+    .unwrap();
+    for file in ["Eq.d.ply", "Eq.js", "Sum.d.ply", "Sum.js"] {
+        fs::copy(temp.0.join("dist").join(file), dep.join("dist").join(file)).unwrap();
+    }
+    fs::create_dir_all(dep.join("foreign")).unwrap();
+    fs::copy(temp.0.join("foreign/Eq.js"), dep.join("foreign/Eq.js")).unwrap();
+    consumer.write(
+        "src/Use.ply",
+        "@ check\n~ \"@demo/sum/Eq\" eq\n~ \"@demo/sum/Sum\" Sum\n\n: check ( (Sum Num) (Sum Num) -- Bool )\n  eq\n",
+    );
+    build(&consumer.0).unwrap_or_else(|error| panic!("{}", error.render()));
+    node(
+        &consumer.0,
+        "import { check } from \"./dist/Use.js\";\nif (!check(3, 3) || check(3, 4)) throw new Error(\"pkg\");\n",
+    );
+}
+
 fn node(dir: &std::path::Path, script: &str) {
     let path = dir.join("_check.mjs");
     fs::write(&path, script).unwrap();

@@ -228,6 +228,14 @@ pub enum Error {
     ExpectedRadixDigits(&'static str),
     /// `_` in a numeric literal is not between two digits.
     ExpectedSeparatorDigit,
+    /// `Ctor>>` on a multi-constructor data type whose slot is not narrowed to `Ctor`.
+    UnpackOfSeveralConstructors(String),
+    /// `# ... ==` has method bindings underneath it.
+    NewtypeInstanceHasMethods,
+    /// `# ... ==` does not target a newtype whose inner type has the same kind.
+    NotNewtypeInstance(String),
+    /// `# ... ==` forwards through a newtype whose constructor is not visible or exported.
+    NewtypeInstancePrivateCtor { head: String, ctor: String },
 }
 
 impl Error {
@@ -503,6 +511,18 @@ impl Error {
             NoElementTest(name) => ("PL0142", format!("{name} has no element test")),
             ExpectedRadixDigits(base) => ("PL0143", format!("expected {base} digits")),
             ExpectedSeparatorDigit => static_text("PL0144", "numeric separator needs a digit"),
+            UnpackOfSeveralConstructors(name) => {
+                ("PL0145", format!("{name} is one of several constructors"))
+            }
+            NewtypeInstanceHasMethods => static_text("PL0146", "newtype instance takes no methods"),
+            NotNewtypeInstance(head) => (
+                "PL0147",
+                format!("cannot forward {head} through a newtype"),
+            ),
+            NewtypeInstancePrivateCtor { head, ctor } => (
+                "PL0148",
+                format!("newtype instance {head} needs constructor {ctor}"),
+            ),
         }
     }
 }
@@ -1112,8 +1132,31 @@ mod tests {
                 "numeric separator needs a digit",
                 "PL0144",
             ),
+            (
+                Error::UnpackOfSeveralConstructors("Just".into()),
+                "Just is one of several constructors",
+                "PL0145",
+            ),
+            (
+                Error::NewtypeInstanceHasMethods,
+                "newtype instance takes no methods",
+                "PL0146",
+            ),
+            (
+                Error::NotNewtypeInstance("Eq Int".into()),
+                "cannot forward Eq Int through a newtype",
+                "PL0147",
+            ),
+            (
+                Error::NewtypeInstancePrivateCtor {
+                    head: "Eq UserId".into(),
+                    ctor: "MkUserId".into(),
+                },
+                "newtype instance Eq UserId needs constructor MkUserId",
+                "PL0148",
+            ),
         ];
-        assert_eq!(samples.len(), 138);
+        assert_eq!(samples.len(), 142);
         for (error, message, code) in samples {
             assert_eq!(error.code(), code, "{message}");
             assert_eq!(error.message(), message);

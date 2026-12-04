@@ -435,6 +435,16 @@ fn step(walked: &mut Walk, token: &Token, next: Option<&&Token>) {
                 walked.vars.clear();
                 walked.state = Place::InstanceClass;
             }
+            TokenKind::FatArrow if walked.depth == 0 => {
+                walked.classes.clear();
+                walked.vars.clear();
+                walked.state = Place::InstanceClass;
+            }
+            TokenKind::EqEq if walked.depth == 0 => {
+                walked.classes.clear();
+                walked.vars.clear();
+                walked.state = Place::Top;
+            }
             TokenKind::Newline if walked.depth == 0 => {
                 walked.method = None;
                 walked.qualifier = None;

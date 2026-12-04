@@ -76,6 +76,22 @@ fn interface_data(module: &Module, data: &Data) -> String {
 
 fn instance_mentions_unlisted(module: &Module, instance: &Instance) -> bool {
     instance.args.iter().any(|ty| type_is_unlisted(module, ty))
+        || instance.constraints.iter().any(|constraint| {
+            local_class_unlisted(module, &constraint.class_name)
+                || constraint.args.iter().any(|ty| type_is_unlisted(module, ty))
+        })
+}
+
+fn local_class_unlisted(module: &Module, name: &str) -> bool {
+    let local = module
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Class(class) if class.name == name));
+    local
+        && match module.exports.list() {
+            Some(list) => !list.has(name),
+            None => true,
+        }
 }
 
 fn type_is_unlisted(module: &Module, ty: &Type) -> bool {

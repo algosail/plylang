@@ -121,9 +121,13 @@ pub(crate) fn own_method_words(module: &Module) -> Vec<String> {
     names
 }
 
-/// The instance head names a type this file did not publish.
+/// The instance head or context names a type this file did not publish.
 pub(crate) fn instance_head_is_hidden(module: &Module, instance: &Instance) -> bool {
     instance.args.iter().any(|ty| type_is_hidden(module, ty))
+        || instance
+            .constraints
+            .iter()
+            .any(|c| c.args.iter().any(|ty| type_is_hidden(module, ty)))
 }
 
 fn type_is_hidden(module: &Module, ty: &Type) -> bool {

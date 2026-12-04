@@ -36,6 +36,12 @@ impl Checker {
                 args.extend(stack_args);
                 self.emit_prop_apply(base, &canon, args, produced, frame);
             }
+            Dict::Forward { base, .. } => {
+                let base = self.materialize_dict(base, frame);
+                let mut args = self.materialize_dicts(extras, frame);
+                args.extend(stack_args);
+                self.emit_prop_apply(base, &canon, args, produced, frame);
+            }
             Dict::Instance { methods, .. } => {
                 let method = methods
                     .iter()
@@ -164,6 +170,10 @@ impl Checker {
                     .all(|method| method.dicts.iter().all(Self::dict_is_pure))
                     && supers.iter().all(|(_, nested)| Self::dict_is_pure(nested))
             }
+            Dict::Forward { base, supers, .. } => {
+                Self::dict_is_pure(base)
+                    && supers.iter().all(|(_, nested)| Self::dict_is_pure(nested))
+            }
         }
     }
 
@@ -211,6 +221,43 @@ impl Checker {
                     fields.push(DictField {
                         name: method.name.clone(),
                         value,
+                    });
+                }
+                for (name, nested) in supers {
+                    fields.push(DictField {
+                        name: name.clone(),
+                        value: DictValue::Local(self.materialize_dict(nested, frame)),
+                    });
+                }
+                let id = self.fresh_local();
+                self.keep_dict(dict, id, Value::Dict { fields }, frame);
+                id
+            }
+            Dict::Forward {
+                base,
+                methods,
+                supers,
+            } => {
+                let base_id = self.materialize_dict(base, frame);
+                let pure = Self::dict_is_pure(dict);
+                let mut fields = Vec::new();
+                for method_name in methods {
+                    let prop_id = self.fresh_local();
+                    let let_ = Let {
+                        binds: vec![prop_id],
+                        value: Value::Prop {
+                            base: base_id,
+                            name: method_name.clone(),
+                        },
+                    };
+                    if pure {
+                        self.pending_dict_lets.push(let_);
+                    } else {
+                        frame.lets.push(let_);
+                    }
+                    fields.push(DictField {
+                        name: method_name.clone(),
+                        value: DictValue::Local(prop_id),
                     });
                 }
                 for (name, nested) in supers {

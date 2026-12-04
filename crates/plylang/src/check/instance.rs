@@ -458,52 +458,128 @@ impl Checker {
                 .map_err(|message| self.error(instance.span, message))?;
             head.push(ty);
         }
+        let saved_relax = self.relax_visibility;
+        if !local {
+            self.relax_visibility = true;
+        }
+        let mut inst_context = Vec::with_capacity(instance.constraints.len());
+        for constraint in &instance.constraints {
+            match self.elab_constraint(constraint, &mut scope, instance.span) {
+                Ok(sem) => inst_context.push(sem),
+                Err(error) => {
+                    self.relax_visibility = saved_relax;
+                    return Err(error);
+                }
+            }
+        }
+        self.relax_visibility = saved_relax;
         for (_, id) in &scope.quantified_tys {
             if let Some(kind) = self.ty_kind.get(id).copied() {
                 self.default_kind(kind);
             }
         }
-        let bound: HashSet<&str> = instance
-            .methods
-            .iter()
-            .map(|binding| binding.name.as_str())
-            .collect();
-        let missing: Vec<String> = class
-            .methods
-            .iter()
-            .filter(|method| !bound.contains(method.name.as_str()))
-            .map(|method| method.name.clone())
-            .collect();
         let head_text = written_head(class_name, &instance.args);
-        if !missing.is_empty() {
-            return Err(self.error(
-                instance.span,
-                Error::MissingMethod {
-                    head: head_text,
-                    names: missing,
-                },
-            ));
-        }
         let mut methods = Vec::new();
-        for method in &class.methods {
-            let binding = instance
+        let mut forward = None;
+        if instance.newtype {
+            let target = self.unwrap_newtype_head(
+                class_name,
+                &head_text,
+                &head,
+                instance,
+                module,
+                local,
+            )?;
+            if local {
+                let saved_assumptions =
+                    std::mem::replace(&mut self.assumptions, inst_context.clone());
+                let checked = self.solve_one(&target, instance.span).map(|_| ()).map_err(|error| {
+                    if error.code == "PL0088" {
+                        self.error(
+                            instance.span,
+                            Error::NoInstance {
+                                constraint: self
+                                    .show_constraint_named(&target, &scope.quantified_tys),
+                                needed_by: head_text.clone(),
+                            },
+                        )
+                    } else {
+                        error
+                    }
+                });
+                self.assumptions = saved_assumptions;
+                checked?;
+            }
+            forward = Some(target);
+        } else {
+            let bound: HashSet<&str> = instance
                 .methods
                 .iter()
-                .find(|binding| binding.name == method.name)
-                .expect("method was checked");
-            let word = self
-                .lookup_word_scheme(module, &binding.word, binding.name_span, local, known, file)
-                .map_err(|diag| with_method(diag, &head_text, &method.name))?;
-            let (context, extra) = self
-                .check_impl(class, method, &word, &head, binding.name_span)
-                .map_err(|diag| with_method(diag, &head_text, &method.name))?;
-            methods.push(InstanceMethod {
-                name: method.name.clone(),
-                word: binding.word.clone(),
-                context,
-                extra,
-                arity: method.arity,
-            });
+                .map(|binding| binding.name.as_str())
+                .collect();
+            let missing: Vec<String> = class
+                .methods
+                .iter()
+                .filter(|method| !bound.contains(method.name.as_str()))
+                .map(|method| method.name.clone())
+                .collect();
+            if !missing.is_empty() {
+                return Err(self.error(
+                    instance.span,
+                    Error::MissingMethod {
+                        head: head_text,
+                        names: missing,
+                    },
+                ));
+            }
+            for method in &class.methods {
+                let binding = instance
+                    .methods
+                    .iter()
+                    .find(|binding| binding.name == method.name)
+                    .expect("method was checked");
+                let word = self
+                    .lookup_word_scheme(
+                        module,
+                        &binding.word,
+                        binding.name_span,
+                        local,
+                        known,
+                        file,
+                    )
+                    .map_err(|diag| with_method(diag, &head_text, &method.name))?;
+                let (context, extra) = self
+                    .check_impl(class, method, &word, &head, binding.name_span)
+                    .map_err(|diag| with_method(diag, &head_text, &method.name))?;
+                if local && !inst_context.is_empty() {
+                    let saved_assumptions =
+                        std::mem::replace(&mut self.assumptions, inst_context.clone());
+                    let checked = (|| -> Result<(), Diagnostic> {
+                        for mc in &context {
+                            if self.solve_one(mc, binding.name_span).is_err() {
+                                return Err(self.error(
+                                    binding.name_span,
+                                    Error::NoInstance {
+                                        constraint: self
+                                            .show_constraint_named(mc, &scope.quantified_tys),
+                                        needed_by: String::new(),
+                                    },
+                                ));
+                            }
+                        }
+                        Ok(())
+                    })();
+                    self.assumptions = saved_assumptions;
+                    checked.map_err(|diag| with_method(diag, &head_text, &method.name))?;
+                }
+                methods.push(InstanceMethod {
+                    name: method.name.clone(),
+                    word: binding.word.clone(),
+                    context,
+                    extra,
+                    arity: method.arity,
+                });
+            }
         }
         let supers = self.substitute_constraints(&class.params, &head, &class.supers);
         self.require_superclass_instances(
@@ -516,8 +592,10 @@ impl Checker {
             class_name: class_name.to_string(),
             vars: scope.quantified_tys,
             tails: scope.quantified_tails,
+            context: inst_context,
             args: head,
             methods,
+            forward,
             supers,
             origin: origin.to_string(),
         };
@@ -536,6 +614,203 @@ impl Checker {
         }
         self.instances.push(info);
         Ok(())
+    }
+
+    fn unwrap_newtype_head(
+        &mut self,
+        class_name: &str,
+        head_text: &str,
+        head: &[TyId],
+        instance: &Instance,
+        module: &Module,
+        local: bool,
+    ) -> Result<SemConstraint, Diagnostic> {
+        if head.is_empty() {
+            return Err(self.error(instance.span, Error::NotNewtypeInstance(head_text.to_string())));
+        }
+        let last = head.len() - 1;
+        if let Some(inner) =
+            self.unwrap_newtype_ty(head[last], head_text, instance, module, local)?
+        {
+            let mut args = head.to_vec();
+            args[last] = inner;
+            return Ok(SemConstraint {
+                class_name: class_name.to_string(),
+                args,
+            });
+        }
+        if head.len() > 1 {
+            let mut found = None;
+            for (index, &arg) in head[..last].iter().enumerate() {
+                if let Some(inner) =
+                    self.unwrap_newtype_ty(arg, head_text, instance, module, local)?
+                {
+                    if found.is_some() {
+                        return Err(self.error(
+                            instance.span,
+                            Error::NotNewtypeInstance(head_text.to_string()),
+                        ));
+                    }
+                    found = Some((index, inner));
+                }
+            }
+            if let Some((index, inner)) = found {
+                let mut args = head.to_vec();
+                args[index] = inner;
+                return Ok(SemConstraint {
+                    class_name: class_name.to_string(),
+                    args,
+                });
+            }
+        }
+        Err(self.error(instance.span, Error::NotNewtypeInstance(head_text.to_string())))
+    }
+
+    fn unwrap_newtype_ty(
+        &mut self,
+        ty: TyId,
+        head_text: &str,
+        instance: &Instance,
+        module: &Module,
+        local: bool,
+    ) -> Result<Option<TyId>, Diagnostic> {
+        let exposed = self.expose(ty);
+        match self.tys[exposed.0 as usize].clone() {
+            TyNode::Ctor(data_name, args) => {
+                let Some(data) = self.datas.get(&data_name).cloned() else {
+                    return Ok(None);
+                };
+                if !data.newtype || data.ctors.len() != 1 || data.ctors[0].fields.len() != 1 {
+                    return Ok(None);
+                }
+                let ctor = &data.ctors[0];
+                if local {
+                    if self.constructor_open(&data_name, &ctor.name).is_err() {
+                        return Err(self.error(
+                            instance.span,
+                            Error::NewtypeInstancePrivateCtor {
+                                head: head_text.to_string(),
+                                ctor: ctor.name.clone(),
+                            },
+                        ));
+                    }
+                    if data.origin.is_empty()
+                        && !crate::surface::instance_head_is_hidden(module, instance)
+                    {
+                        if let Some(list) = module.exports.list() {
+                            if !list.has(&ctor.name) {
+                                return Err(self.error(
+                                    instance.span,
+                                    Error::NewtypeInstancePrivateCtor {
+                                        head: head_text.to_string(),
+                                        ctor: ctor.name.clone(),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                let field_ty = ctor.fields[0];
+                if args.len() == data.params.len() {
+                    let inner = self.instantiate_fields(&data.params, &args, &[field_ty])[0];
+                    Ok(Some(inner))
+                } else if args.len() < data.params.len() {
+                    let trailing: Vec<TyId> = data.params[args.len()..]
+                        .iter()
+                        .map(|_| self.ty_var())
+                        .collect();
+                    let mut full_args = args;
+                    full_args.extend(&trailing);
+                    let sub_field =
+                        self.instantiate_fields(&data.params, &full_args, &[field_ty])[0];
+                    Ok(self.eta_strip(sub_field, &trailing))
+                } else {
+                    Ok(None)
+                }
+            }
+            TyNode::App(base, extra) => {
+                let Some(inner_base) =
+                    self.unwrap_newtype_ty(base, head_text, instance, module, local)?
+                else {
+                    return Ok(None);
+                };
+                let inner_exposed = self.expose(inner_base);
+                let combined = match self.tys[inner_exposed.0 as usize].clone() {
+                    TyNode::Ctor(name, mut c_args) => {
+                        c_args.extend(extra);
+                        self.ty_ctor(&name, c_args)
+                    }
+                    _ => self.push_ty(TyNode::App(inner_base, extra)),
+                };
+                Ok(Some(combined))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn eta_strip(&mut self, mut ty: TyId, trailing: &[TyId]) -> Option<TyId> {
+        let targets: Vec<TyId> = trailing.iter().map(|id| self.find_ty(*id)).collect();
+        for &need in targets.iter().rev() {
+            let exposed = self.expose(ty);
+            ty = match self.tys[exposed.0 as usize].clone() {
+                TyNode::Ctor(name, mut args) => {
+                    let last = args.pop()?;
+                    if self.find_ty(last) != need {
+                        return None;
+                    }
+                    self.ty_ctor(&name, args)
+                }
+                TyNode::App(base, mut args) => {
+                    let last = args.pop()?;
+                    if self.find_ty(last) != need {
+                        return None;
+                    }
+                    if args.is_empty() {
+                        base
+                    } else {
+                        self.push_ty(TyNode::App(base, args))
+                    }
+                }
+                _ => return None,
+            };
+        }
+        if self.ty_mentions_any(ty, &targets) {
+            return None;
+        }
+        Some(ty)
+    }
+
+    fn ty_mentions_any(&mut self, ty: TyId, targets: &[TyId]) -> bool {
+        let id = self.find_ty(ty);
+        if targets.contains(&id) {
+            return true;
+        }
+        match self.tys[id.0 as usize].clone() {
+            TyNode::Ctor(_, args) => args.into_iter().any(|arg| self.ty_mentions_any(arg, targets)),
+            TyNode::App(base, args) => {
+                self.ty_mentions_any(base, targets)
+                    || args.into_iter().any(|arg| self.ty_mentions_any(arg, targets))
+            }
+            TyNode::Alias { body, .. } => self.ty_mentions_any(body, targets),
+            TyNode::Fun { input, output, .. } => {
+                self.stack_mentions_any(input, targets) || self.stack_mentions_any(output, targets)
+            }
+            TyNode::Template | TyNode::Var | TyNode::Rigid(_) | TyNode::Link(_) => false,
+        }
+    }
+
+    fn stack_mentions_any(&mut self, stack: StackId, targets: &[TyId]) -> bool {
+        let id = self.find_stack(stack);
+        match self.stacks[id.0 as usize].clone() {
+            StackNode::Cons(rest, top) => {
+                self.ty_mentions_any(top, targets) || self.stack_mentions_any(rest, targets)
+            }
+            StackNode::Template
+            | StackNode::Var
+            | StackNode::Rigid { .. }
+            | StackNode::Link(_)
+            | StackNode::Empty => false,
+        }
     }
 
     fn orphan(&self, class_name: &str, args: &[Type]) -> bool {
@@ -875,8 +1150,8 @@ impl Checker {
         if left.class_name != right.class_name || left.args.len() != right.args.len() {
             return false;
         }
-        let (left_args, _, _) = self.copy_instance(left);
-        let (right_args, _, _) = self.copy_instance(right);
+        let (left_args, _, _, _, _) = self.copy_instance(left);
+        let (right_args, _, _, _, _) = self.copy_instance(right);
         self.trial(|checker| {
             for (left_arg, right_arg) in left_args.iter().zip(&right_args) {
                 checker.unify_ty(*left_arg, *right_arg)?;
@@ -889,7 +1164,13 @@ impl Checker {
     fn copy_instance(
         &mut self,
         inst: &InstanceInfo,
-    ) -> (Vec<TyId>, Vec<InstanceMethod>, Vec<SemConstraint>) {
+    ) -> (
+        Vec<TyId>,
+        Vec<SemConstraint>,
+        Vec<InstanceMethod>,
+        Option<SemConstraint>,
+        Vec<SemConstraint>,
+    ) {
         let mut subst = Subst::default();
         for (_, id) in &inst.vars {
             subst.ty.insert(*id, self.ty_var());
@@ -903,6 +1184,7 @@ impl Checker {
             .iter()
             .map(|arg| self.copy_ty(*arg, &subst, &mut memo))
             .collect();
+        let context = self.copy_constraints(&inst.context, &subst, &mut memo);
         let methods = inst
             .methods
             .iter()
@@ -914,8 +1196,16 @@ impl Checker {
                 context: self.copy_constraints(&method.context, &subst, &mut memo),
             })
             .collect();
+        let forward = inst.forward.as_ref().map(|target| SemConstraint {
+            class_name: target.class_name.clone(),
+            args: target
+                .args
+                .iter()
+                .map(|arg| self.copy_ty(*arg, &subst, &mut memo))
+                .collect(),
+        });
         let supers = self.copy_constraints(&inst.supers, &subst, &mut memo);
-        (args, methods, supers)
+        (args, context, methods, forward, supers)
     }
 
     fn copy_constraints(
@@ -1055,29 +1345,17 @@ impl Checker {
             if inst.class_name != constraint.class_name {
                 continue;
             }
-            let Ok((methods, supers)) = self.match_instance(inst, &constraint.args) else {
+            let Ok((context, methods, forward, supers)) =
+                self.match_instance(inst, &constraint.args)
+            else {
                 continue;
             };
-            let mut resolved = Vec::new();
             let mut skip = false;
-            for method in &methods {
-                match self.solve_all(&method.context, span) {
-                    Ok(dicts) => resolved.push(ResolvedMethod {
-                        name: method.name.clone(),
-                        word: method.word.clone(),
-                        origin: inst.origin.clone(),
-                        dicts,
-                        extra: method.extra,
-                        arity: method.arity,
-                    }),
-                    Err(error) if error.code == "PL0088" => {
-                        skip = true;
-                        break;
-                    }
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
+            if let Err(error) = self.solve_all(&context, span) {
+                if error.code == "PL0088" {
+                    skip = true;
+                } else {
+                    failure = Some(error);
                 }
             }
             if failure.is_some() {
@@ -1086,34 +1364,128 @@ impl Checker {
             if skip {
                 continue;
             }
-            let mut super_dicts = Vec::new();
-            for sup in &supers {
-                match self.solve_one(sup, span) {
-                    Ok(dict) => super_dicts.push((sup.class_name.clone(), dict)),
+            let dict = if let Some(target) = forward {
+                let inner = match self.solve_one(&target, span) {
+                    Ok(dict) => dict,
                     Err(error) if error.code == "PL0088" => {
-                        skip = true;
-                        break;
+                        continue;
                     }
                     Err(error) => {
                         failure = Some(error);
                         break;
                     }
+                };
+                let mut super_dicts = Vec::new();
+                for sup in &supers {
+                    match self.solve_one(sup, span) {
+                        Ok(dict) => super_dicts.push((sup.class_name.clone(), dict)),
+                        Err(error) if error.code == "PL0088" => {
+                            skip = true;
+                            break;
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
                 }
-            }
-            if failure.is_some() {
-                break;
-            }
-            if skip {
-                continue;
-            }
+                if failure.is_some() {
+                    break;
+                }
+                if skip {
+                    continue;
+                }
+                if super_dicts.is_empty() {
+                    inner
+                } else {
+                    match inner {
+                        Dict::Instance { methods, .. } => Dict::Instance {
+                            methods,
+                            supers: super_dicts,
+                        },
+                        other => {
+                            let matches_inner = super_dicts.iter().all(|(name, sup_dict)| {
+                                matches!(
+                                    sup_dict,
+                                    Dict::Super { base, field }
+                                        if field == name && base.as_ref() == &other
+                                )
+                            });
+                            if matches_inner {
+                                other
+                            } else {
+                                let method_names = self
+                                    .classes
+                                    .get(&inst.class_name)
+                                    .map(|c| c.methods.iter().map(|m| m.name.clone()).collect())
+                                    .unwrap_or_default();
+                                Dict::Forward {
+                                    base: Box::new(other),
+                                    methods: method_names,
+                                    supers: super_dicts,
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut resolved = Vec::new();
+                for method in &methods {
+                    match self.solve_all(&method.context, span) {
+                        Ok(dicts) => resolved.push(ResolvedMethod {
+                            name: method.name.clone(),
+                            word: method.word.clone(),
+                            origin: inst.origin.clone(),
+                            dicts,
+                            extra: method.extra,
+                            arity: method.arity,
+                        }),
+                        Err(error) if error.code == "PL0088" => {
+                            skip = true;
+                            break;
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if failure.is_some() {
+                    break;
+                }
+                if skip {
+                    continue;
+                }
+                let mut super_dicts = Vec::new();
+                for sup in &supers {
+                    match self.solve_one(sup, span) {
+                        Ok(dict) => super_dicts.push((sup.class_name.clone(), dict)),
+                        Err(error) if error.code == "PL0088" => {
+                            skip = true;
+                            break;
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if failure.is_some() {
+                    break;
+                }
+                if skip {
+                    continue;
+                }
+                Dict::Instance {
+                    methods: resolved,
+                    supers: super_dicts,
+                }
+            };
             if found.is_some() {
                 failure = Some(self.error(span, Error::IncoherentInstance));
                 break;
             }
-            found = Some(Dict::Instance {
-                methods: resolved,
-                supers: super_dicts,
-            });
+            found = Some(dict);
         }
         self.frozen_ty = saved.0;
         self.frozen_stack = saved.1;
@@ -1171,11 +1543,19 @@ impl Checker {
         &mut self,
         inst: &InstanceInfo,
         wanted: &[TyId],
-    ) -> Result<(Vec<InstanceMethod>, Vec<SemConstraint>), Error> {
+    ) -> Result<
+        (
+            Vec<SemConstraint>,
+            Vec<InstanceMethod>,
+            Option<SemConstraint>,
+            Vec<SemConstraint>,
+        ),
+        Error,
+    > {
         if inst.args.len() != wanted.len() {
             return Err(Error::Arity);
         }
-        let (args, methods, supers) = self.copy_instance(inst);
+        let (args, context, methods, forward, supers) = self.copy_instance(inst);
         let saved = (
             self.frozen_ty.clone(),
             self.frozen_stack.clone(),
@@ -1188,7 +1568,7 @@ impl Checker {
             for (got, need) in args.iter().zip(wanted) {
                 checker.unify_ty(*got, *need)?;
             }
-            Ok((methods, supers))
+            Ok((context, methods, forward, supers))
         });
         self.frozen_ty = saved.0;
         self.frozen_stack = saved.1;
@@ -1229,7 +1609,7 @@ impl Checker {
         if inst.args.len() != wanted.len() {
             return false;
         }
-        let (args, _, _) = self.copy_instance(inst);
+        let (args, _, _, _, _) = self.copy_instance(inst);
         let saved = (
             self.frozen_ty.clone(),
             self.frozen_stack.clone(),

@@ -204,8 +204,12 @@ pub(super) struct InstanceInfo {
     pub(super) class_name: String,
     pub(super) vars: Vec<(String, TyId)>,
     pub(super) tails: Vec<QuantTail>,
+    /// Explicit constraints written on the `#` header, e.g. `# Number a => ...`.
+    pub(super) context: Vec<SemConstraint>,
     pub(super) args: Vec<TyId>,
     pub(super) methods: Vec<InstanceMethod>,
+    /// Target constraint when this instance forwards through a `newtype` (`==`).
+    pub(super) forward: Option<SemConstraint>,
     /// Superclass constraints at this head. Type variables are this instance's.
     pub(super) supers: Vec<SemConstraint>,
     /// Module that wrote the `#` line. The same module twice is one instance.
@@ -237,6 +241,13 @@ pub(super) enum Dict {
     Instance {
         methods: Vec<ResolvedMethod>,
         /// Immediate superclass dictionaries. The field name is the class.
+        supers: Vec<(String, Dict)>,
+    },
+    /// Forwarded `newtype` instance whose methods come from `base` while one or
+    /// more superclass dictionaries are overridden by `supers`.
+    Forward {
+        base: Box<Dict>,
+        methods: Vec<String>,
         supers: Vec<(String, Dict)>,
     },
 }

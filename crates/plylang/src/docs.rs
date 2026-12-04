@@ -424,13 +424,28 @@ fn format_class_head(class: &Class) -> String {
 
 /// One line per class written on this `#`. `Comparable, Sortable Bool` is two lines.
 fn push_instance(instances: &mut Vec<String>, instance: &Instance) {
+    let mut prefix = String::new();
+    if !instance.constraints.is_empty() {
+        for (index, constraint) in instance.constraints.iter().enumerate() {
+            if index > 0 {
+                prefix.push_str(", ");
+            }
+            prefix.push_str(&constraint.class_name);
+            for arg in &constraint.args {
+                prefix.push(' ');
+                prefix.push_str(&type_string(arg));
+            }
+        }
+        prefix.push_str(" => ");
+    }
     let mut tail = String::new();
     for arg in &instance.args {
         tail.push(' ');
         tail.push_str(&type_string(arg));
     }
     for name in &instance.class_names {
-        let mut head = name.clone();
+        let mut head = prefix.clone();
+        head.push_str(name);
         head.push_str(&tail);
         if instances.iter().any(|have| have == &head) {
             continue;

@@ -1379,7 +1379,11 @@ fn collect_runtime(terms: &[Term], names: &mut HashSet<String>) {
                 names.insert(name.clone());
             }
             TermNode::Quote(body) | TermNode::Array(body) => collect_runtime(body, names),
-            TermNode::Lit(_) | TermNode::Field(_) | TermNode::FieldSet(_) | TermNode::Bind(_) => {}
+            TermNode::Lit(_)
+            | TermNode::Field(_)
+            | TermNode::Unpack(_)
+            | TermNode::FieldSet(_)
+            | TermNode::Bind(_) => {}
         }
     }
 }

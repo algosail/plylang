@@ -193,6 +193,9 @@ fn uses_of(module: &Module) -> HashSet<String> {
                 }
             }
             Item::Instance(instance) => {
+                for constraint in &instance.constraints {
+                    walk_constraint(constraint, &mut uses);
+                }
                 for name in &instance.class_names {
                     uses.insert(name.clone());
                 }
@@ -259,6 +262,9 @@ fn walk_terms(terms: &[Term], uses: &mut HashSet<String>) {
                 uses.insert(name.clone());
             }
             TermNode::Quote(inner) | TermNode::Array(inner) => walk_terms(inner, uses),
+            TermNode::Unpack(name) => {
+                uses.insert(name.clone());
+            }
             TermNode::Bind(_) | TermNode::Field(_) | TermNode::FieldSet(_) | TermNode::Lit(_) => {}
         }
     }
@@ -466,5 +472,23 @@ mod tests {
         );
         let host = buffer_notes_editor_with(&temp.0.join("src/Host.ply"), "@ Box\n~ \"Data\" Box\n", &[], super::unused_imports);
         assert!(host.hints.is_empty(), "{:?}", host.hints);
+    }
+
+    #[test]
+    fn unpack_and_instance_context_count_as_uses() {
+        let temp = Temp::new("unpack-context");
+        let source = "\
+@
+~ \"Host\" Box, Show
+
+& Marker a
+; Wrap a == Wrap a
+# Show a => Marker (Wrap a)
+
+: open ( Box -- )
+  Box>>
+";
+        let found = messages(source, &temp);
+        assert!(found.is_empty(), "{found:?}");
     }
 }

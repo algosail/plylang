@@ -839,6 +839,7 @@ impl Checker {
                 Ok(self.stack_cons(stack, fun))
             }
             TermNode::Field(name) => self.project_field(term.span, name, stack),
+            TermNode::Unpack(name) => self.unpack_ctor(term.span, name, stack),
             TermNode::FieldSet(name) => self.set_field(term.span, name, stack),
             TermNode::Array(elements) => {
                 let ty = self.check_array(elements)?;

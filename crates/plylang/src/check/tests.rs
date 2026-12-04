@@ -2202,3 +2202,385 @@ fn quotation_arithmetic_follows_signatures() {
         "occurs check failed",
     );
 }
+
+#[test]
+fn constructor_unpack_and_instance_context() {
+    // Full Sum newtype monoid with `# Number a => Semigroup, Monoid (Sum a)` and `Sum>>`.
+    ok("\
+: foreign nadd ( Num Num -- Num )
+: foreign iadd ( Int Int -- Int )
+
+& Number a
+  add ( a a -- a )
+  zero ( -- a )
+
+: zeroNum ( -- Num )
+  0
+: zeroInt ( -- Int )
+  0n
+
+# Number Num
+  add = nadd
+  zero = zeroNum
+
+# Number Int
+  add = iadd
+  zero = zeroInt
+
+& Semigroup a
+  concat ( a a -- a )
+
+& Semigroup a => Monoid a
+  empty ( -- a )
+
+; Sum a == Sum a
+
+: concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) )
+  [ Sum>> ] dip Sum>> add Sum
+
+: emptySum ( Number a => -- (Sum a) )
+  zero Sum
+
+# Number a => Semigroup, Monoid (Sum a)
+  concat = concatSum
+  empty = emptySum
+
+: sumPair ( Number a => a a -- a )
+  [ Sum ] dip Sum concat Sum>>
+
+: sumZeroNum ( -- Num )
+  empty Sum>>
+
+: sumZeroInt ( -- Int )
+  empty Sum>>
+");
+
+    // Product unpacking: 2 fields, 1 field regular data, 0 fields.
+    ok("\
+; Pair a b = Pair fst : a, snd : b
+; Box a = Box a
+; Token = Token
+
+: swapPair ( (Pair a b) -- (Pair b a) )
+  Pair>> swap Pair
+
+: unbox ( (Box a) -- a )
+  Box>>
+
+: dropToken ( Token -- )
+  Token>>
+");
+
+    // Multi-constructor unpack is rejected unless narrowed by a clause arm.
+    err(
+        "; Maybe a = Nothing | Just a\n\n: bad ( (Maybe Num) -- Num )\n  Just>>\n",
+        "Just is one of several constructors",
+    );
+    ok("\
+; Maybe a = Nothing | Just a
+
+: orZero ( (Maybe Num) -- Num )
+  Nothing -> drop 0
+  Just -> Just>>
+");
+
+    // Instance header context restricts even marker classes with no methods.
+    ok("\
+& Number a
+  zero ( -- a )
+: zeroNum ( -- Num )
+  0
+# Number Num
+  zero = zeroNum
+
+& Numeric a
+; Sum a == Sum a
+# Number a => Numeric (Sum a)
+
+: requireNumeric ( Numeric a => a -- a )
+  dup drop
+
+: okNum ( Num -- (Sum Num) )
+  Sum requireNumeric
+");
+    err(
+        "\
+& Number a
+  zero ( -- a )
+: zeroNum ( -- Num )
+  0
+# Number Num
+  zero = zeroNum
+
+& Numeric a
+; Sum a == Sum a
+# Number a => Numeric (Sum a)
+
+: requireNumeric ( Numeric a => a -- a )
+  dup drop
+
+: badStr ( Str -- (Sum Str) )
+  Sum requireNumeric
+",
+        "no instance for Numeric (Sum Str)",
+    );
+
+    // Instance header context must entail every method's own constraints.
+    err(
+        "\
+& Number a
+  add ( a a -- a )
+& Show a
+  show ( a -- Str )
+& Semigroup a
+  concat ( a a -- a )
+; Sum a == Sum a
+: concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) )
+  [ Sum>> ] dip Sum>> add Sum
+# Show a => Semigroup (Sum a)
+  concat = concatSum
+",
+        "Semigroup (Sum a) method concat: no instance for Number a",
+    );
+
+    // `# Semigroup a => Monoid (Maybe a)` works even though `emptyMaybe` has no `Semigroup a` constraint itself.
+    ok("\
+: foreign sconcat ( Str Str -- Str )
+& Semigroup a
+  concat ( a a -- a )
+& Semigroup a => Monoid a
+  empty ( -- a )
+# Semigroup Str
+  concat = sconcat
+
+; Maybe a = Nothing | Just a
+: concatMaybe ( Semigroup a => (Maybe a) (Maybe a) -- (Maybe a) )
+  (Nothing ..) b -> b
+  a (Nothing ..) -> a
+  (Just x) (Just y) -> x y concat Just
+: emptyMaybe ( -- (Maybe a) )
+  Nothing
+
+# Semigroup a => Semigroup, Monoid (Maybe a)
+  concat = concatMaybe
+  empty = emptyMaybe
+
+: okStr ( -- (Maybe Str) )
+  empty
+");
+    err(
+        "\
+: foreign sconcat ( Str Str -- Str )
+& Semigroup a
+  concat ( a a -- a )
+& Semigroup a => Monoid a
+  empty ( -- a )
+# Semigroup Str
+  concat = sconcat
+
+; Maybe a = Nothing | Just a
+: concatMaybe ( Semigroup a => (Maybe a) (Maybe a) -- (Maybe a) )
+  (Nothing ..) b -> b
+  a (Nothing ..) -> a
+  (Just x) (Just y) -> x y concat Just
+: emptyMaybe ( -- (Maybe a) )
+  Nothing
+
+# Semigroup a => Semigroup, Monoid (Maybe a)
+  concat = concatMaybe
+  empty = emptyMaybe
+
+: badNum ( -- (Maybe Num) )
+  empty
+",
+        "no instance for Monoid (Maybe Num)",
+    );
+}
+
+#[test]
+fn newtype_instance_forwarding_checks_and_rejects_bad_heads() {
+    // Monomorphic, polymorphic, superclass entailment, chained newtypes, higher-kinded, and multi-param.
+    ok("\
+: foreign neq ( Num Num -- Bool )
+: foreign ncmp ( Num Num -- Num )
+: foreign amap ( (Array a) (a -- b) -- (Array b) )
+
+& Eq a
+  eq ( a a -- Bool )
+
+& Eq a => Ord a
+  compare ( a a -- Num )
+
+# Eq Num
+  eq = neq
+
+# Ord Num
+  compare = ncmp
+
+; Age == Age Num
+# Eq, Ord Age ==
+
+; Inner == Inner Age
+# Eq Inner ==
+
+; Sum a == Sum a
+# Eq a => Eq (Sum a) ==
+# Ord a => Ord (Sum a) ==
+
+; OrdOnly a == OrdOnly a
+# Ord a => Eq, Ord (OrdOnly a) ==
+
+& Functor f
+  map ( (f a) (a -- b) -- (f b) )
+
+# Functor Array
+  map = amap
+
+; Stack a == Stack (Array a)
+# Functor Stack ==
+
+; Either a b = Left a | Right b
+: mapEither ( (Either e a) (a -- b) -- (Either e b) )
+  (Left e) _ -> drop e Left
+  (Right x) f -> x f call Right
+# Functor (Either e)
+  map = mapEither
+
+; FMap k v == FMap (Either k v)
+# Functor (FMap k) ==
+
+& Tagged t a
+  tagOf ( t a -- t )
+: tagNum ( t Num -- t )
+  drop
+# Tagged t Num
+  tagOf = tagNum
+
+; Label == Label Str
+; Id == Id Num
+# Tagged Label Id ==
+
+: useAge ( Age Age -- Bool Num )
+  dup2 eq [ compare ] dip swap
+
+: useInner ( Inner Inner -- Bool )
+  eq
+
+: useSum ( Ord a => (Sum a) (Sum a) -- Bool Num )
+  dup2 eq [ compare ] dip swap
+
+: useOrdOnly ( (OrdOnly Num) (OrdOnly Num) -- Bool )
+  eq
+
+: useStack ( (Stack Num) -- (Stack Num) )
+  [ dup drop ] map
+
+: useFMap ( (FMap Str Num) -- (FMap Str Num) )
+  [ dup drop ] map
+
+: useTagged ( Label Id -- Label )
+  tagOf
+");
+
+    // Non-newtype data type is rejected.
+    err(
+        "\
+& Eq a
+  eq ( a a -- Bool )
+; Box a = Box a
+# Eq a => Eq (Box a) ==
+",
+        "cannot forward Eq (Box a) through a newtype",
+    );
+
+    // Higher-kinded forwarding requires eta-reducible inner type constructor.
+    err(
+        "\
+& Functor f
+  map ( (f a) (a -- b) -- (f b) )
+; Sum a == Sum a
+# Functor Sum ==
+",
+        "cannot forward Functor Sum through a newtype",
+    );
+    err(
+        "\
+& Functor f
+  map ( (f a) (a -- b) -- (f b) )
+; Pair a b = Pair fst : a, snd : b
+; Diag a == Diag (Pair a a)
+# Functor Diag ==
+",
+        "cannot forward Functor Diag through a newtype",
+    );
+
+    // Explicit context is required for polymorphic newtypes.
+    err(
+        "\
+& Eq a
+  eq ( a a -- Bool )
+; Sum a == Sum a
+# Eq (Sum a) ==
+",
+        "Eq (Sum a) has no instance for Eq a",
+    );
+
+    // Underlying monomorphic instance must exist.
+    err(
+        "\
+& Eq a
+  eq ( a a -- Bool )
+; Age == Age Num
+# Eq Age ==
+",
+        "Eq Age has no instance for Eq Num",
+    );
+
+    // Superclass instance for the newtype itself is still required.
+    err(
+        "\
+: foreign neq ( Num Num -- Bool )
+: foreign ncmp ( Num Num -- Num )
+& Eq a
+  eq ( a a -- Bool )
+& Eq a => Ord a
+  compare ( a a -- Num )
+# Eq Num
+  eq = neq
+# Ord Num
+  compare = ncmp
+; Age == Age Num
+# Ord Age ==
+",
+        "Ord Age has no instance for Eq Age",
+    );
+
+    // Exported newtype instance requires the newtype constructor to be exported on `@`.
+    err(
+        "\
+@ Eq, UserId
+: foreign seq ( Str Str -- Bool )
+& Eq a
+  eq ( a a -- Bool )
+# Eq Str
+  eq = seq
+; UserId == MkUserId Str
+# Eq UserId ==
+",
+        "newtype instance Eq UserId needs constructor MkUserId",
+    );
+
+    // Private newtype (not on `@`) may still forward privately.
+    ok("\
+@
+: foreign seq ( Str Str -- Bool )
+& Eq a
+  eq ( a a -- Bool )
+# Eq Str
+  eq = seq
+; UserId == MkUserId Str
+# Eq UserId ==
+: same ( UserId UserId -- Bool )
+  eq
+");
+}

@@ -1136,3 +1136,35 @@ Fix: write a digit of that base. Binary is `0` and `1`. Octal is `0` through `7`
 `_` in a numeric literal is not between two digits (`1_`, `1__0`, `0b1_`).
 
 Fix: put a digit of the same base on each side (`1_000`, `0xFF_FF`), or drop the `_`.
+
+## PL0145
+
+`NAME is one of several constructors`
+
+`Ctor>>` unpacks a single-constructor data type or newtype onto the stack (`Sum>>`, `Pair>>`). On a type with several constructors, `Ctor>>` is only valid inside a clause arm that already narrowed that slot to `Ctor`.
+
+Fix: match the constructors in equation clauses (`(Just ..) ->`), or narrow the slot first (`Just -> Just>>`).
+
+## PL0146
+
+`newtype instance takes no methods`
+
+A `# ... ==` declaration forwards every method directly through the `newtype`'s underlying instance and does not accept `method = word` bindings.
+
+Fix: remove the method bindings, or remove `==` to write the methods manually.
+
+## PL0147
+
+`cannot forward HEAD through a newtype`
+
+`# ... ==` requires the instance head to be a `newtype` (`==`) whose inner type matches the class argument's kind (for higher-kinded classes like `Functor`, the inner type must eta-reduce to a type constructor of the same kind).
+
+Fix: declare the target type with `==`, or implement the instance manually without `==`.
+
+## PL0148
+
+`newtype instance HEAD needs constructor CTOR`
+
+Forwarding an instance through a `newtype` (`# ... ==`) exposes the underlying representation at call sites, so the `newtype`'s constructor `CTOR` must be visible (imported when the type comes from another module, and listed on `@` when the instance is exported).
+
+Fix: list `CTOR` on `@` (or import it), or implement the instance manually without `==`.

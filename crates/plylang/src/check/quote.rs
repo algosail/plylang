@@ -612,6 +612,73 @@ impl Checker {
     /// A field on every constructor, with one type, needs no match.
     /// When the base type is still an open variable (e.g. inside a quotation),
     /// the lookup is deferred until unification resolves the nominal type.
+    /// `Ctor>>` unpacks a single-constructor data type or newtype onto the stack
+    /// (`Sum>>`, `Pair>>`). On a multi-constructor type, it is allowed only when
+    /// the slot was narrowed to `Ctor` by an enclosing clause pattern.
+    pub(super) fn unpack_ctor(
+        &mut self,
+        span: Span,
+        name: &str,
+        stack: StackId,
+    ) -> Result<StackId, Diagnostic> {
+        let narrowed = self.refinement_of(stack);
+        let (data_name, data, ctor) = self.resolve_unpack(span, name, narrowed.as_deref())?;
+        let (rest, base_ty) = self.pop_slot(stack, span)?;
+        let args: Vec<TyId> = data.params.iter().map(|_| self.ty_var()).collect();
+        let expected_ty = self.ty_ctor(&data_name, args.clone());
+        self.unify_ty(base_ty, expected_ty)
+            .map_err(|message| self.error(span, message))?;
+        self.settle_ready_fields()?;
+        self.settle_deferred_quotes()?;
+        self.settle_ready_fields()?;
+        let fields = self.instantiate_fields(&data.params, &args, &ctor.fields);
+        let mut output = rest;
+        for field_ty in fields {
+            output = self.stack_cons(output, field_ty);
+        }
+        let effect = match self.ambient {
+            Some(effect) => effect,
+            None => self.effect_var(),
+        };
+        self.pending_here = Some((stack, output, effect));
+        Ok(output)
+    }
+
+    /// Resolve `Ctor>>` to its owning data declaration and constructor info.
+    pub(super) fn resolve_unpack(
+        &self,
+        span: Span,
+        name: &str,
+        narrowed: Option<&str>,
+    ) -> Result<(String, super::DataType, super::CtorInfo), Diagnostic> {
+        let Some(word) = self.ctor_words.get(name) else {
+            return Err(self.error(span, Error::UndefinedWord(name.to_string())));
+        };
+        let data_name = word.type_name.clone();
+        let Some(data) = self.datas.get(&data_name).cloned() else {
+            return Err(self.error(span, Error::UndefinedWord(name.to_string())));
+        };
+        let canon = self.canonical(name);
+        let Some(ctor) = data.ctors.iter().find(|item| item.name == canon).cloned() else {
+            return Err(self.error(span, Error::UndefinedWord(name.to_string())));
+        };
+        if data.ctors.len() != 1 && narrowed != Some(canon) {
+            return Err(self.error(
+                span,
+                Error::UnpackOfSeveralConstructors(name.to_string()),
+            ));
+        }
+        Ok((data_name, data, ctor))
+    }
+
+    pub(super) fn is_newtype_ty(&self, ty: TyId) -> bool {
+        let exposed = self.expose(ty);
+        let TyNode::Ctor(ref data_name, _) = self.tys[exposed.0 as usize] else {
+            return false;
+        };
+        self.datas.get(data_name).is_some_and(|data| data.newtype)
+    }
+
     pub(super) fn project_field(
         &mut self,
         span: Span,
