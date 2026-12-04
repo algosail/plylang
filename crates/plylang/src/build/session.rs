@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::ast::{Exports, Item, Module, Term, TermNode};
+use crate::ast::{Exports, Item, MethodImpl, Module, Term, TermNode};
 use crate::check::{check_with_imports_key, KnownModule, ResolvedImport};
 use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
@@ -13,13 +13,13 @@ use crate::parser::parse;
 use crate::paths::{module_name_from_path, ParseMode};
 use crate::span::Span;
 
-use super::header::{accepts_entry, combine, entry_def, with_entry_guard};
+use super::header::combine;
 use super::interface::interface_text;
 use super::js_arity::{exported_arity, JsExport};
 use super::package::{
     classify, clear_empty_dirs, collect_output_files, export_key, export_map, find_installed,
-    has_place, interface_file, is_ply_source, module_key_of, module_of_output, module_path_of,
-    path_under, target_file, walk_ply, Package, Spec,
+    has_top_level_code, interface_file, is_ply_source, module_key_of, module_of_output,
+    module_path_of, path_under, target_file, walk_ply, Package, Spec,
 };
 use super::{
     io_error, known_at, located, os_error, pkg_error, planned_checks, publishes, runtime_js,
@@ -125,12 +125,8 @@ impl Session {
     }
 
     /// `plylang compile` writes one page. `ply.entry` names its module.
-    /// A `main` of scheme `( -- Unit )` is the root and the script calls it.
-    /// A module with no `main` and at least one place roots the script at
-    /// those places and does not call `main`. Anything else is PL0129.
-    /// A `main` of another scheme stays PL0115 from the module check.
-    /// The bool is whether the script calls `main`.
-    pub(super) fn prepare_page(&self) -> Result<bool, BuildError> {
+    /// The entry module must contain top-level executable code; otherwise PL0129.
+    pub(super) fn prepare_page(&self) -> Result<(), BuildError> {
         let Some(name) = &self.package.entry else {
             let path = self.package.root.join("package.json");
             let text = fs::read_to_string(&path).unwrap_or_default();
@@ -138,11 +134,8 @@ impl Session {
         };
         let id = *self.by_module.get(name).expect("entry module");
         let module = &self.units[id].module;
-        if entry_def(module).is_some() {
-            return Ok(true);
-        }
-        if has_place(module) {
-            return Ok(false);
+        if has_top_level_code(module) {
+            return Ok(());
         }
         Err(self.fail(id, Span::new(0, 0), Error::BrowserEntry))
     }
@@ -1062,6 +1055,18 @@ impl Session {
         if self.units[id].kind == Kind::External {
             return Ok(());
         }
+        // Attach inferred types for exported top-level variables with omitted annotations
+        // so downstream intra-package modules see their types when importing this unit.
+        for (name, ty_str) in &checked.var_types {
+            let snippet = format!("language {}\n.{name} ( {ty_str} ) :\n", crate::LANGUAGE_VERSION);
+            if let Ok(parsed_var) = parse(&snippet, ParseMode::Interface) {
+                for item in parsed_var.items {
+                    if matches!(item, Item::Var(_)) {
+                        self.units[id].module.items.push(item);
+                    }
+                }
+            }
+        }
         let module = self.units[id].module.clone();
         self.check_foreign(id, &checked.foreign_arity)?;
         let module_path = self.units[id].module_path.clone().expect("local module");
@@ -1082,12 +1087,7 @@ impl Session {
         let header = self.js_header(id, &header_at, &anf);
         let body = anf.javascript();
         let js = combine(&header, &body);
-        let js = match entry_def(&module) {
-            Some(def) if accepts_entry(def) => with_entry_guard(js),
-            Some(def) => return Err(self.fail(id, def.name_span, Error::EntryWord)),
-            None => js,
-        };
-        let iface = interface_text(&module);
+        let iface = interface_text(&module, &checked.var_types, &checked.synth_sigs);
         let is_entry = self.package.entry.as_deref() == Some(module_path.as_str());
         let write_js = runtime_js(&module, &js, is_entry);
         let write_iface = publishes(&module);
@@ -1319,7 +1319,16 @@ fn bound_kind(module: &Module, name: &str) -> BoundKind {
                 return BoundKind::Value;
             }
             Item::Def(def) if def.name == name => return BoundKind::Value,
-            Item::Place(place) if place.name == name => return BoundKind::Value,
+            Item::Var(var) if var.name == name => return BoundKind::Value,
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::VarDecl { name: v, .. } if v == name => return BoundKind::Value,
+                        TermNode::LocalDef(def) if def.name == name => return BoundKind::Value,
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1350,7 +1359,7 @@ pub(super) fn export_name_set(module: &Module) -> HashSet<String> {
     published_names(module).into_iter().collect()
 }
 
-/// Words, place writes, and place frames outside `?`. Patterns are not walked.
+/// Words and variable writes outside `?`. Patterns are not walked.
 pub(super) fn runtime_words(module: &Module) -> HashSet<String> {
     let mut names = HashSet::new();
     for item in &module.items {
@@ -1361,11 +1370,23 @@ pub(super) fn runtime_words(module: &Module) -> HashSet<String> {
                     collect_runtime(&clause.body, &mut names);
                 }
             }
-            Item::Place(place) => collect_runtime(&place.body, &mut names),
+            Item::Exec(terms) => collect_runtime(terms, &mut names),
+            Item::Instance(instance) => {
+                for method in &instance.methods {
+                    match &method.body {
+                        MethodImpl::Word(word) => {
+                            names.insert(word.clone());
+                        }
+                        MethodImpl::Quote(term) => {
+                            collect_runtime(std::slice::from_ref(term), &mut names);
+                        }
+                    }
+                }
+            }
             Item::Data(_)
             | Item::Synonym(_)
             | Item::Class(_)
-            | Item::Instance(_)
+            | Item::Var(_)
             | Item::Probe(_) => {}
         }
     }
@@ -1375,15 +1396,28 @@ pub(super) fn runtime_words(module: &Module) -> HashSet<String> {
 fn collect_runtime(terms: &[Term], names: &mut HashSet<String>) {
     for term in terms {
         match &term.node {
-            TermNode::Word(name) | TermNode::PlaceSet(name) | TermNode::PlaceBind(name) => {
+            TermNode::Word(name) | TermNode::VarSet { name, .. } => {
                 names.insert(name.clone());
             }
             TermNode::Quote(body) | TermNode::Array(body) => collect_runtime(body, names),
+            TermNode::Match(clauses) => {
+                for clause in clauses {
+                    collect_runtime(&clause.body, names);
+                }
+            }
+            TermNode::LocalDef(def) => {
+                collect_runtime(&def.body, names);
+                for clause in &def.clauses {
+                    collect_runtime(&clause.body, names);
+                }
+            }
             TermNode::Lit(_)
             | TermNode::Field(_)
             | TermNode::Unpack(_)
             | TermNode::FieldSet(_)
-            | TermNode::Bind(_) => {}
+            | TermNode::VarDecl { .. }
+            | TermNode::LocalData(_)
+            | TermNode::LocalSynonym(_) => {}
         }
     }
 }

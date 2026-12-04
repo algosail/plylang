@@ -7,14 +7,14 @@
 use std::path::Path;
 
 use plylang::ast::{
-    method_doc, method_line, scheme_string, type_string, Ctor, Data, Def, Item, Module, Place,
-    Probe, Scheme, Stack, StackEffect, StackTail, Synonym, Type,
+    method_doc, method_line, scheme_string, type_string, Ctor, Data, Def, Item, Module, Probe,
+    Scheme, Stack, StackEffect, StackTail, Synonym, TermNode, Type, Var,
 };
 use plylang::load_surface;
 use plylang::builtin;
 use plylang::StackAt;
 use plylang::lexer::tokenize;
-use plylang::{is_upper, parse};
+use plylang::{is_upper, parse_recovering};
 use plylang::mode_from_path;
 use plylang::span::Span;
 use plylang::surface::{self, Found};
@@ -43,21 +43,28 @@ pub fn hover_with_sites(
     let offset = offset_at(source, line, character);
     let tokens = tokenize(source).ok()?;
     let path_text = path.to_string_lossy();
-    let module = parse(source, mode_from_path(&path_text)).ok()?;
+    let (Some(module), _) = parse_recovering(source, mode_from_path(&path_text)) else {
+        return None;
+    };
     if let Some(token) = token_at(&tokens, offset) {
         let contents = match &token.kind {
             TokenKind::Ident(name) => {
                 let (full, span) = qualified_span(&tokens, token, name);
                 word_hover(path, &module, &full, span, &sites)
             }
+            TokenKind::Sym(name) => {
+                let span = sites
+                    .iter()
+                    .find(|site| site.span.start == token.span.start)
+                    .map(|site| site.span)
+                    .unwrap_or(token.span);
+                word_hover(path, &module, name, span, &sites)
+            }
             TokenKind::Field(name) if is_upper(name) => {
                 let (full, span) = qualified_span(&tokens, token, name);
                 word_hover(path, &module, &full, span, &sites)
             }
-            TokenKind::Field(_)
-            | TokenKind::FieldSet(_)
-            | TokenKind::PlaceSet(_)
-            | TokenKind::PlaceBind(_) => sites
+            TokenKind::Field(_) | TokenKind::FieldSet(_) => sites
                 .iter()
                 .find(|site| site.span == token.span)
                 .map(context_only),
@@ -119,9 +126,10 @@ fn fence(text: &str) -> String {
 }
 
 fn context_only(site: &StackAt) -> String {
-    match &site.here {
-        Some(here) => blocks(&[here.clone()]),
-        None => blocks(&[site.before.clone()]),
+    match (&site.here, &site.after) {
+        (Some(here), _) => blocks(&[here.clone()]),
+        (None, Some(after)) => blocks(&[format!("{}\n{after}", site.before)]),
+        (None, None) => blocks(&[site.before.clone()]),
     }
 }
 
@@ -140,33 +148,33 @@ fn declared_line(path: &Path, module: &Module, name: &str) -> Option<Declared> {
         .or_else(|| imported_scheme(path, module, name))
         .or_else(|| {
             builtin::word(name).map(|word| Declared {
-                line: format!(": {name} ( {} )", word.scheme),
+                line: format!(".{name} ( {} ) ::", word.scheme),
                 doc: word.doc.to_string(),
             })
         })
 }
 
 fn gap_hover(source: &str, module: &Module, offset: u32, sites: &[StackAt]) -> Option<String> {
-    if let Some(place) = module.items.iter().find_map(|item| match item {
-        Item::Place(place)
-            if !place.body.is_empty() && place.span.start <= offset && offset <= place.span.end =>
-        {
-            Some(place)
+    if let Some(terms) = module.items.iter().find_map(|item| match item {
+        Item::Exec(terms) if !terms.is_empty() => {
+            let start = terms.first()?.span.start;
+            let end = terms.last()?.span.end;
+            (start <= offset && offset <= end).then_some(terms)
         }
         _ => None,
     }) {
-        let first = place.body.first()?.span;
-        let last = place.body.last()?.span;
+        let first = terms.first()?.span;
+        let last = terms.last()?.span;
         let window_start = line_start(source, first.start);
         let window_end = line_end(source, last.end.saturating_sub(1));
         if offset < window_start || offset > window_end {
             return None;
         }
-        let place_sites: Vec<&StackAt> = sites
+        let exec_sites: Vec<&StackAt> = sites
             .iter()
-            .filter(|site| place.span.start <= site.span.start && site.span.end <= place.span.end)
+            .filter(|site| first.start <= site.span.start && site.span.end <= last.end)
             .collect();
-        let text = stack_at_gap(&place_sites, offset)?;
+        let text = stack_at_gap(&exec_sites, offset)?;
         return Some(blocks(&[text]));
     }
     if let Some(def) = module.items.iter().find_map(|item| match item {
@@ -301,30 +309,47 @@ fn line_end(source: &str, offset: u32) -> u32 {
 
 fn local_scheme(module: &Module, name: &str) -> Option<Declared> {
     for item in &module.items {
-        if let Item::Def(def) = item {
-            if def.name == name {
-                return Some(declared_def(def));
+        match item {
+            Item::Def(def) if def.name == name => return Some(declared_def(def)),
+            Item::Var(var) if var.name == name => return Some(declared_var(var)),
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def) if def.name == name => {
+                            return Some(declared_def(def));
+                        }
+                        TermNode::VarDecl {
+                            name: vname,
+                            ty: Some(ty),
+                            doc,
+                            ..
+                        } if vname == name => {
+                            return Some(Declared {
+                                line: format!(".{vname} ( {} ) :", type_string(ty)),
+                                doc: doc.clone(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
-        }
-        if let Item::Place(place) = item {
-            if place.name == name {
-                return Some(declared_place(place));
-            }
+            _ => {}
         }
     }
     synonym_or_ctor(module, name)
 }
 
-fn declared_place(place: &Place) -> Declared {
+fn declared_var(var: &Var) -> Declared {
     Declared {
-        line: format!(": {} ( -- {} )", place.name, type_string(&place.ty)),
-        doc: place.doc.clone(),
+        line: format!(".{} ( {} ) :", var.name, type_string(&var.ty)),
+        doc: var.doc.clone(),
     }
 }
 
 fn declared_def(def: &Def) -> Declared {
+    let rune = if def.vis.is_foreign() { "**" } else { "::" };
     Declared {
-        line: format!(": {} ( {} )", def.name, scheme_string(&def.scheme)),
+        line: format!(".{} ( {} ) {rune}", def.name, scheme_string(&def.scheme)),
         doc: def.doc.clone(),
     }
 }
@@ -351,7 +376,7 @@ fn imported_scheme(path: &Path, module: &Module, name: &str) -> Option<Declared>
 fn declared_found(found: &Found, name: &str) -> Option<Declared> {
     match found {
         Found::Def(def) if def.name == name => Some(declared_def(def)),
-        Found::Place(place) if place.name == name => Some(declared_place(place)),
+        Found::Var(var) if var.name == name => Some(declared_var(var)),
         Found::Data(data) => {
             for ctor in &data.ctors {
                 if ctor.name == name {
@@ -371,7 +396,7 @@ fn declared_found(found: &Found, name: &str) -> Option<Declared> {
         }
         Found::Synonym(synonym) if synonym.name == name => Some(declared_synonym(synonym)),
         Found::Class(class) if class.name == name => Some(Declared {
-            line: format!("& {} {}", class.name, class.params.join(" ")),
+            line: class_head_line(class),
             doc: class.doc.clone(),
         }),
         Found::Class(class) => {
@@ -384,7 +409,7 @@ fn declared_found(found: &Found, name: &str) -> Option<Declared> {
                     doc: method_doc(class, method).to_string(),
                 })
         }
-        Found::Def(_) | Found::Synonym(_) | Found::Place(_) => None,
+        Found::Def(_) | Found::Synonym(_) | Found::Var(_) => None,
     }
 }
 
@@ -422,12 +447,11 @@ fn synonym_or_ctor(module: &Module, name: &str) -> Option<Declared> {
 }
 
 fn foreign_type_line(data: &Data) -> String {
-    let mut out = format!("; foreign {}", data.name);
-    for param in &data.params {
-        out.push(' ');
-        out.push_str(param);
+    if data.params.is_empty() {
+        format!(".{} () *", data.name)
+    } else {
+        format!(".{} ( {}. ) *", data.name, data.params.join(" "))
     }
-    out
 }
 
 fn declared_synonym(synonym: &Synonym) -> Declared {
@@ -438,14 +462,24 @@ fn declared_synonym(synonym: &Synonym) -> Declared {
 }
 
 fn synonym_line(synonym: &Synonym) -> String {
-    let mut out = format!("- {}", synonym.name);
-    for param in &synonym.params {
-        out.push(' ');
-        out.push_str(param);
+    if synonym.params.is_empty() {
+        format!(".{} ( {} ) -", synonym.name, type_string(&synonym.rhs))
+    } else {
+        format!(
+            ".{} ( {}. {} ) -",
+            synonym.name,
+            synonym.params.join(" "),
+            type_string(&synonym.rhs)
+        )
     }
-    out.push(' ');
-    out.push_str(&type_string(&synonym.rhs));
-    out
+}
+
+fn class_head_line(class: &plylang::ast::Class) -> String {
+    if class.params.is_empty() {
+        format!(".{} () &", class.name)
+    } else {
+        format!(".{} ( {}. ) &", class.name, class.params.join(" "))
+    }
 }
 
 fn class_scheme(module: &Module, name: &str) -> Option<Declared> {
@@ -453,7 +487,7 @@ fn class_scheme(module: &Module, name: &str) -> Option<Declared> {
         if let Item::Class(class) = item {
             if class.name == name {
                 return Some(Declared {
-                    line: format!("& {} {}", class.name, class.params.join(" ")),
+                    line: class_head_line(class),
                     doc: class.doc.clone(),
                 });
             }
@@ -535,7 +569,7 @@ fn token_at(tokens: &[Token], offset: u32) -> Option<&Token> {
     tokens.iter().find(|token| {
         matches!(
             token.kind,
-            TokenKind::Ident(_) | TokenKind::Field(_) | TokenKind::FieldSet(_)
+            TokenKind::Ident(_) | TokenKind::Sym(_) | TokenKind::Field(_) | TokenKind::FieldSet(_)
         ) && token.span.start <= offset
             && offset < token.span.end
     })
@@ -550,74 +584,74 @@ mod tests {
 
     #[test]
     fn hovers_a_class_method_with_its_constraint() {
-        let source = "& Eq a\n  eq ( a a -- Bool )\n\n: eqInt ( Int Int -- Bool )\n  drop drop true\n\n# Eq Int\n  eq = eqInt\n\n: use ( Int Int -- Bool )\n  eq\n";
-        let declared = hover(source, Path::new("M.ply"), 1, 2).unwrap();
-        assert_eq!(declared.contents, "```ply\neq ( Eq a => a a -- Bool )\n```");
-        let use_at = at_offset(source, source.rfind("\n  eq").unwrap() + 3);
+        let source = ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
+        let declared = hover(source, Path::new("M.ply"), 0, source.find(".eq (").unwrap() as u32).unwrap();
+        assert_eq!(declared.contents, "```ply\n.eq ( Eq a => a a -- Bool )\n```");
+        let use_at = at_offset(source, source.rfind("eq ]").unwrap());
         let used = hover(source, Path::new("M.ply"), use_at.0, use_at.1).unwrap();
         assert_eq!(
             used.contents,
-            "```ply\neq ( Eq a => a a -- Bool )\n```\n\n```ply\nInt Int\nBool\n```"
+            "```ply\n.eq ( Eq a => a a -- Bool )\n```\n\n```ply\nInt Int\nBool\n```"
         );
     }
 
     #[test]
     fn hovers_a_class_doc_on_the_name_and_the_method() {
-        let source = ".. Equality.\n& Eq a\n  eq ( a a -- Bool )\n\n: eqInt ( Int Int -- Bool )\n  drop drop true\n\n# Eq Int\n  eq = eqInt\n\n: use ( Int Int -- Bool )\n  eq\n";
-        let class_at = at(source, "Eq a");
+        let source = "// Equality.\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
+        let class_at = at(source, ".Eq (");
         let class = hover(source, Path::new("M.ply"), class_at.0, class_at.1).unwrap();
-        assert_eq!(class.contents, "```ply\n& Eq a\n```\n\nEquality.");
-        let method_at = at(source, "eq (");
+        assert_eq!(class.contents, "```ply\n.Eq ( a. ) &\n```\n\nEquality.");
+        let method_at = at(source, ".eq (");
         let method = hover(source, Path::new("M.ply"), method_at.0, method_at.1).unwrap();
         assert_eq!(
             method.contents,
-            "```ply\neq ( Eq a => a a -- Bool )\n```\n\nEquality."
+            "```ply\n.eq ( Eq a => a a -- Bool )\n```\n\nEquality."
         );
-        let use_at = at_offset(source, source.rfind("\n  eq").unwrap() + 3);
+        let use_at = at_offset(source, source.rfind("eq ]").unwrap());
         let used = hover(source, Path::new("M.ply"), use_at.0, use_at.1).unwrap();
         assert_eq!(
             used.contents,
-            "```ply\neq ( Eq a => a a -- Bool )\n```\n\nEquality.\n\n```ply\nInt Int\nBool\n```"
+            "```ply\n.eq ( Eq a => a a -- Bool )\n```\n\nEquality.\n\n```ply\nInt Int\nBool\n```"
         );
     }
 
     #[test]
     fn hovers_a_method_doc_instead_of_the_class_text() {
-        let source = ".. Equality.\n& Eq a\n  .. Two values are the same.\n  ..\n  .. The top two.\n  eq ( a a -- Bool )\n  differ ( a a -- Bool )\n\n: eqInt ( Int Int -- Bool )\n  drop drop true\n\n: differInt ( Int Int -- Bool )\n  drop drop false\n\n# Eq Int\n  eq = eqInt\n  differ = differInt\n\n: use ( Int Int -- Bool )\n  eq\n";
-        let eq_at = at(source, "eq (");
+        let source = "// Equality.\n.Eq (\n  a.\n  // Two values are the same.\n  //\n  // The top two.\n  .eq ( a a -- Bool )\n  .differ ( a a -- Bool )\n) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n.differInt ( Int Int -- Bool ) [ drop drop false ] ::\n\n( Eq Int ) [ .eq eqInt .differ differInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
+        let eq_at = at(source, ".eq (");
         let eq = hover(source, Path::new("M.ply"), eq_at.0, eq_at.1).unwrap();
         assert_eq!(
             eq.contents,
-            "```ply\neq ( Eq a => a a -- Bool )\n```\n\nTwo values are the same.\n\nThe top two."
+            "```ply\n.eq ( Eq a => a a -- Bool )\n```\n\nTwo values are the same.\n\nThe top two."
         );
-        let differ_at = at(source, "differ");
+        let differ_at = at(source, ".differ (");
         let differ = hover(source, Path::new("M.ply"), differ_at.0, differ_at.1).unwrap();
         assert_eq!(
             differ.contents,
-            "```ply\ndiffer ( Eq a => a a -- Bool )\n```\n\nEquality."
+            "```ply\n.differ ( Eq a => a a -- Bool )\n```\n\nEquality."
         );
-        let class_at = at(source, "Eq a");
+        let class_at = at(source, ".Eq (");
         let class = hover(source, Path::new("M.ply"), class_at.0, class_at.1).unwrap();
-        assert_eq!(class.contents, "```ply\n& Eq a\n```\n\nEquality.");
-        let use_at = at_offset(source, source.rfind("\n  eq").unwrap() + 3);
+        assert_eq!(class.contents, "```ply\n.Eq ( a. ) &\n```\n\nEquality.");
+        let use_at = at_offset(source, source.rfind("eq ]").unwrap());
         let used = hover(source, Path::new("M.ply"), use_at.0, use_at.1).unwrap();
         assert_eq!(
             used.contents,
-            "```ply\neq ( Eq a => a a -- Bool )\n```\n\nTwo values are the same.\n\nThe top two.\n\n```ply\nInt Int\nBool\n```"
+            "```ply\n.eq ( Eq a => a a -- Bool )\n```\n\nTwo values are the same.\n\nThe top two.\n\n```ply\nInt Int\nBool\n```"
         );
     }
 
     #[test]
     fn hovers_a_type_synonym() {
-        let source = "; Person = Person name : Str, age : Num\n.. A person.\n- Human Person\n\n: older ( Human -- Human )\n  37 >>age\n";
+        let source = ".Person ( Person .name Str .age Num ) ;\n// A person.\n.Human ( Person ) -\n\n.older ( Human -- Human ) [ 37 >>age ] ::\n";
         let at = at(source, "Human --");
         let hovered = hover(source, Path::new("M.ply"), at.0, at.1).unwrap();
-        assert_eq!(hovered.contents, "```ply\n- Human Person\n```\n\nA person.");
+        assert_eq!(hovered.contents, "```ply\n.Human ( Person ) -\n```\n\nA person.");
     }
 
     #[test]
     fn hovers_a_constructor_from_its_data_declaration() {
-        let source = "; Maybe a = Nothing | Just a\n";
+        let source = ".Maybe ( a. Nothing | Just a ) ;\n";
         let line = source.lines().next().unwrap();
         let nothing = hover(
             source,
@@ -639,44 +673,48 @@ mod tests {
 
     #[test]
     fn hovers_the_instantiated_effect_and_the_stack_before_the_word() {
-        let source = ": double ( Int -- Int )\n  dup drop\n";
+        let source = ".double ( Int -- Int ) [\n  dup drop\n] ::\n";
         let dup = at(source, "dup");
         let hovered = hover(source, Path::new("M.ply"), dup.0, dup.1).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: dup ( ..s a -- ..s a a )\n```\n\nCopies the top value. On `x y` the result is `x y y`.\n\n```ply\nInt\nInt Int\n```"
+            "```ply\n.dup ( ..s a -- ..s a a ) ::\n```\n\nCopies the top value. On `x y` the result is `x y y`.\n\n```ply\nInt\nInt Int\n```"
         );
         let drop = at(source, "drop");
         let hovered = hover(source, Path::new("M.ply"), drop.0, drop.1).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: drop ( ..s a -- ..s )\n```\n\nDrops the top value. On `x y` the result is `x`.\n\n```ply\nInt Int\nInt\n```"
+            "```ply\n.drop ( ..s a -- ..s ) ::\n```\n\nDrops the top value. On `x y` the result is `x`.\n\n```ply\nInt Int\nInt\n```"
         );
-        let name = at(source, "double");
+        let name = at(source, ".double");
         let hovered = hover(source, Path::new("M.ply"), name.0, name.1).unwrap();
-        assert_eq!(hovered.contents, "```ply\n: double ( Int -- Int )\n```");
+        assert_eq!(hovered.contents, "```ply\n.double ( Int -- Int ) ::\n```");
     }
 
     #[test]
     fn checks_words_below_a_failed_word() {
         let source = "\
-: broken ( Int -- Int )
+.broken ( Int -- Int ) [
   dup
+] ::
 
-: later ( Int -- Int )
+.later ( Int -- Int ) [
   dup drop
+] ::
 
-: uses ( Int -- Int )
+.uses ( Int -- Int ) [
   broken
+] ::
 
-: also ( Int -- Int )
+.also ( Int -- Int ) [
   swap
+] ::
 
-? \"kept\" <
+\"kept\" <
   1n
 > [
   1n
-]
+] ?
 ";
         let notes = buffer_notes(Path::new("M.ply"), source);
         let messages: Vec<&str> = notes
@@ -711,29 +749,29 @@ mod tests {
 
     #[test]
     fn shows_the_doc_between_the_declared_scheme_and_this_use() {
-        let source = ".. Copy the top value.\n.. It becomes the new top.\n: double ( Int -- Int )\n  dup drop\n\n: use ( Int -- Int )\n  double\n";
-        let name = at(source, "double");
+        let source = "// Copy the top value.\n// It becomes the new top.\n.double ( Int -- Int ) [ dup drop ] ::\n\n.use ( Int -- Int ) [ double ] ::\n";
+        let name = at(source, ".double");
         let hovered = hover(source, Path::new("M.ply"), name.0, name.1).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: double ( Int -- Int )\n```\n\nCopy the top value.\nIt becomes the new top."
+            "```ply\n.double ( Int -- Int ) ::\n```\n\nCopy the top value.\nIt becomes the new top."
         );
         let call = source.rfind("double").unwrap();
         let (line, character) = at_offset(source, call);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: double ( Int -- Int )\n```\n\nCopy the top value.\nIt becomes the new top.\n\n```ply\nInt\nInt\n```"
+            "```ply\n.double ( Int -- Int ) ::\n```\n\nCopy the top value.\nIt becomes the new top.\n\n```ply\nInt\nInt\n```"
         );
-        let plain = ". not the doc\n: id ( Int -- Int )\n  dup drop\n";
-        let id = at(plain, "id");
+        let plain = "/ not the doc\n.id ( Int -- Int ) [ dup drop ] ::\n";
+        let id = at(plain, ".id");
         let hovered = hover(plain, Path::new("M.ply"), id.0, id.1).unwrap();
-        assert_eq!(hovered.contents, "```ply\n: id ( Int -- Int )\n```");
-        let detached = ".. gone\n\n: id ( Int -- Int )\n  dup drop\n";
-        let id = at(detached, "id");
+        assert_eq!(hovered.contents, "```ply\n.id ( Int -- Int ) ::\n```");
+        let detached = "// gone\n\n.id ( Int -- Int ) [ dup drop ] ::\n";
+        let id = at(detached, ".id");
         let hovered = hover(detached, Path::new("M.ply"), id.0, id.1).unwrap();
-        assert_eq!(hovered.contents, "```ply\n: id ( Int -- Int )\n```");
-        let data = ".. A value that may be missing.\n; Maybe a = Nothing | Just a\n";
+        assert_eq!(hovered.contents, "```ply\n.id ( Int -- Int ) ::\n```");
+        let data = "// A value that may be missing.\n.Maybe ( a. Nothing | Just a ) ;\n";
         let nothing = at(data, "Nothing");
         let hovered = hover(data, Path::new("M.ply"), nothing.0, nothing.1).unwrap();
         assert_eq!(
@@ -745,82 +783,104 @@ mod tests {
     #[test]
     fn hovers_a_foreign_type() {
         let source =
-            ".. A listener list.\n; foreign Hub a\n\n: keep ( (Hub a) -- (Hub a) )\n  hub -> hub\n";
-        let declared = at(source, "Hub a");
+            "// A listener list.\n.Hub ( a. ) *\n\n.keep ( (Hub a) -- (Hub a) ) [ .hub : hub ] ::\n";
+        let declared = at(source, ".Hub");
         let hovered = hover(source, Path::new("M.ply"), declared.0, declared.1).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n; foreign Hub a\n```\n\nA listener list."
+            "```ply\n.Hub ( a. ) *\n```\n\nA listener list."
         );
         let used = source.rfind("Hub").unwrap();
         let (line, character) = at_offset(source, used);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n; foreign Hub a\n```\n\nA listener list."
+            "```ply\n.Hub ( a. ) *\n```\n\nA listener list."
         );
     }
 
     #[test]
     fn hovers_a_foreign_word() {
-        let source = ": foreign read ( -- Str )\n\n: line ( -- Str )\n  read\n";
+        let source = ".read ( -- Str ) **\n\n.line ( -- Str ) [ read ] ::\n";
         let read = source.rfind("read").unwrap();
         let (line_no, character) = at_offset(source, read);
         let hovered = hover(source, Path::new("M.ply"), line_no, character).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: read ( -- Str )\n```\n\n```ply\n.\nStr\n```"
+            "```ply\n.read ( -- Str ) **\n```\n\n```ply\n.\nStr\n```"
         );
     }
 
     #[test]
     fn hovers_the_stack_inside_a_clause() {
-        let source = ": fact ( Int -- Int )\n  0n -> 1n\n  n -> n dup drop\n";
-        let between = at(source, "n dup");
+        let source = ".fact ( Int -- Int ) [\n  0n -> drop 1n,\n  _ -> dup drop\n] ::\n";
+        let before = at(source, "dup drop");
+        let entry = hover(source, Path::new("M.ply"), before.0, before.1 - 1).unwrap();
+        assert_eq!(entry.contents, "```ply\nInt\n```");
         let gap = hover(
             source,
             Path::new("M.ply"),
-            between.0,
-            between.1 + "n".len() as u32,
+            before.0,
+            before.1 + "dup".len() as u32,
         )
         .unwrap();
-        assert_eq!(gap.contents, "```ply\nInt\n```");
+        assert_eq!(gap.contents, "```ply\nInt Int\n```");
     }
 
     #[test]
     fn hovers_a_pattern_name_as_its_type() {
-        let source = "; Maybe a = Nothing | Just a\n\n: fact ( Int -- Int )\n  n -> n dup drop\n\n: from ( (Maybe Int) -- Int )\n  (Just x) -> x\n  (Nothing ..) -> 0n\n\n: choose ( Int Str -- Str )\n  n text -> text\n";
-        let pattern = source.find("n ->").unwrap();
-        let (line, character) = at_offset(source, pattern);
+        let source = ".Maybe ( a. Nothing | Just a ) ;\n\n.fact ( Int -- Int ) [ .n : n dup drop ] ::\n\n.from ( (Maybe Int) -- Int ) [ Just -> Just>> .x : x, Nothing -> drop 0n ] ::\n\n.choose ( Int Str -- Str ) [ .text : .n : text ] ::\n";
+        let decl = source.find(".n : n").unwrap();
+        let (line, character) = at_offset(source, decl);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
-        assert_eq!(hovered.contents, "```ply\nInt\n```");
+        assert_eq!(hovered.contents, "```ply\nInt\n.\n```");
+        let used = decl + ".n : ".len();
+        let (line, character) = at_offset(source, used);
+        let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert_eq!(hovered.contents, "```ply\n.\nInt\n```");
 
-        let inside = source.find("(Just x)").unwrap() + "(Just ".len();
+        let unpack = source.find("Just>>").unwrap();
+        let (line, character) = at_offset(source, unpack);
+        let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert_eq!(
+            hovered.contents,
+            "```ply\nJust : a -- (Maybe a)\n```\n\n```ply\n(Maybe Int)\nInt\n```"
+        );
+        let inside = source.find(".x : x").unwrap();
         let (line, character) = at_offset(source, inside);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
-        assert_eq!(hovered.contents, "```ply\nInt\n```");
-
-        let deep = source.find("n text").unwrap();
-        let (line, character) = at_offset(source, deep);
+        assert_eq!(hovered.contents, "```ply\nInt\n.\n```");
+        let inside_use = inside + ".x : ".len();
+        let (line, character) = at_offset(source, inside_use);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
-        assert_eq!(hovered.contents, "```ply\nInt\n```");
-        let top = deep + "n ".len();
+        assert_eq!(hovered.contents, "```ply\n.\nInt\n```");
+
+        let top = source.find(".text :").unwrap();
         let (line, character) = at_offset(source, top);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
-        assert_eq!(hovered.contents, "```ply\nStr\n```");
+        assert_eq!(hovered.contents, "```ply\nInt Str\nInt\n```");
+        let deep = top + ".text : ".len();
+        let (line, character) = at_offset(source, deep);
+        let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert_eq!(hovered.contents, "```ply\nInt\n.\n```");
+        let text_use = deep + ".n : ".len();
+        let (line, character) = at_offset(source, text_use);
+        let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert_eq!(hovered.contents, "```ply\n.\nStr\n```");
     }
 
     #[test]
     fn hovers_the_stack_in_a_check() {
         let source = "\
-: hold ( Int -- Int )
+.hold ( Int -- Int ) [
   dup drop
+] ::
 
-? \"one\" <
+\"one\" <
   2n
 > [
   1n hold
-]
+] ?
 ";
         let picture = source.find("\n  2n").unwrap();
         assert_eq!(gap_at(source, picture + 1), "```ply\n.\n```");
@@ -839,26 +899,26 @@ mod tests {
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: hold ( Int -- Int )\n```\n\n```ply\n. Int\n. Int\n```"
+            "```ply\n.hold ( Int -- Int ) ::\n```\n\n```ply\n. Int\n. Int\n```"
         );
 
         let nested = "\
-? \"called\" <
+\"called\" <
   1n
 > [
   1n [ dup drop ] call
-]
+] ?
 ";
         let dup = nested.rfind("dup").unwrap();
         let (line, character) = at_offset(nested, dup);
         let hovered = hover(nested, Path::new("M.ply"), line, character).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: dup ( ..s a -- ..s a a )\n```\n\nCopies the top value. On `x y` the result is `x y y`.\n\n```ply\n. Int\n. Int Int\n```"
+            "```ply\n.dup ( ..s a -- ..s a a ) ::\n```\n\nCopies the top value. On `x y` the result is `x y y`.\n\n```ply\n. Int\n. Int Int\n```"
         );
         assert_eq!(gap_at(nested, dup + "dup".len()), "```ply\n. Int Int\n```");
 
-        let empty = "? \"empty\" <> [\n]\n";
+        let empty = "\"empty\" <> [\n] ?\n";
         assert_eq!(gap_at(empty, empty.find("<>").unwrap()), "```ply\n.\n```");
         assert_eq!(
             gap_at(empty, empty.find("[\n").unwrap() + 1),
@@ -866,11 +926,11 @@ mod tests {
         );
 
         let array = "\
-? \"rows\" <
+\"rows\" <
   < 1n 2n >
 > [
   < 1n 2n >
-]
+] ?
 ";
         let inside = array.find("1n 2n").unwrap() + "1n".len();
         assert_eq!(gap_at(array, inside), "```ply\n. Int\n```");
@@ -882,7 +942,7 @@ mod tests {
 
     #[test]
     fn hovers_the_stack_in_the_gap() {
-        let source = ": double ( Int -- Int )\n  dup drop\n";
+        let source = ".double ( Int -- Int ) [\n  dup drop\n] ::\n";
         let between = at(source, "dup drop");
         let gap = hover(
             source,
@@ -899,35 +959,38 @@ mod tests {
 
     #[test]
     fn a_quotation_under_if_shows_the_solved_stack() {
-        let source = ": fact ( Int -- Int )\n  true [ drop 1n ] [ dup drop ] if\n";
+        let source = ".fact ( Int -- Int ) [\n  true [ drop 1n ] [ dup drop ] if\n] ::\n";
         let dup = source.rfind("dup").unwrap();
         let (line, character) = at_offset(source, dup);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: dup ( ..s a -- ..s a a )\n```\n\nCopies the top value. On `x y` the result is `x y y`.\n\n```ply\nInt\nInt Int\n```"
+            "```ply\n.dup ( ..s a -- ..s a a ) ::\n```\n\nCopies the top value. On `x y` the result is `x y y`.\n\n```ply\nInt\nInt Int\n```"
         );
         let drop = at(source, "drop");
         let hovered = hover(source, Path::new("M.ply"), drop.0, drop.1).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: drop ( ..s a -- ..s )\n```\n\nDrops the top value. On `x y` the result is `x`.\n\n```ply\nInt\n.\n```"
+            "```ply\n.drop ( ..s a -- ..s ) ::\n```\n\nDrops the top value. On `x y` the result is `x`.\n\n```ply\nInt\n.\n```"
         );
     }
 
     #[test]
     fn hides_an_open_tail_in_the_stack_note() {
         let source = "\
-; Box a = Box done : ( ..s -- ..s a ), run : Num
+.Box ( a. Box .done ( ..s -- ..s a ) .run Num ) ;
 
-: see ( a. (Box a) -- ( -- a ) )
+.see ( a. (Box a) -- ( -- a ) ) [
   done>>
+] ::
 
-: kept ( ..s a -- ..s a )
+.kept ( ..s a -- ..s a ) [
   dup drop
+] ::
 
-: pass ( a b. (a -- b) -- (a -- b) )
+.pass ( a b. (a -- b) -- (a -- b) ) [
   dup drop
+] ::
 ";
         let done = source.find("done>>").unwrap() + "done>>".len();
         let (line, character) = at_offset(source, done);
@@ -947,7 +1010,7 @@ mod tests {
 
     #[test]
     fn keeps_a_nested_quotation_arrow_on_one_line() {
-        let source = ": around ( Int (Int -- Int) -- (Int -- Int) Int )\n  swap\n";
+        let source = ".around ( Int (Int -- Int) -- (Int -- Int) Int ) [\n  swap\n] ::\n";
         let swap = at(source, "swap");
         let hovered = hover(source, Path::new("M.ply"), swap.0, swap.1).unwrap();
         let inferred = hovered
@@ -968,57 +1031,68 @@ mod tests {
     #[test]
     fn hovers_a_synonym_by_name_on_the_stack() {
         let source = "\
-; Person = Person name : Str, age : Num
-- Human Person
+.Person ( Person .name Str .age Num ) ;
+.Human ( Person ) -
 
-: older ( Human -- Human )
+.older ( Human -- Human ) [
   37 >>age
+] ::
 
-: usePerson ( Human -- Human )
+.usePerson ( Human -- Human ) [
   older
+] ::
 
-; Inner = Inner n : Num, tag : Num
-- Wrapped Inner
+.Inner ( Inner .n Num .tag Num ) ;
+.Wrapped ( Inner ) -
 
-; Outer = Outer inner : Wrapped, name : Str
+.Outer ( Outer .inner Wrapped .name Str ) ;
 
-: outer ( Outer -- Outer )
+.outer ( Outer -- Outer ) [
   dup drop
+] ::
 
-: useOuter ( Outer -- Outer )
+.useOuter ( Outer -- Outer ) [
   outer
+] ::
 
-; Pair a b = Pair left : a, right : b
+.Pair ( a b. Pair .left a .right b ) ;
 
-: pair ( (Pair Int Str) -- (Pair Int Str) )
+.pair ( (Pair Int Str) -- (Pair Int Str) ) [
   dup drop
+] ::
 
-- Age Int
+.Age ( Int ) -
 
-: widen ( Age -- Int )
+.widen ( Age -- Int ) [
   drop 0n
+] ::
 
-: useAge ( Age -- Int )
+.useAge ( Age -- Int ) [
   widen
+] ::
 
-: plain ( Int -- Int )
+.plain ( Int -- Int ) [
   dup drop
+] ::
 
-: usePlain ( Age -- Int )
+.usePlain ( Age -- Int ) [
   plain
+] ::
 
-: read ( Outer -- Str )
+.read ( Outer -- Str ) [
   name>>
+] ::
 
-: useRead ( Outer -- Str )
+.useRead ( Outer -- Str ) [
   read
+] ::
 ";
         let older = source.rfind("older").unwrap();
         let (line, character) = at_offset(source, older);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
         assert_eq!(
             hovered.contents,
-            "```ply\n: older ( Human -- Human )\n```\n\n```ply\nHuman\nHuman\n```"
+            "```ply\n.older ( Human -- Human ) ::\n```\n\n```ply\nHuman\nHuman\n```"
         );
         let between = source.find("37 >>age").unwrap();
         let (line, character) = at_offset(source, between + "37".len());
@@ -1034,7 +1108,7 @@ mod tests {
             hovered.contents
         );
 
-        let dup = source.find("(Pair Int Str) )\n  dup").unwrap();
+        let dup = source.find("(Pair Int Str) ) [\n  dup").unwrap();
         let dup = dup + source[dup..].find("dup").unwrap();
         let (line, character) = at_offset(source, dup);
         let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
@@ -1123,7 +1197,7 @@ mod tests {
             r#"{
   "name": "app",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "foreign": "foreign", "language": 1 },
+  "ply": { "source": "src", "out": "dist", "foreign": "foreign", "language": 2 },
   "exports": {
     "./Data/Num": { "ply": "./dist/Data/Num.d.ply", "import": "./dist/Data/Num.js" },
     "./App": { "ply": "./dist/App.d.ply", "import": "./dist/App.js" }
@@ -1133,24 +1207,24 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("src/Data/Num.ply"),
-            "@ add\n\n.. Add two integers.\n: add ( Int Int -- Int )\n  drop\n",
+            "( add ) @\n\n// Add two integers.\n.add ( Int Int -- Int ) [ drop ] ::\n",
         )
         .unwrap();
-        let app_source = "@ twice\n~ \"Data/Num\" add\n\n: twice ( Int -- Int )\n  dup add\n";
+        let app_source = "( twice ) @\n\"Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [\n  dup add\n] ::\n";
         let app_path = dir.join("src/App.ply");
         std::fs::write(&app_path, app_source).unwrap();
         let line = app_source.lines().nth(4).unwrap();
         let found = hover(app_source, &app_path, 4, line.find("add").unwrap() as u32).unwrap();
         assert_eq!(
             found.contents,
-            "```ply\n: add ( Int Int -- Int )\n```\n\nAdd two integers.\n\n```ply\nInt Int\nInt\n```"
+            "```ply\n.add ( Int Int -- Int ) ::\n```\n\nAdd two integers.\n\n```ply\nInt Int\nInt\n```"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn hovers_a_constructor_unpack() {
-        let source = ".. Additive wrapper.\n; Sum a == Sum a\n\n: unwrap ( (Sum Num) -- Num )\n  Sum>>\n";
+        let source = "// Additive wrapper.\n.Sum ( a. Sum a ) ==\n\n.unwrap ( (Sum Num) -- Num ) [ Sum>> ] ::\n";
         let unpack = at(source, "Sum>>");
         let hovered = hover(source, Path::new("M.ply"), unpack.0, unpack.1).unwrap();
         assert_eq!(

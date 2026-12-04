@@ -5,7 +5,7 @@ use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
 
-use super::super::{Checker, StackId, TyId, TyNode};
+use super::super::{Checker, Refinement, StackId, TyId, TyNode};
 use super::{drain_results, drain_results_as, Frame, Operand};
 
 impl Checker {
@@ -15,11 +15,17 @@ impl Checker {
         if shift == 0 {
             return form;
         }
+        let diverges = form.body.diverges();
         let pad = self.fresh_vec(shift);
         let mut params = pad.clone();
         params.extend(form.params);
-        let mut result = pad;
-        result.extend(form.body.result);
+        let result = if diverges {
+            Vec::new()
+        } else {
+            let mut result = pad;
+            result.extend(form.body.result);
+            result
+        };
         QuoteForm {
             params,
             body: Expr {
@@ -141,7 +147,9 @@ impl Checker {
             });
         }
         let mut body = self.freshen_expr(&form.body, &mut map);
-        body.result.insert(0, value);
+        if !body.diverges() {
+            body.result.insert(0, value);
+        }
         Operand::Quote(QuoteForm {
             params: form.params,
             body,
@@ -206,6 +214,9 @@ impl Checker {
             run_stack = self.top_slot(run_stack).expect("dip hidden").0;
         }
         let out_ty = self.eval_in_place(quote, run_stack, frame, span)?;
+        if frame.diverged {
+            return Ok(());
+        }
         let mut out_body = output;
         for _ in 0..under {
             out_body = self.top_slot(out_body).expect("dip output hidden").0;
@@ -229,6 +240,9 @@ impl Checker {
         let (run_stack, _) = self.top_slot(stack_before).expect("keep quote");
         frame.stack.extend(saved.iter().cloned());
         let out_ty = self.eval_in_place(quote, run_stack, frame, span)?;
+        if frame.diverged {
+            return Ok(());
+        }
         let mut out_body = output;
         for _ in 0..keep {
             out_body = self.top_slot(out_body).expect("keep output saved").0;
@@ -240,19 +254,22 @@ impl Checker {
     }
 
     /// Run a quotation in an isolated sub-frame over `vals` inputs (bottom to top),
-    /// returning the single value it leaves and its inferred type.
+    /// returning the single value it leaves and its inferred type, or `None` if it diverged.
     pub(super) fn eval_isolated_one(
         &mut self,
         span: Span,
         frame: &mut Frame,
         quote: Operand,
-        vals: Vec<(Operand, TyId)>,
-    ) -> Result<(Operand, Option<TyId>), Diagnostic> {
+        vals: Vec<(Operand, TyId, Option<Refinement>)>,
+    ) -> Result<Option<(Operand, Option<TyId>)>, Diagnostic> {
         let mut sub_stack = Vec::with_capacity(vals.len());
         let mut sub_ty = self.stack_var();
-        for (op, ty) in vals {
+        for (op, ty, refine) in vals {
             sub_stack.push(op);
             sub_ty = self.stack_cons(sub_ty, ty);
+            if let Some(refine) = refine {
+                self.note_refine(sub_ty, refine);
+            }
         }
         let mut sub = Frame {
             stack: sub_stack,
@@ -260,14 +277,20 @@ impl Checker {
             flexible: false,
             lets: Vec::new(),
             env: frame.env.clone(),
+            diverged: false,
         };
         let sub_out_ty = self.eval_in_place(quote, sub_ty, &mut sub, span)?;
         frame.lets.extend(sub.lets);
+        if sub.diverged {
+            frame.stack.clear();
+            frame.diverged = true;
+            return Ok(None);
+        }
         if sub.stack.len() != 1 {
             panic!("combinator quotation left {} values", sub.stack.len());
         }
         let res_ty = self.top_slot(sub_out_ty).map(|(_, ty)| ty);
-        Ok((sub.stack.pop().unwrap(), res_ty))
+        Ok(Some((sub.stack.pop().unwrap(), res_ty)))
     }
 
     pub(super) fn unify_top_output_tys(&mut self, output: StackId, produced_tys: &[Option<TyId>]) {
@@ -304,12 +327,16 @@ impl Checker {
             cur = self.top_slot(cur).expect("cleave quote").0;
         }
         let mut val_tys = Vec::with_capacity(vals);
+        let mut val_refs = Vec::with_capacity(vals);
         for _ in 0..vals {
+            let refine = self.refinement_of(cur);
             let (rest, ty) = self.top_slot(cur).expect("cleave val");
             val_tys.push(ty);
+            val_refs.push(refine);
             cur = rest;
         }
         val_tys.reverse();
+        val_refs.reverse();
         let mut outputs = Vec::with_capacity(quots);
         let mut output_tys = Vec::with_capacity(quots);
         for quote in quotes {
@@ -317,8 +344,12 @@ impl Checker {
                 .iter()
                 .cloned()
                 .zip(val_tys.iter().copied())
+                .zip(val_refs.iter().cloned())
+                .map(|((op, ty), r)| (op, ty, r))
                 .collect();
-            let (op, ty) = self.eval_isolated_one(span, frame, quote, input_vals)?;
+            let Some((op, ty)) = self.eval_isolated_one(span, frame, quote, input_vals)? else {
+                return Ok(());
+            };
             outputs.push(op);
             output_tys.push(ty);
         }
@@ -343,16 +374,29 @@ impl Checker {
             cur = self.top_slot(cur).expect("spread quote").0;
         }
         let mut val_tys = Vec::with_capacity(n);
+        let mut val_refs = Vec::with_capacity(n);
         for _ in 0..n {
+            let refine = self.refinement_of(cur);
             let (rest, ty) = self.top_slot(cur).expect("spread val");
             val_tys.push(ty);
+            val_refs.push(refine);
             cur = rest;
         }
         val_tys.reverse();
+        val_refs.reverse();
         let mut outputs = Vec::with_capacity(n);
         let mut output_tys = Vec::with_capacity(n);
-        for ((value, ty), quote) in values.into_iter().zip(val_tys).zip(quotes) {
-            let (op, res_ty) = self.eval_isolated_one(span, frame, quote, vec![(value, ty)])?;
+        for (((value, ty), refine), quote) in values
+            .into_iter()
+            .zip(val_tys)
+            .zip(val_refs)
+            .zip(quotes)
+        {
+            let Some((op, res_ty)) =
+                self.eval_isolated_one(span, frame, quote, vec![(value, ty, refine)])?
+            else {
+                return Ok(());
+            };
             outputs.push(op);
             output_tys.push(res_ty);
         }
@@ -374,17 +418,24 @@ impl Checker {
         let values = frame.pop_n(self, n);
         let mut cur = self.top_slot(stack_before).expect("each quote").0;
         let mut val_tys = Vec::with_capacity(n);
+        let mut val_refs = Vec::with_capacity(n);
         for _ in 0..n {
+            let refine = self.refinement_of(cur);
             let (rest, ty) = self.top_slot(cur).expect("each val");
             val_tys.push(ty);
+            val_refs.push(refine);
             cur = rest;
         }
         val_tys.reverse();
+        val_refs.reverse();
         let mut outputs = Vec::with_capacity(n);
         let mut output_tys = Vec::with_capacity(n);
-        for (value, ty) in values.into_iter().zip(val_tys) {
-            let (op, res_ty) =
-                self.eval_isolated_one(span, frame, quote.clone(), vec![(value, ty)])?;
+        for ((value, ty), refine) in values.into_iter().zip(val_tys).zip(val_refs) {
+            let Some((op, res_ty)) =
+                self.eval_isolated_one(span, frame, quote.clone(), vec![(value, ty, refine)])?
+            else {
+                return Ok(());
+            };
             outputs.push(op);
             output_tys.push(res_ty);
         }
@@ -416,10 +467,15 @@ impl Checker {
             flexible: false,
             lets: Vec::new(),
             env: frame.env.clone(),
+            diverged: false,
         };
         let yes_out = self.eval_in_place(then_quote, under_bool, &mut yes_frame, span)?;
         let _ = self.unify_stack(yes_out, output);
-        let yes_result = drain_results_as(self, &mut yes_frame, output)?;
+        let yes_result = if yes_frame.diverged {
+            Vec::new()
+        } else {
+            drain_results_as(self, &mut yes_frame, output)?
+        };
 
         let mut no_frame = Frame {
             stack: base.into_iter().map(Operand::Local).collect(),
@@ -427,19 +483,32 @@ impl Checker {
             flexible: false,
             lets: Vec::new(),
             env: frame.env.clone(),
+            diverged: false,
         };
         let no_out = self.eval_in_place(else_quote, under_bool, &mut no_frame, span)?;
         let _ = self.unify_stack(no_out, output);
-        let no_result = drain_results_as(self, &mut no_frame, output)?;
+        let no_result = if no_frame.diverged {
+            Vec::new()
+        } else {
+            drain_results_as(self, &mut no_frame, output)?
+        };
 
-        if yes_result.len() != no_result.len() {
-            panic!(
-                "if branches produced {} and {} values",
-                yes_result.len(),
-                no_result.len()
-            );
-        }
-        let binds = self.fresh_vec(yes_result.len());
+        let width = match (yes_frame.diverged, no_frame.diverged) {
+            (true, true) => 0,
+            (true, false) => no_result.len(),
+            (false, true) => yes_result.len(),
+            (false, false) => {
+                if yes_result.len() != no_result.len() {
+                    panic!(
+                        "if branches produced {} and {} values",
+                        yes_result.len(),
+                        no_result.len()
+                    );
+                }
+                yes_result.len()
+            }
+        };
+        let binds = self.fresh_vec(width);
         frame.lets.push(Let {
             binds: binds.clone(),
             value: Value::If {
@@ -454,6 +523,11 @@ impl Checker {
                 },
             },
         });
+        if yes_frame.diverged && no_frame.diverged {
+            frame.stack.clear();
+            frame.diverged = true;
+            return Ok(());
+        }
         let produced = binds.len();
         frame.stack = binds.into_iter().map(Operand::Local).collect();
         self.note_produced(output, produced, frame);

@@ -1,50 +1,23 @@
-use std::collections::HashSet;
-
 use crate::ast::*;
 use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
 use crate::token::TokenKind;
 
-use super::{is_lower, is_upper, Parser};
+use super::{is_upper, Parser};
 
 impl Parser {
-    pub(super) fn parse_body(&mut self) -> Result<Vec<Term>, Diagnostic> {
-        let mut terms = Vec::new();
-        loop {
-            self.skip_newlines();
-            if self.is_eof() || self.is_item_start() || !self.starts_term() {
-                break;
-            }
-            terms.push(self.parse_term()?);
-        }
-        if self.is(TokenKind::Arrow) {
-            return Err(self.error(Error::ExpectedTerm));
-        }
-        Ok(terms)
-    }
-
-    pub(super) fn reject_following_body(&mut self, error: Error) -> Result<(), Diagnostic> {
-        let checkpoint = self.pos;
-        self.skip_newlines();
-        if self.starts_term() && !self.is_item_start() {
-            return Err(self.error(error));
-        }
-        self.pos = checkpoint;
-        Ok(())
-    }
-
     pub(super) fn parse_term(&mut self) -> Result<Term, Diagnostic> {
+        let doc = self.take_doc();
         let start = self.cur().span;
         let kind = self.cur().kind.clone();
         match kind {
             TokenKind::LBrack => {
                 self.bump();
-                self.parse_quote(start)
+                self.parse_quote_or_match(start)
             }
             TokenKind::LAngle => {
                 self.bump();
-                self.group_depth += 1;
                 self.parse_array(start)
             }
             TokenKind::Field(name) => {
@@ -59,14 +32,7 @@ impl Parser {
                 self.bump();
                 Ok(self.term(start, TermNode::FieldSet(name)))
             }
-            TokenKind::PlaceSet(name) => {
-                self.bump();
-                Ok(self.term(start, TermNode::PlaceSet(name)))
-            }
-            TokenKind::PlaceBind(name) => {
-                self.bump();
-                Ok(self.term(start, TermNode::PlaceBind(name)))
-            }
+            TokenKind::Sym(_) => self.parse_sym_term(doc),
             TokenKind::True => {
                 self.bump();
                 Ok(self.term(start, TermNode::Lit(Lit::Bool(true))))
@@ -94,7 +60,7 @@ impl Parser {
             TokenKind::Ident(name) => {
                 let upper = is_upper(&name);
                 self.bump();
-                if upper && self.is(TokenKind::Colon) && !self.at_column_0() {
+                if upper && self.is(TokenKind::Colon) {
                     if let Some(next) = self.tokens.get(self.pos + 1).cloned() {
                         if let TokenKind::Field(member) = next.kind {
                             if is_upper(&member) {
@@ -115,128 +81,123 @@ impl Parser {
         }
     }
 
-    /// `<` is already consumed and `group_depth` includes it.
-    /// The body is a program. `<>` is empty. It starts from nothing when it runs.
+    /// A `.name` symbol inside a term sequence:
+    /// - `.name :` or `.name ( Type ) :` -> `VarDecl`
+    /// - `.name =` or `.Alias:name =` -> `VarSet`
+    /// - `.name ( sig ) [ body ] ::` or `.name ( sig ) ::` -> `LocalDef`
+    /// - `.Name ( ... ) ;` / `.Name ( ... ) ==` -> `LocalData`
+    /// - `.Name ( ... ) -` -> `LocalSynonym`
+    fn parse_sym_term(&mut self, doc: String) -> Result<Term, Diagnostic> {
+        let start = self.cur().span;
+        match self.classify_sym_form(self.pos) {
+            Some(SymForm::Data | SymForm::Newtype) => {
+                let mut data = self.parse_data_decl()?;
+                data.doc = doc;
+                Ok(self.term(start.merge(self.last_span), TermNode::LocalData(Box::new(data))))
+            }
+            Some(SymForm::Synonym) => {
+                let mut syn = self.parse_synonym_decl()?;
+                syn.doc = doc;
+                Ok(self.term(
+                    start.merge(self.last_span),
+                    TermNode::LocalSynonym(Box::new(syn)),
+                ))
+            }
+            Some(SymForm::DefBody) => {
+                let mut def = self.parse_def_decl(true)?;
+                def.doc = doc;
+                Ok(self.term(start.merge(self.last_span), TermNode::LocalDef(Box::new(def))))
+            }
+            Some(SymForm::DefStack) => {
+                let mut def = self.parse_def_decl(false)?;
+                def.doc = doc;
+                Ok(self.term(start.merge(self.last_span), TermNode::LocalDef(Box::new(def))))
+            }
+            Some(SymForm::VarDecl) => {
+                let (name_span, name) = self.expect_sym(Error::ExpectedDefinitionName)?;
+                let ty = if self.eat(&TokenKind::LParen) {
+                    let ty = self.parse_paren_type_body()?;
+                    self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
+                    Some(ty)
+                } else {
+                    None
+                };
+                self.expect(&TokenKind::Colon, Error::ExpectedColon)?;
+                Ok(self.term(
+                    start.merge(self.last_span),
+                    TermNode::VarDecl {
+                        name,
+                        name_span,
+                        ty,
+                        doc,
+                    },
+                ))
+            }
+            Some(SymForm::VarSet) => {
+                let (name_span, name) = self.expect_sym(Error::ExpectedDefinitionName)?;
+                self.expect(&TokenKind::Eq, Error::ExpectedEq)?;
+                Ok(self.term(
+                    start.merge(self.last_span),
+                    TermNode::VarSet { name, name_span },
+                ))
+            }
+            _ => Err(self.error(Error::ExpectedTerm)),
+        }
+    }
+
     fn parse_array(&mut self, start: Span) -> Result<Term, Diagnostic> {
         let mut terms = Vec::new();
         loop {
-            self.skip_newlines();
             if self.eat(&TokenKind::RAngle) {
                 break;
             }
             if self.is_eof() {
                 return Err(self.error_at(start, Error::UnterminatedArray));
             }
-            if !self.starts_term() {
-                return Err(self.error(Error::ExpectedTerm));
-            }
             terms.push(self.parse_term()?);
         }
-        self.group_depth -= 1;
         Ok(self.term(start.merge(self.last_span), TermNode::Array(terms)))
     }
 
-    fn parse_quote(&mut self, start: Span) -> Result<Term, Diagnostic> {
-        let mut terms = Vec::new();
-        // A quotation opens like one equation arm: `acc f ->`. One bare name counts.
-        self.skip_newlines();
-        if self.quote_bind_starts() {
-            terms.push(self.parse_quote_bind()?);
+    pub(super) fn parse_quote_or_match(&mut self, start: Span) -> Result<Term, Diagnostic> {
+        if self.match_block_starts() {
+            let clauses = self.parse_match_clauses(start)?;
+            return Ok(self.term(start.merge(self.last_span), TermNode::Match(clauses)));
         }
+        let mut terms = Vec::new();
         loop {
-            self.skip_newlines();
+            // Skip stray doc comments inside a quotation before `]`.
+            let checkpoint = self.pos;
+            let doc = self.take_doc();
             if self.eat(&TokenKind::RBrack) {
                 break;
             }
+            if !doc.is_empty() {
+                self.pos = checkpoint;
+            }
             if self.is_eof() {
                 return Err(self.error_at(start, Error::UnterminatedQuotation));
-            }
-            if !self.starts_term() {
-                return Err(self.error(Error::ExpectedTerm));
             }
             terms.push(self.parse_term()?);
         }
         Ok(self.term(start.merge(self.last_span), TermNode::Quote(terms)))
     }
 
-    /// Names and `->` on the first line of a quotation, before any other term.
-    fn quote_bind_starts(&self) -> bool {
-        let mut index = self.pos;
-        let mut count = 0;
-        loop {
-            let Some(token) = self.tokens.get(index) else {
-                return false;
-            };
-            match &token.kind {
-                TokenKind::Eof | TokenKind::Newline => return false,
-                TokenKind::Arrow => return count > 0 && !token.line_start,
-                TokenKind::Ident(name) if is_lower(name) => {
-                    if count > 0 && token.line_start {
-                        return false;
-                    }
-                    count += 1;
-                    index += 1;
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    /// `acc f ->` at the opening of a quotation. Left is deep, right is top.
-    fn parse_quote_bind(&mut self) -> Result<Term, Diagnostic> {
-        let start = self.cur().span;
-        let mut names = Vec::new();
-        let mut seen = HashSet::new();
-        while self.is_lower_ident() && (names.is_empty() || !self.cur().line_start) {
-            let name = self.expect_ident(Error::ExpectedName)?;
-            if !seen.insert(name.clone()) {
-                return Err(
-                    self.error_at(self.last_span, Error::DuplicateDefinition(name.to_string()))
-                );
-            }
-            names.push(name);
-        }
-        self.expect(&TokenKind::Arrow, Error::ExpectedArrow)?;
-        Ok(self.term(start.merge(self.last_span), TermNode::Bind(names)))
-    }
-
-    pub(super) fn parse_arm_body(&mut self, arm_col: u32) -> Result<Vec<Term>, Diagnostic> {
-        let mut terms = Vec::new();
-        loop {
-            if self.is(TokenKind::Newline) || self.is_eof() {
-                let checkpoint = self.pos;
-                self.skip_newlines();
-                if self.is_eof() || self.is(TokenKind::RBrack) {
-                    break;
-                }
-                let token = self.cur();
-                if token.line_start && token.col <= arm_col {
-                    break;
-                }
-                if !self.starts_term() {
-                    if self.is(TokenKind::Arrow) {
-                        return Err(self.error(Error::ExpectedTerm));
-                    }
-                    self.pos = checkpoint;
-                    break;
-                }
-                continue;
-            }
-            if self.cur().line_start && self.cur().col <= arm_col {
-                break;
-            }
-            if self.starts_term() {
-                terms.push(self.parse_term()?);
-            } else if self.is(TokenKind::Arrow) {
-                return Err(self.error(Error::ExpectedTerm));
-            } else {
-                break;
-            }
-        }
-        Ok(terms)
-    }
-
-    fn term(&self, span: Span, node: TermNode) -> Term {
+    pub(super) fn term(&self, span: Span, node: TermNode) -> Term {
         Term { span, node }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SymForm {
+    Data,
+    Newtype,
+    ForeignData,
+    Synonym,
+    Class,
+    ForeignDef,
+    DefBody,
+    DefStack,
+    VarDecl,
+    VarSet,
 }

@@ -1,6 +1,9 @@
 mod complete;
 mod definition;
+mod format;
 mod hover;
+mod references;
+mod symbols;
 mod unused;
 #[cfg(test)]
 mod tests;
@@ -19,8 +22,11 @@ use plylang::{
 
 use complete::{complete, Completion, CompletionKind};
 use definition::definition;
+use format::{format_document, FormatOptions};
 use hover::hover_with_sites;
+use references::references_in_document;
 use serde::Deserialize;
+use symbols::document_symbols;
 
 fn main() {
     if let Err(error) = serve_stdio() {
@@ -40,14 +46,17 @@ fn serve(connection: Connection) -> Result<(), String> {
         text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        document_formatting_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![
+                ".".to_string(),
+                ":".to_string(),
+                ">".to_string(),
                 "\"".to_string(),
-                "/".to_string(),
                 "(".to_string(),
                 ",".to_string(),
-                "=".to_string(),
-                ":".to_string(),
                 "#".to_string(),
                 "@".to_string(),
             ]),
@@ -93,6 +102,30 @@ fn serve(connection: Connection) -> Result<(), String> {
                         .map_err(|error| error.to_string())?;
                     continue;
                 }
+                if request.method == "textDocument/formatting" {
+                    let response = formatting_response(&docs, &request);
+                    connection
+                        .sender
+                        .send(response.into())
+                        .map_err(|error| error.to_string())?;
+                    continue;
+                }
+                if request.method == "textDocument/documentSymbol" {
+                    let response = document_symbol_response(&docs, &request);
+                    connection
+                        .sender
+                        .send(response.into())
+                        .map_err(|error| error.to_string())?;
+                    continue;
+                }
+                if request.method == "textDocument/references" {
+                    let response = references_response(&docs, &request);
+                    connection
+                        .sender
+                        .send(response.into())
+                        .map_err(|error| error.to_string())?;
+                    continue;
+                }
                 let response = Response::new_err(
                     request.id,
                     ErrorCode::MethodNotFound as i32,
@@ -113,12 +146,15 @@ fn serve(connection: Connection) -> Result<(), String> {
                     }
                     continue;
                 }
-                if let Some((uri, text)) = document_text(&notification) {
+                if let Some((uri, text, version)) = document_text(&notification) {
                     let before = docs.get(&uri).and_then(|opened| opened.surface.clone());
                     match docs.get_mut(&uri) {
-                        Some(opened) => opened.text = text,
+                        Some(opened) => {
+                            opened.text = text;
+                            opened.version = version;
+                        }
                         None => {
-                            docs.insert(uri.clone(), Opened::new(text));
+                            docs.insert(uri.clone(), Opened::new(text, version));
                         }
                     }
                     refresh(&connection, &mut docs, &uri)?;
@@ -138,16 +174,20 @@ fn serve(connection: Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn document_text(notification: &Notification) -> Option<(String, String)> {
+fn document_text(notification: &Notification) -> Option<(String, String, Option<i32>)> {
     match notification.method.as_str() {
         "textDocument/didOpen" => {
             let params: DidOpen = serde_json::from_value(notification.params.clone()).ok()?;
-            Some((params.text_document.uri, params.text_document.text))
+            Some((
+                params.text_document.uri,
+                params.text_document.text,
+                params.text_document.version,
+            ))
         }
         "textDocument/didChange" => {
             let params: DidChange = serde_json::from_value(notification.params.clone()).ok()?;
             let text = params.content_changes.last()?.text.clone();
-            Some((params.text_document.uri, text))
+            Some((params.text_document.uri, text, params.text_document.version))
         }
         _ => None,
     }
@@ -156,7 +196,13 @@ fn document_text(notification: &Notification) -> Option<(String, String)> {
 fn hover_response(docs: &HashMap<String, Opened>, request: &Request) -> Response {
     let params: HoverRequest = match serde_json::from_value(request.params.clone()) {
         Ok(params) => params,
-        Err(_) => return Response::new_ok(request.id.clone(), serde_json::Value::Null),
+        Err(error) => {
+            return Response::new_err(
+                request.id.clone(),
+                ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            );
+        }
     };
     let Some(opened) = docs.get(&params.text_document.uri) else {
         return Response::new_ok(request.id.clone(), serde_json::Value::Null);
@@ -188,7 +234,13 @@ fn hover_response(docs: &HashMap<String, Opened>, request: &Request) -> Response
 fn definition_response(docs: &HashMap<String, Opened>, request: &Request) -> Response {
     let params: HoverRequest = match serde_json::from_value(request.params.clone()) {
         Ok(params) => params,
-        Err(_) => return Response::new_ok(request.id.clone(), serde_json::Value::Null),
+        Err(error) => {
+            return Response::new_err(
+                request.id.clone(),
+                ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            );
+        }
     };
     let Some(opened) = docs.get(&params.text_document.uri) else {
         return Response::new_ok(request.id.clone(), serde_json::Value::Null);
@@ -206,13 +258,22 @@ fn definition_response(docs: &HashMap<String, Opened>, request: &Request) -> Res
     let (uri, target) = if found.path == std::path::Path::new(&path) {
         (params.text_document.uri.clone(), text.clone())
     } else {
-        let Ok(disk) = std::fs::read_to_string(&found.path) else {
-            return Response::new_ok(request.id.clone(), serde_json::Value::Null);
-        };
-        let Ok(url) = url::Url::from_file_path(&found.path) else {
-            return Response::new_ok(request.id.clone(), serde_json::Value::Null);
-        };
-        (url.to_string(), disk)
+        let canonical_target = std::fs::canonicalize(&found.path).unwrap_or_else(|_| found.path.clone());
+        let open_match = docs
+            .iter()
+            .find(|(doc_uri, _)| canonical_path(doc_uri) == canonical_target)
+            .map(|(doc_uri, doc)| (doc_uri.clone(), doc.text.clone()));
+        if let Some(hit) = open_match {
+            hit
+        } else {
+            let Ok(disk) = std::fs::read_to_string(&found.path) else {
+                return Response::new_ok(request.id.clone(), serde_json::Value::Null);
+            };
+            let Ok(url) = url::Url::from_file_path(&found.path) else {
+                return Response::new_ok(request.id.clone(), serde_json::Value::Null);
+            };
+            (url.to_string(), disk)
+        }
     };
     let (start_line, start_character) = utf16_position(&target, found.span.start);
     let (end_line, end_character) = utf16_position(&target, found.span.end);
@@ -262,13 +323,113 @@ fn completion_response(docs: &HashMap<String, Opened>, request: &Request) -> Res
     )
 }
 
+fn formatting_response(docs: &HashMap<String, Opened>, request: &Request) -> Response {
+    let params: FormattingRequest = match serde_json::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(error) => {
+            return Response::new_err(
+                request.id.clone(),
+                ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            );
+        }
+    };
+    let Some(opened) = docs.get(&params.text_document.uri) else {
+        return Response::new_ok(request.id.clone(), serde_json::json!([]));
+    };
+    let options = FormatOptions {
+        tab_size: params.options.tab_size.unwrap_or(2) as usize,
+        insert_spaces: params.options.insert_spaces.unwrap_or(true),
+    };
+    let Some(formatted) = format_document(&opened.text, options) else {
+        return Response::new_ok(request.id.clone(), serde_json::json!([]));
+    };
+    if formatted == opened.text {
+        return Response::new_ok(request.id.clone(), serde_json::json!([]));
+    }
+    let (end_line, end_char) = utf16_position(&opened.text, opened.text.len() as u32);
+    Response::new_ok(
+        request.id.clone(),
+        serde_json::json!([{
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": end_line, "character": end_char },
+            },
+            "newText": formatted,
+        }]),
+    )
+}
+
+fn document_symbol_response(docs: &HashMap<String, Opened>, request: &Request) -> Response {
+    let params: DocumentSymbolRequest = match serde_json::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(error) => {
+            return Response::new_err(
+                request.id.clone(),
+                ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            );
+        }
+    };
+    let Some(opened) = docs.get(&params.text_document.uri) else {
+        return Response::new_ok(request.id.clone(), serde_json::json!([]));
+    };
+    let path = uri_path(&params.text_document.uri);
+    let syms = document_symbols(&opened.text, Path::new(&path));
+    Response::new_ok(request.id.clone(), serde_json::Value::Array(syms))
+}
+
+fn references_response(docs: &HashMap<String, Opened>, request: &Request) -> Response {
+    let params: ReferencesRequest = match serde_json::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(error) => {
+            return Response::new_err(
+                request.id.clone(),
+                ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            );
+        }
+    };
+    let Some(opened) = docs.get(&params.text_document.uri) else {
+        return Response::new_ok(request.id.clone(), serde_json::json!([]));
+    };
+    let path = uri_path(&params.text_document.uri);
+    let spans = references_in_document(
+        &opened.text,
+        Path::new(&path),
+        params.position.line,
+        params.position.character,
+        params.context.include_declaration,
+    );
+    let locations: Vec<serde_json::Value> = spans
+        .into_iter()
+        .map(|span| {
+            let (sl, sc) = utf16_position(&opened.text, span.start);
+            let (el, ec) = utf16_position(&opened.text, span.end);
+            serde_json::json!({
+                "uri": params.text_document.uri,
+                "range": {
+                    "start": { "line": sl, "character": sc },
+                    "end": { "line": el, "character": ec },
+                }
+            })
+        })
+        .collect();
+    Response::new_ok(request.id.clone(), serde_json::Value::Array(locations))
+}
+
 fn completion_item(text: &str, item: &Completion) -> serde_json::Value {
     let (start_line, start_character) = utf16_position(text, item.replace.start);
     let (end_line, end_character) = utf16_position(text, item.replace.end);
+    let filter_text = if item.insert.starts_with('.') {
+        &item.insert
+    } else {
+        &item.label
+    };
     let mut value = serde_json::json!({
         "label": item.label,
         "kind": kind_code(item.kind),
-        "filterText": item.label,
+        "filterText": filter_text,
         "sortText": item.sort,
         "textEdit": {
             "range": {
@@ -353,12 +514,16 @@ fn publish(
         attach_related(&mut value, docs, hint.related.as_ref());
         diagnostics.push(value);
     }
+    let mut params = serde_json::json!({
+        "uri": uri,
+        "diagnostics": diagnostics,
+    });
+    if let Some(version) = docs.get(uri).and_then(|opened| opened.version) {
+        params["version"] = serde_json::json!(version);
+    }
     Notification {
         method: "textDocument/publishDiagnostics".to_string(),
-        params: serde_json::json!({
-            "uri": uri,
-            "diagnostics": diagnostics,
-        }),
+        params,
     }
 }
 
@@ -411,7 +576,9 @@ fn refresh(
         publish(uri, text, &notes, docs)
     };
     if let Some(opened) = docs.get_mut(uri) {
-        opened.sites = notes.sites;
+        if !notes.sites.is_empty() || notes.errors.is_empty() {
+            opened.sites = notes.sites;
+        }
         opened.deps = notes.deps;
         if let Some(surface) = notes.surface {
             opened.checked = Some(opened.text.clone());
@@ -478,6 +645,11 @@ fn canonical_path(uri: &str) -> PathBuf {
 }
 
 fn uri_path(uri: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(uri) {
+        if let Ok(path) = parsed.to_file_path() {
+            return path.to_string_lossy().into_owned();
+        }
+    }
     let raw = uri.strip_prefix("file://").unwrap_or(uri);
     let mut bytes = Vec::new();
     let chars = raw.as_bytes();
@@ -499,6 +671,7 @@ fn uri_path(uri: &str) -> String {
 
 struct Opened {
     text: String,
+    version: Option<i32>,
     sites: Vec<StackAt>,
     /// Canonical paths loaded by the last check of this buffer.
     deps: Vec<PathBuf>,
@@ -511,9 +684,10 @@ struct Opened {
 }
 
 impl Opened {
-    fn new(text: String) -> Self {
+    fn new(text: String, version: Option<i32>) -> Self {
         Self {
             text,
+            version,
             sites: Vec::new(),
             deps: Vec::new(),
             checked: None,
@@ -539,6 +713,8 @@ struct DidOpen {
 struct OpenDocument {
     uri: String,
     text: String,
+    #[serde(default)]
+    version: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -552,6 +728,8 @@ struct DidChange {
 #[derive(Deserialize)]
 struct ChangeDocument {
     uri: String,
+    #[serde(default)]
+    version: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -564,6 +742,47 @@ struct HoverRequest {
     #[serde(rename = "textDocument")]
     text_document: HoverDocument,
     position: Position,
+}
+
+#[derive(Deserialize)]
+struct DocumentSymbolRequest {
+    #[serde(rename = "textDocument")]
+    text_document: HoverDocument,
+}
+
+#[derive(Deserialize)]
+struct FormattingRequest {
+    #[serde(rename = "textDocument")]
+    text_document: HoverDocument,
+    #[serde(default)]
+    options: FormattingOptionsParam,
+}
+
+#[derive(Deserialize, Default)]
+struct FormattingOptionsParam {
+    #[serde(rename = "tabSize")]
+    tab_size: Option<u32>,
+    #[serde(rename = "insertSpaces")]
+    insert_spaces: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ReferencesRequest {
+    #[serde(rename = "textDocument")]
+    text_document: HoverDocument,
+    position: Position,
+    #[serde(default)]
+    context: ReferenceContext,
+}
+
+#[derive(Deserialize, Default)]
+struct ReferenceContext {
+    #[serde(rename = "includeDeclaration", default = "default_true")]
+    include_declaration: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]

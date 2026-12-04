@@ -10,26 +10,37 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::ast::{
-    scheme_string, type_string, Class, Data, Def, Exports, Instance, Item, Module, Place, Synonym,
-    Type,
+    scheme_string, type_string, Class, Data, Def, Exports, Instance, Item, MethodImpl, Module,
+    Synonym, TermNode, Type, Var,
 };
+
+/// Deterministic synthetic word name for an inline `[ ... ]` method body inside
+/// the `#` instance at `item_index` in a module's `items`.
+pub(crate) fn inline_method_word(item_index: usize, method: &str) -> String {
+    format!("ply_inst_{item_index}_{method}")
+}
 
 pub enum Found {
     Data(Data),
     Synonym(Synonym),
     Def(Def),
     Class(Class),
-    Place(Place),
+    Var(Var),
 }
 
 /// `true` when this file declares `name` as a type, constructor, synonym,
-/// word, class, or method. The `@` list is not consulted.
+/// word, variable, class, or method. The `@` list is not consulted.
 pub fn defines(module: &Module, name: &str) -> bool {
     module.items.iter().any(|item| match item {
         Item::Data(data) => data.name == name || data.ctors.iter().any(|ctor| ctor.name == name),
         Item::Synonym(synonym) => synonym.name == name,
         Item::Def(def) => def.name == name,
-        Item::Place(place) => place.name == name,
+        Item::Var(var) => var.name == name,
+        Item::Exec(terms) => terms.iter().any(|term| match &term.node {
+            TermNode::VarDecl { name: v, .. } => v == name,
+            TermNode::LocalDef(def) => def.name == name,
+            _ => false,
+        }),
         Item::Class(class) => {
             class.name == name || class.methods.iter().any(|method| method.name == name)
         }
@@ -48,10 +59,7 @@ pub(crate) fn js_exports_def(module: &Module, def: &Def) -> bool {
 fn local_instance_word(module: &Module, name: &str) -> bool {
     defines(module, name)
         && own_method_words(module).iter().any(|word| word == name)
-        && module
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Def(def) if def.name == name))
+        && module.top_defs().into_iter().any(|def| def.name == name)
 }
 
 /// Names this module itself publishes. Re-exports are not included.
@@ -86,15 +94,27 @@ pub(crate) fn own_public_values(module: &Module) -> Vec<String> {
                 }
             }
             for item in &module.items {
-                if let Item::Def(def) = item {
-                    if list.has(&def.name) {
+                match item {
+                    Item::Def(def) if list.has(&def.name) => {
                         names.push(def.name.clone());
                     }
-                }
-                if let Item::Place(place) = item {
-                    if list.has(&place.name) {
-                        names.push(place.name.clone());
+                    Item::Var(var) if list.has(&var.name) => {
+                        names.push(var.name.clone());
                     }
+                    Item::Exec(terms) => {
+                        for term in terms {
+                            match &term.node {
+                                TermNode::VarDecl { name, .. } if list.has(name) => {
+                                    names.push(name.clone());
+                                }
+                                TermNode::LocalDef(def) if list.has(&def.name) => {
+                                    names.push(def.name.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             names
@@ -108,13 +128,22 @@ pub(crate) fn own_public_values(module: &Module) -> Vec<String> {
 pub(crate) fn own_method_words(module: &Module) -> Vec<String> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
-    for item in &module.items {
+    for (item_index, item) in module.items.iter().enumerate() {
         if let Item::Instance(instance) = item {
             if instance_head_is_hidden(module, instance) {
                 continue;
             }
             for binding in &instance.methods {
-                push(&mut names, &mut seen, binding.word.clone());
+                match &binding.body {
+                    MethodImpl::Word(word) => push(&mut names, &mut seen, word.clone()),
+                    MethodImpl::Quote(_) => {
+                        push(
+                            &mut names,
+                            &mut seen,
+                            inline_method_word(item_index, &binding.name),
+                        );
+                    }
+                }
             }
         }
     }
@@ -251,8 +280,34 @@ fn own_found(module: &Module, name: &str) -> Option<Found> {
             Item::Def(def) if def.name == name && def_published(module, def) => {
                 return Some(Found::Def(def.clone()));
             }
-            Item::Place(place) if place.name == name && listed(&place.name) => {
-                return Some(Found::Place(place.clone()));
+            Item::Var(var) if var.name == name && listed(&var.name) => {
+                return Some(Found::Var(var.clone()));
+            }
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def)
+                            if def.name == name && def_published(module, def) =>
+                        {
+                            return Some(Found::Def((**def).clone()));
+                        }
+                        TermNode::VarDecl {
+                            name: vname,
+                            name_span,
+                            ty: Some(ty),
+                            doc,
+                        } if vname == name && listed(vname) => {
+                            return Some(Found::Var(Var {
+                                doc: doc.clone(),
+                                name: vname.clone(),
+                                name_span: *name_span,
+                                ty: ty.clone(),
+                                span: term.span,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
             }
             Item::Class(class) if class.name == name && listed(&class.name) => {
                 return Some(Found::Class(class.clone()));
@@ -302,8 +357,32 @@ fn published_detail(module: &Module, name: &str) -> Option<String> {
             Item::Def(def) if def.name == name => {
                 return Some(format!("word {name} {}", scheme_string(&def.scheme)));
             }
-            Item::Place(place) if place.name == name => {
-                return Some(format!("place {name} {}", type_string(&place.ty)));
+            Item::Var(var) if var.name == name => {
+                return Some(format!("var {name} {}", type_string(&var.ty)));
+            }
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def) if def.name == name => {
+                            return Some(format!("word {name} {}", scheme_string(&def.scheme)));
+                        }
+                        TermNode::VarDecl {
+                            name: vname,
+                            ty: Some(ty),
+                            ..
+                        } if vname == name => {
+                            return Some(format!("var {name} {}", type_string(ty)));
+                        }
+                        TermNode::VarDecl {
+                            name: vname,
+                            ty: None,
+                            ..
+                        } if vname == name => {
+                            return Some(format!("var {name}"));
+                        }
+                        _ => {}
+                    }
+                }
             }
             Item::Data(data) if data.name == name => {
                 return Some(data_line(data));

@@ -47,11 +47,9 @@ drop drop   =  drop2
 `[ swap swap ] cons cons` captures two values. The quotation it leaves takes nothing and returns those values in the order they were captured.
 
 ```ply
-: exchange ( a b. a b -- b a )
-  swap
+.exchange ( a b. a b -- b a ) [ swap ] ::
 
-: restored ( Int Int -- Int Int )
-  exchange exchange
+.restored ( Int Int -- Int Int ) [ exchange exchange ] ::
 ```
 
 `exchange` itself returns its arguments reversed. `restored` calls `exchange` twice.

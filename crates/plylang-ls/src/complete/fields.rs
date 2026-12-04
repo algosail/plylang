@@ -82,10 +82,7 @@ fn in_body(source: &str, hash: usize) -> bool {
         return false;
     };
     let before = tokens_before(&tokens, hash, None);
-    matches!(
-        walk(&before).state,
-        Place::Body | Place::ProbePicture | Place::ProbeProgram
-    )
+    matches!(walk(&before).state, Place::Body | Place::ProbePicture)
 }
 
 /// Fields of the one-constructor type under `>>name`. An unsolved top uses types in this def.
@@ -231,12 +228,33 @@ fn module_around(path: &Path, source: &str, hash: usize) -> Option<Module> {
         .rfind('\n')
         .map(|index| index + 1)
         .unwrap_or(0);
+    let line_end = source[hash..]
+        .find('\n')
+        .map(|index| hash + index)
+        .unwrap_or(source.len());
+    let mut patched = String::with_capacity(source.len() + 8);
+    patched.push_str(&source[..line_start]);
+    patched.push_str("  dup");
+    patched.push_str(&source[line_end..]);
+    if let Ok(module) = parse(&patched, mode) {
+        return Some(module);
+    }
     let mut head = source[..line_start].to_string();
     if !head.ends_with('\n') {
         head.push('\n');
     }
-    head.push_str("  dup\n");
-    parse(&head, mode).ok()
+    head.push_str("  dup\n] ::\n");
+    if let Ok(module) = parse(&head, mode) {
+        return Some(module);
+    }
+    let mut end = line_start;
+    while let Some(cut) = source[..end].rfind('\n') {
+        if let Ok(module) = parse(&source[..=cut], mode) {
+            return Some(module);
+        }
+        end = cut;
+    }
+    None
 }
 
 fn collect_scheme(scheme: &Scheme, env: &FieldEnv, out: &mut Vec<(String, String)>) {
@@ -369,8 +387,12 @@ fn add_fields(env: &mut FieldEnv, module: &Module) {
                     rhs: synonym.rhs.clone(),
                 });
             }
-            Item::Def(_) | Item::Class(_) | Item::Instance(_) | Item::Place(_) | Item::Probe(_) => {
-            }
+            Item::Def(_)
+            | Item::Class(_)
+            | Item::Instance(_)
+            | Item::Var(_)
+            | Item::Exec(_)
+            | Item::Probe(_) => {}
         }
     }
 }

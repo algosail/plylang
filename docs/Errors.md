@@ -279,17 +279,17 @@ Fix: write the term. An arrow with nothing after it, or a quotation that is only
 
 `expected '->'`
 
-An equation or a quotation binder listed patterns or names and never wrote `->`.
+A match clause listed patterns and never wrote `->`.
 
-Fix: put `->` between the patterns and the body: `Nothing ->` or `x ->`.
+Fix: put `->` between the patterns and the body: `Nothing ->` or `_ ->`.
 
 ## PL0033
 
 `expected pattern`
 
-An equation has no pattern, or a constructor-pattern slot is empty.
+A match clause has no pattern, or a constructor or array pattern contains something that is not a pattern.
 
-Fix: write a pattern. The rightmost pattern is the top of the stack. `_` matches any value and leaves it. A name takes the slot. Parentheses keep one slot: `(Just x)`.
+Fix: write a pattern (`_`, a literal such as `0`/`true`/`"hi"`/`unit`, a constructor or host type such as `Just`/`Nothing`/`Array`/`Num`, a nested constructor or compound host type such as `(Just 0)`/`(Array Num)`, or an array pattern such as `<>`/`< 0 _ >`). The rightmost pattern is the top of the stack. Patterns never mutate the stack; bind names with `.x :` and unpack with `Ctor>>` or `field>>` in the body instead.
 
 ## PL0034
 
@@ -391,9 +391,9 @@ Fix: write one of those.
 
 `expected name`
 
-A quotation binder needed a lowercase name before `->`.
+An export list `( ... ) @` needed an identifier.
 
-Fix: write `x y ->`. The leftmost name is the deepest stack value.
+Fix: write the exported names separated by commas: `( Maybe, Just, Nothing ) @`.
 
 ## PL0050
 
@@ -579,9 +579,9 @@ Fix: add an equation for each example.
 
 `pattern NAME expects N field` or `pattern NAME expects N fields`
 
-The constructor pattern has the wrong number of fields. One field uses `field`; any other count uses `fields`. `(Name ..)` spills the fields. A short list of field names binds those fields. This error is a wrong count of other patterns.
+The nested constructor pattern has the wrong number of field patterns. One field uses `field`; any other count uses `fields`.
 
-Fix: pass that many fields. `Just` takes one: `(Just x)`. Parentheses keep one slot when the field is itself a pattern. `(Just ..)` spills that field.
+Fix: pass one pattern per field, or write the bare constructor name `NAME` when you only want to match its tag (for example `Just` or `(Just 0)`). Patterns leave the value on the stack; unpack fields in the body with `NAME>>` or `field>>`.
 
 ## PL0077
 
@@ -929,9 +929,9 @@ Fix: write `Pair frs : a, snd : b`. A constructor with one field stays a bare ty
 
 `a single field has no name`
 
-A constructor with one field was written `value : Type`. The name of that field belongs in the equation, not in the declaration.
+A constructor with one field was written with a field name. A single-field constructor has no field label and is unpacked directly with `Ctor>>`.
 
-Fix: write `Some a` or `Effect ( -- a )`.
+Fix: write `Just a` or `Effect ( -- a )`.
 
 ## PL0119
 
@@ -939,7 +939,7 @@ Fix: write `Some a` or `Effect ( -- a )`.
 
 `name>>` or `>>name` needs that field on every constructor, with the same type. `None` has no `text`. A field that one constructor has and another lacks is the same error. Two constructors that both have the name, with different types, are the same error.
 
-Fix: read it after that constructor's check, `Sent -> body>>`. A field every constructor has is `name>>` with no match. A quotation does not see the check.
+Fix: read it after that constructor's check, `Sent -> body>>` (or inside an inline combinator such as `[ body>> ] dip`). A field every constructor has is `name>>` with no match. A first-class quotation returned as a value does not see the check.
 
 ## PL0120
 
@@ -947,7 +947,7 @@ Fix: read it after that constructor's check, `Sent -> body>>`. A field every con
 
 The type or the narrowed constructor has no field of this name. A one-field constructor such as `Effect` has no `name>>`. `None` has no field `a`.
 
-Fix: use the field's name. Name the one field in the equation, `(Just x)`, or spill it with `(Just ..)`.
+Fix: use the field's name, or unpack a one-field constructor with `Ctor>>` (for example `Just -> Just>>`).
 
 ## PL0121
 
@@ -1011,11 +1011,11 @@ This code is not produced. The `@` list may stand anywhere in the file. A second
 
 ## PL0129
 
-`plylang compile needs ply.entry and a main of scheme ( -- Unit ) or a place`
+`plylang compile needs ply.entry with top-level code`
 
-`plylang compile` writes one page script. `ply.entry` names that module, or `--entry` names it for one run. A `main` of scheme `( -- Unit )` is the root, and the script calls it. A module with no `main` and at least one place roots the script at those places and does not call `main`. A module with neither is this error.
+`plylang compile` writes one page script. `ply.entry` names the entry module, or `--entry` names it for one run. That module must contain executable top-level code or variables.
 
-Fix: set `ply.entry` to that module, or pass `--entry`. Give the module a `main` of scheme `( -- Unit )`, or a place. A `main` with another scheme is PL0115.
+Fix: set `ply.entry` to a module with top-level executable code, or pass `--entry`.
 
 ## PL0130
 
@@ -1051,35 +1051,35 @@ Fix: put the names on their own `~` line, or list them instead of `: Alias`.
 
 ## PL0134
 
-`place NAME is not ready`
+`variable NAME is not ready`
 
-The program under `= NAME` reads `NAME`, writes `=NAME`, binds `=>NAME`, or mentions a place that is declared later. A word that program calls counts the same way when the word reads or writes the place. That program runs once, when the module loads, and this place's frame does not exist until the program has finished. A later place is still empty.
+Top-level code reads or writes `NAME` before its `:` declaration has run, either directly or through a word it calls during module load.
 
-Fix: fill the place from a value that does not use it. A word below the declaration may read and write it.
+Fix: declare `.NAME :` before executing top-level code that uses it.
 
 ## PL0135
 
-`no place NAME`
+`no variable NAME`
 
-`=NAME` or `=>NAME` names a place, and `NAME` is not one. A place is `= NAME Type` in this file, or a place whose reader this file imports. Importing the reader also opens `=NAME` and `=>NAME`.
+`.NAME =` updates `NAME`, and no variable with that name exists in scope (either declared locally with `:`, declared at module top level, or imported from another module).
 
-Fix: declare the place, or import its reader. `NAME` alone reads it. The glued word writes or binds.
+Fix: declare the variable with `:` first, or import it from its defining module.
 
 ## PL0136
 
 `pattern NAME needs a field name or ..`
 
-`(Page)` names no field. A short pattern that is not a list of field names, such as `(Page id _)` or `(Page (Some x))`, is the same error. `(None)` and `(LT)` stay legal: a constructor with no fields leaves nothing.
+A parenthesized constructor pattern `(Page)` gave no field patterns for a constructor that carries fields. `(Nothing)` and `(LT)` stay legal because a constructor with no fields expects zero field patterns.
 
-Fix: keep the value with `Page`, spill every field with `(Page ..)`, or name the fields, `(Page id paths)`. Do not mix `..` with field names.
+Fix: match the constructor bare (`Page`), or supply one nested pattern per field (`(Page _ _)`). Unpack fields in the body with `Page>>` or `field>>`.
 
 ## PL0137
 
 `pattern cannot test TYPE`
 
-`(Some (Option Num) value)` asks whether the field is `(Option Num)`. A visible `Nullary`, `Unary`, or `Binary` instance can test a value: `Num ->`, `(Array Num)`, or `Buffer ->` when that module defines `Nullary`. A type with constructors is not that test, and the value is not already `TYPE`.
+`(Some (Option Num))` asks whether the field is `(Option Num)`. A visible `Nullary`, `Unary`, or `Binary` instance can test a value: `Num ->`, `(Array Num)`, or `Buffer ->` when that module defines `Nullary`. A type with constructors is not that test, and the value is not already `TYPE`.
 
-Fix: match a constructor, or a service instance this module can see, `(Some (Array Num) items)` or `Array ->`. When the value is already `TYPE`, there is nothing to test.
+Fix: match a constructor, or a service instance this module can see, `(Some (Array Num))` or `Array ->`. When the value is already `TYPE`, there is nothing to test.
 
 ## PL0138
 
@@ -1141,9 +1141,9 @@ Fix: put a digit of the same base on each side (`1_000`, `0xFF_FF`), or drop the
 
 `NAME is one of several constructors`
 
-`Ctor>>` unpacks a single-constructor data type or newtype onto the stack (`Sum>>`, `Pair>>`). On a type with several constructors, `Ctor>>` is only valid inside a clause arm that already narrowed that slot to `Ctor`.
+`Ctor>>` unpacks a single-constructor data type or newtype onto the stack (`Sum>>`, `Pair>>`). On a type with several constructors, `Ctor>>` is only valid inside a clause arm that already narrowed that slot to `Ctor` (including nested constructor refinements like `(Just (Just _)) -> Just>> Just>>` and inline combinators like `Just Just -> [ Just>> ] bia equal`).
 
-Fix: match the constructors in equation clauses (`(Just ..) ->`), or narrow the slot first (`Just -> Just>>`).
+Fix: narrow the slot in a match clause first (`Just -> Just>>`).
 
 ## PL0146
 
@@ -1168,3 +1168,19 @@ Fix: declare the target type with `==`, or implement the instance manually witho
 Forwarding an instance through a `newtype` (`# ... ==`) exposes the underlying representation at call sites, so the `newtype`'s constructor `CTOR` must be visible (imported when the type comes from another module, and listed on `@` when the instance is exported).
 
 Fix: list `CTOR` on `@` (or import it), or implement the instance manually without `==`.
+
+## PL0149
+
+`local type NAME escapes its scope`
+
+A type declared locally inside a word or quotation (`.NAME ( ... ) ;`) appears in the enclosing word's return type or in an outer variable's type.
+
+Fix: unpack or convert the local value before leaving the scope, or declare the type at module top level.
+
+## PL0150
+
+`polymorphic word NAME needs a literal quotation`
+
+A word whose signature carries class constraints (`=>`) must be given a literal quotation `[ ... ]` (either `.NAME ( ... ) [ ... ] ::` or `[ ... ] .NAME ( ... ) ::`) so the compiler can add hidden dictionary parameters.
+
+Fix: write the body as a literal quotation `[ ... ]`, or use a concrete type signature without `=>` when assembling a quotation on the stack.

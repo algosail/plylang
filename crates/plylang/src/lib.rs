@@ -15,7 +15,7 @@ pub mod surface;
 mod test_run;
 pub mod token;
 
-pub const LANGUAGE_VERSION: u32 = 1;
+pub const LANGUAGE_VERSION: u32 = 2;
 
 pub use ast::Module;
 pub use build::{
@@ -29,7 +29,7 @@ pub use check::{check, javascript, KnownModule, ResolvedImport, StackAt};
 pub use codes::Error;
 pub use diagnostic::{Diagnostic, Hint, Related};
 pub use docs::write_docs;
-pub use parser::{is_lower, is_upper, parse};
+pub use parser::{is_lower, is_upper, parse, parse_recovering};
 pub use paths::{mode_from_path, module_name_from_path, ParseMode};
 pub use span::{byte_offset, utf16_position};
 pub use test_run::test_package;

@@ -1,4 +1,4 @@
-//! JavaScript import header, and the Node guard around `main`.
+//! JavaScript import header.
 
 use std::collections::HashSet;
 use std::fs;
@@ -7,11 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use crate::anf::{js_ident, referenced_words, AnfModule, MethodHome};
-use crate::ast::{Def, Exports, Import, Item, Module, Type};
-use crate::codes::Error;
-use crate::diagnostic::Diagnostic;
+use crate::ast::{Exports, Import, Item, MethodImpl, Module, TermNode};
 
-use super::{classify, located, module_key_of, BuildError, Session, Spec, ENTRY_WORD};
+use super::{classify, module_key_of, Session, Spec};
 
 impl Session {
     pub(super) fn js_header(&self, id: usize, from_js: &Path, anf: &AnfModule) -> String {
@@ -331,12 +329,10 @@ impl Session {
         import.bindings(self.value_surface(dep))
     }
 
-    /// `ply_set_` and `ply_bind_` come from the module that declares the place.
+    /// `ply_set_` comes from the module that declares the variable.
     /// A facade that only reexports the reader is not that module.
     fn place_helper(&self, id: usize, name: &str) -> Option<(usize, String)> {
-        let local = name
-            .strip_prefix("ply_set_")
-            .or_else(|| name.strip_prefix("ply_bind_"))?;
+        let local = name.strip_prefix("ply_set_")?;
         let mut seen = HashSet::new();
         self.place_defining(id, local, &mut seen)
     }
@@ -352,9 +348,9 @@ impl Session {
         }
         if self.units[id]
             .module
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Place(place) if place.name == local))
+            .top_var_decls()
+            .into_iter()
+            .any(|(name, _, _, _)| name == local)
         {
             return Some((id, local.to_string()));
         }
@@ -373,7 +369,7 @@ impl Session {
 
     /// A referenced name that was not already grouped. An import binds
     /// `(remote, local)`. An instance word keeps its own name.
-    /// A place helper's remote name is the defining module's `ply_set_` or `ply_bind_`.
+    /// A variable setter's remote name is the defining module's `ply_set_`.
     fn extra_pair(
         &self,
         _id: usize,
@@ -386,12 +382,7 @@ impl Session {
             return (home.remote.clone(), home.local.clone());
         }
         if let Some((_, canon)) = self.place_helper(_id, name) {
-            let prefix = if name.starts_with("ply_bind_") {
-                "ply_bind_"
-            } else {
-                "ply_set_"
-            };
-            return (format!("{prefix}{canon}"), name.to_string());
+            return (format!("ply_set_{canon}"), name.to_string());
         }
         for (import, dep) in imports.iter().zip(deps) {
             if let Some((remote, _)) = import
@@ -490,7 +481,7 @@ fn publish_names(module: &Module) -> HashSet<String> {
 
 fn local_runtime_names(module: &Module) -> HashSet<String> {
     let mut names = HashSet::new();
-    for item in &module.items {
+    for (item_index, item) in module.items.iter().enumerate() {
         match item {
             Item::Data(data) => {
                 for ctor in &data.ctors {
@@ -500,12 +491,33 @@ fn local_runtime_names(module: &Module) -> HashSet<String> {
             Item::Def(def) => {
                 names.insert(def.name.clone());
             }
-            Item::Place(place) => {
-                names.insert(place.name.clone());
-                names.insert(format!("ply_set_{}", place.name));
-                names.insert(format!("ply_bind_{}", place.name));
+            Item::Var(var) => {
+                names.insert(var.name.clone());
+                names.insert(format!("ply_set_{}", var.name));
             }
-            Item::Class(_) | Item::Instance(_) | Item::Synonym(_) | Item::Probe(_) => {}
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::VarDecl { name, .. } => {
+                            names.insert(name.clone());
+                            names.insert(format!("ply_set_{name}"));
+                        }
+                        TermNode::LocalDef(def) => {
+                            names.insert(def.name.clone());
+                            names.insert(format!("ply_set_{}", def.name));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Item::Instance(instance) => {
+                for method in &instance.methods {
+                    if matches!(method.body, MethodImpl::Quote(_)) {
+                        names.insert(crate::surface::inline_method_word(item_index, &method.name));
+                    }
+                }
+            }
+            Item::Class(_) | Item::Synonym(_) | Item::Probe(_) => {}
         }
     }
     names
@@ -623,84 +635,4 @@ pub(super) fn relative_specifier(from_file: &Path, to_file: &Path) -> String {
     } else {
         format!("./{spec}")
     }
-}
-
-pub(super) fn reject_bad_entry(module: &Module) -> Result<(), Diagnostic> {
-    match entry_def(module) {
-        Some(def) if !accepts_entry(def) => Err(Diagnostic::new(def.name_span, Error::EntryWord)),
-        _ => Ok(()),
-    }
-}
-
-pub(super) fn apply_entry(
-    path: &Path,
-    source: &str,
-    module: &Module,
-    js: String,
-) -> Result<String, BuildError> {
-    match entry_def(module) {
-        Some(def) if accepts_entry(def) => Ok(with_entry_guard(js)),
-        Some(def) => Err(located(
-            path,
-            source,
-            Diagnostic::new(def.name_span, Error::EntryWord),
-        )),
-        None => Ok(js),
-    }
-}
-
-pub(super) fn entry_def(module: &Module) -> Option<&Def> {
-    module.items.iter().find_map(|item| match item {
-        Item::Def(def) if def.name == ENTRY_WORD => Some(def),
-        _ => None,
-    })
-}
-
-/// `( -- Unit )`, including a word left off the `@` list. No constraints, no effects, no inputs.
-pub(super) fn accepts_entry(def: &Def) -> bool {
-    let scheme = &def.scheme;
-    if !scheme.constraints.is_empty() || scheme.effect.effects.is_some() {
-        return false;
-    }
-    scheme.effect.input.items.is_empty()
-        && matches!(
-            scheme.effect.output.items.as_slice(),
-            [Type::Ctor(name)] if name == "Unit"
-        )
-}
-
-/// `main` runs when Node started this file. `import.meta.main` is that check.
-/// The guard imports nothing: a module with `main` is still imported by other
-/// files, and those importers must not gain `node:fs`.
-pub(super) fn with_entry_guard(js: String) -> String {
-    let call = entry_guard(&js);
-    let mut js = js;
-    if !js.ends_with('\n') {
-        js.push('\n');
-    }
-    js.push_str(&call);
-    js
-}
-
-fn entry_guard(js: &str) -> String {
-    let mut used = Vec::new();
-    let flag = take_js_name(js, &mut used, "plyIsEntry");
-    let call = js_ident(ENTRY_WORD);
-    format!("let {flag} = import.meta.main === true;\nif ({flag}) {call}();\n")
-}
-
-fn take_js_name(js: &str, used: &mut Vec<String>, base: &str) -> String {
-    let mut name = base.to_string();
-    let mut n = 2u32;
-    while js_word(js, &name) || used.iter().any(|have| have == &name) {
-        name = format!("{base}{n}");
-        n += 1;
-    }
-    used.push(name.clone());
-    name
-}
-
-fn js_word(js: &str, name: &str) -> bool {
-    js.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .any(|word| word == name)
 }

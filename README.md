@@ -2,7 +2,7 @@
 
 Ply is a concatenative language. A program is a sequence of words. A word takes values off the single stack and puts new ones on. The type of a word is that transformation. In stack notation the top is always on the right.
 
-The compiler translates a module into JavaScript. There is no separate virtual machine. The language version is 1. There are no subtypes: two types are compatible when they unify.
+The compiler translates a module into JavaScript. There is no separate virtual machine. The language version is 2. Syntax is whitespace-independent and postfix: newlines and spaces are interchangeable everywhere except inside single-line `/` and `//` comments. There are no subtypes: two types are compatible when they unify.
 
 This text walks through the language once, with a short example of each feature.
 
@@ -13,16 +13,15 @@ The repository contains the `plylang` compiler and the `plylang-ls` server. They
 A signature says what a word takes and what it puts. The tail under that prefix stays in place.
 
 ```ply
-~ "@plylang/prelude/Classes/Arithmetic" add
-~ "@plylang/prelude/Data/Num"
+"@plylang/prelude/Classes/Arithmetic" ( add ) ~
+"@plylang/prelude/Data/Num" ~
 
-: double ( Num -- Num )
-  dup add
+.double ( Num -- Num ) [ dup add ] ::
 ```
 
 The body runs from left to right. A number is on the stack. `dup` copies the top. `add` takes both numbers and puts the sum.
 
-A word starts with `:`. Then `foreign` may appear, followed by the name and the scheme in parentheses. Spaces inside the parentheses do not matter. The body may continue on the same line: `: double ( Num -- Num ) dup add`.
+A symbol starts with `.` and names a declaration, variable, class method, named constructor field, import rename, or module alias. A word ends with `::` and takes its name, its scheme in parentheses, and its body in `[ ... ]`: `.inc ( Num -- Num ) [ 1 add ] ::`. The quotation may also stand before the name: `[ 1 add ] .inc ( Num -- Num ) ::`. A word's quotation can even be built on the stack: `1 [ add ] cons .inc ( Num -- Num ) ::`. Spaces and line breaks inside or between forms do not matter. A foreign word has no body and ends with `**`: `.lte_num ( Num Num -- Bool ) **`.
 
 A name in a scheme is one slot. `Num Num` is two slots. `Maybe a` is also two: the constructor needs an argument, and that argument is written in parentheses, `(Maybe a)`. `(Num)` is the same type as `Num`.
 
@@ -53,20 +52,15 @@ Operations on these values are imported. This text does not list them.
 These words are built in. They need no import. On a stack `x y` the top is `y`:
 
 ```ply
-: copy ( a -- a a )
-  dup
+.copy ( a -- a a ) [ dup ] ::
 
-: gone ( a b -- a )
-  drop
+.gone ( a b -- a ) [ drop ] ::
 
-: flipped ( a b -- b a )
-  swap
+.flipped ( a b -- b a ) [ swap ] ::
 
-: top ( a b -- b )
-  nip
+.top ( a b -- b ) [ nip ] ::
 
-: again ( a b -- a b a )
-  over
+.again ( a b -- a b a ) [ over ] ::
 ```
 
 The same permutations as in Factor follow, with names made of letters: `dupd`, `swapd`, `tuck`, `pick`, `rot`, `unrot`, `dup2`, `drop2`, `nip2`, `swap2`, `over2`. A name does not start with a digit, so the pair is written `dup2`. On `x y z` with `z` on top, `rot` yields `y z x` and `unrot` yields `z x y`.
@@ -76,13 +70,13 @@ The same permutations as in Factor follow, with names made of letters: `dupd`, `
 `[ ... ]` is a value. It does not capture the stack outside, and it does not run by itself. Square brackets are a quotation. An array is written in angle brackets.
 
 ```text
-: call ( ..s (..s -- ..t) -- ..t )
-: dip ( ..s a (..s -- ..t) -- ..t a )
-: keep ( ..s a (..s a -- ..t) -- ..t a )
-: bi ( ..s a (a -- b) (a -- c) -- ..s b c )
-: if ( ..s Bool (..s -- ..t) (..s -- ..t) -- ..t )
-: quote ( ..s a -- ..s (-- a) )
-: cons ( ..r a (..s a -- ..t) -- ..r (..s -- ..t) )
+.call  ( ..s (..s -- ..t) -- ..t ) ::
+.dip   ( ..s a (..s -- ..t) -- ..t a ) ::
+.keep  ( ..s a (..s a -- ..t) -- ..t a ) ::
+.bi    ( ..s a (a -- b) (a -- c) -- ..s b c ) ::
+.if    ( ..s Bool (..s -- ..t) (..s -- ..t) -- ..t ) ::
+.quote ( ..s a -- ..s (-- a) ) ::
+.cons  ( ..r a (..s a -- ..t) -- ..r (..s -- ..t) ) ::
 ```
 
 `call` takes a quotation and runs it on the rest. `dip` hides the value under the quotation, runs the quotation, and returns what it hid to the top. `dip2` and `dip3` hide two and three values. `keep` runs the quotation and returns the value it took. `keep2` returns two.
@@ -96,23 +90,24 @@ The same permutations as in Factor follow, with names made of letters: `dupd`, `
 `cons` pushes a value and then runs a quotation. The value sits under the quotation, so `5 [ 1 add ] cons` is a quotation of type `(-- Num)` that pushes five and then adds one. The call site does not name that value.
 
 ```ply
-~ "@plylang/prelude/Classes/Setoid" equal
-~ "@plylang/prelude/Classes/Subtractable" sub
-~ "@plylang/prelude/Classes/Arithmetic" multiply
-~ "@plylang/prelude/Data/Num"
+"@plylang/prelude/Classes/Setoid" ( equal ) ~
+"@plylang/prelude/Classes/Subtractable" ( sub ) ~
+"@plylang/prelude/Classes/Arithmetic" ( multiply ) ~
+"@plylang/prelude/Data/Num" ~
 
-: fact ( Num -- Num )
+.fact ( Num -- Num ) [
   dup 0 equal [ drop 1 ] [ dup 1 sub fact multiply ] if
+] ::
 ```
 
 Zero is replaced by one. Otherwise `n` and `n - 1` remain on the stack, the recursive `fact` computes the second, and `multiply` multiplies.
 
-Names before `->` name stack values. The left name is the deeper value, the right name is the top. A quotation sees these names, and they are not part of the input. A clause that only renames the stack, and whose names do not appear in a quotation, is ordinary stack code written without `->`.
+Names before `->` name stack values. The left name is the deeper value, the right name is the top. A nested quotation sees these names, and they are not part of its stack input. `[ x y -> x y add ]` is an ordinary quotation that names its two inputs.
 
 ```ply
-: curry ( a (a b -- c) -- (b -- c) )
-  x q ->
-    [ x swap q call ]
+.curry ( a (a b -- c) -- (b -- c) ) [
+  x q -> [ x swap q call ]
+] ::
 ```
 
 This is an ordinary word of a module. It is not built into the compiler.
@@ -121,40 +116,49 @@ This is an ordinary word of a module. It is not built into the compiler.
 
 ## Pattern matching
 
-When the first line of a body is patterns and `->`, the whole body is equations. The right-hand pattern is the top. A name takes a slot. A literal is compared with the value and taken. `_` matches any value and leaves it. The first match wins. A value cannot be matched in the middle of a body: write a separate word for that, and make its whole body equations.
+A quotation whose body opens with patterns and `->` is a match quotation. Arms are separated by `,`, with an optional trailing comma. Match quotations are first-class values: a match quotation can be the body of a word, passed to a higher-order word such as `map`, or run inline with `call`. The right-hand pattern is the top. A name takes a slot. A literal is compared with the value and taken. `_` matches any value and leaves it. The first match wins.
 
 ```ply
-: toString ( Bool -- Str )
-  true -> "true"
+.toString ( Bool -- Str ) [
+  true -> "true",
   false -> "false"
+] ::
 ```
 
-`true` together with `false` covers `Bool`. `unit` covers `Unit`. A literal of `Num`, `Int`, or `Str` does not. `Num ->`, `Int ->`, `Str ->`, `Bool ->`, `Array ->`, and `Unit ->` match a visible `Nullary` or `Unary` instance and leave the value. The test calls that instance's word. On a wider type they do not cover the slot, so a later name or `_` remains. The arm sees the word's signature with that shape filled in. The other arms do not. A `; foreign` type is matched the same way when its module defines `Nullary`, `Unary`, or `Binary`.
+```ply
+/ Inline match quotation passed to `map` or run with `call`.
+[ (Just x) -> x inc, (Nothing ..) -> 0 ]
+```
+
+`true` together with `false` covers `Bool`. `unit` covers `Unit`. A literal of `Num`, `Int`, or `Str` does not. `Num ->`, `Int ->`, `Str ->`, `Bool ->`, `Array ->`, and `Unit ->` match a visible `Nullary` or `Unary` instance and leave the value. The test calls that instance's word. On a wider type they do not cover the slot, so a later name or `_` remains. The arm sees the scheme with that shape filled in. The other arms do not. A foreign type declared with `*` is matched the same way when its module defines `Nullary`, `Unary`, or `Binary`.
 
 A bare constructor checks the tag and leaves the value. `(Ctor ..)` spills every field, last on top. `(Just x)` names the one field and does not put it until the name is mentioned. `(Person n _)` is positional: the first field is kept under `n` and the second stays off the stack. `(Person age name)` binds by name, in either order, when every name is a field. `(Person)` is an error. `(Some (Array Num) items)` checks that the field is an array of numbers and names that array. The check runs when the field's type is still open. `(Some (Num) ..)` checks and spills that number. `(Some (Num) _)` only checks. `(Array x)` does not bind `x`.
 
 An array in a pattern has a fixed length. `<>` matches only the empty array. One length does not cover every `Array`.
 
 ```ply
-: isEmpty ( (Array a) -- Bool )
-  <> -> true
+.isEmpty ( (Array a) -- Bool ) [
+  <> -> true,
   _ -> drop false
+] ::
 ```
 
 ## Data
 
-`;` in column 0 names an algebraic type. A constructor is a word. A type and a word with one name live in different spaces.
+`;` declares an algebraic type: `.Name ( [params.] Ctors ) ;`. A constructor is a word. A type and a word with one name live in different spaces.
 
 ```ply
-; Maybe a = Nothing | Just a
+.Maybe ( a. Just a | Nothing ) ;
 
-: fromMaybe ( a (Maybe a) -- a )
-  (Nothing ..) ->
+.fromMaybe ( a (Maybe a) -- a ) [
+  (Nothing ..) ->,
   (Just ..) -> nip
+] ::
 
-: mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) )
-  (Nothing ..) q -> q drop Nothing
+.mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) ) [
+  (Nothing ..) q -> q drop Nothing,
   (Just x) q -> x q call Just
+] ::
 ```
 
 The empty body of the `(Nothing ..)` branch leaves the fallback value. For `Just`, `(Just ..)` puts the field above it, and `nip` drops what is underneath. In `mapMaybe` the quotation is the top: `q` names it, and `(Just x)` names the field. A bare `Just` would leave the `Maybe` in place.
@@ -162,24 +166,26 @@ The empty body of the `(Nothing ..)` branch leaves the fallback value. For `Just
 A list with its own structure is a separate type. The head sits in the constructor, and the tail is another value of that type.
 
 ```ply
-; List a = Nil | Cons head : a, tail : (List a)
+.List ( a. Nil | Cons .head a .tail (List a) ) ;
 ```
 
-A `|` may stand before the first constructor, so every arm starts in the same column.
+A `|` may stand before the first constructor.
 
-Zero fields and one field have no names. `Nothing` stores nothing. `Just a` stores one value, and the equation names it. Two or more fields are `name : Type`, separated by commas. A second positional type is [PL0117](docs/Errors.md#pl0117). One named field is [PL0118](docs/Errors.md#pl0118).
+Zero fields and one field have no names. `Nothing` stores nothing. `Just a` stores one value, and the equation names it. Two or more fields are `.name Type`, separated by whitespace. A second positional type is [PL0117](docs/Errors.md#pl0117). One named field is [PL0118](docs/Errors.md#pl0118).
 
 ```ply
-; Pair a b = Pair frs : a, snd : b
+.Person ( Person .name Str .age Num ) ;
 
-: frs ( a b. (Pair a b) -- a )
-  frs>>
+.Pair ( a b. Pair .frs a .snd b ) ;
 
-: setSnd ( a b. (Pair a b) b -- (Pair a b) )
-  >>snd
+.frs ( a b. (Pair a b) -- a ) [ frs>> ] ::
+
+.setSnd ( a b. (Pair a b) b -- (Pair a b) ) [ >>snd ] ::
 ```
 
-`Pair` the word takes the fields in that order, last on top. `frs>>` consumes the pair and leaves the field. When the pair is still needed, copy it first: `dup frs>>`. `>>snd` takes the new field above the pair and returns a new pair. The previous pair is a separate value. A field on every constructor, with the same type, is `name>>`. A field of one constructor is read after that constructor's check: `Sent -> body>>`. `name>>` on `Maybe` is [PL0119](docs/Errors.md#pl0119). `frs>>` on `Int`, on a type variable, or on a synonym of `Num` is [PL0063](docs/Errors.md#pl0063). A missing field is [PL0120](docs/Errors.md#pl0120). `(Page)` is [PL0136](docs/Errors.md#pl0136).
+`Pair` the word takes the fields in that order, last on top. `Pair>>` unpacks a `Pair` onto the stack, pushing its fields in declaration order with the last field on top. `Ctor>>` works on any single-constructor data type or newtype, and on a constructor of a sum type after checking its tag (`Just -> Just>>`). Unpacking a constructor of a multi-constructor type without checking its tag is [PL0145](docs/Errors.md#pl0145).
+
+`frs>>` consumes the pair and leaves the field. When the pair is still needed, copy it first: `dup frs>>`. `>>snd` takes the new field above the pair and returns a new pair. The previous pair is a separate value. A field on every constructor, with the same type, is `name>>`. A field of one constructor is read after that constructor's check: `Sent -> body>>`. `name>>` on `Maybe` is [PL0119](docs/Errors.md#pl0119). `frs>>` on `Int`, on a type variable, or on a synonym of `Num` is [PL0063](docs/Errors.md#pl0063). A missing field is [PL0120](docs/Errors.md#pl0120). `(Page)` is [PL0136](docs/Errors.md#pl0136).
 
 In JavaScript a constructor with no fields is `{ $$tag: "Nothing" }`. One field is `(value) => ({ $$tag: "Just", value })`. Named fields are properties: `(v0, v1) => ({ $$tag: "Pair", frs: v0, snd: v1 })`. The key is `$$tag` so a field named `tag`, and a `tag` property from another system, stay separate. `$` cannot start a Ply name.
 
@@ -192,107 +198,154 @@ The text between the angles is a program. It starts from an empty stack and does
 A word that walks an array is imported. In the example the quotation sits on top. The name comes from one module, and the instance for the array comes from another.
 
 ```ply
-~ "@plylang/prelude/Classes/Functor" map
-~ "@plylang/prelude/Classes/Arithmetic" add
-~ "@plylang/prelude/Data/Num"
-~ "@plylang/prelude/Data/Array"
+"@plylang/prelude/Classes/Functor" ( map ) ~
+"@plylang/prelude/Classes/Arithmetic" ( add ) ~
+"@plylang/prelude/Data/Num" ~
+"@plylang/prelude/Data/Array" ~
 
-: shifted ( -- (Array Num) )
+.shifted ( -- (Array Num) ) [
   < 1 2 3 > [ 1 add ] map
+] ::
 ```
 
 The bare import of `Data/Array` brings the instances of that module and brings no names. The result is `2`, `3`, `4`. `dup` of an array shares the JavaScript reference. A word that writes returns a new array, and the input stays.
 
 ## A name for a type
 
-`-` names a type that already exists. The right-hand side follows immediately. It is the same type, and the name has no constructor.
+`-` names a type that already exists: `.Alias ( [params.] Type ) -`. It is the same type, and the name has no constructor.
 
 ```ply
-; Person = Person name : Str, age : Num
-- Human Person
+.Person ( Person .name Str .age Num ) ;
+.Human ( Person ) -
 
-: older ( Human -- Human )
-  37 >>age
+.older ( Human -- Human ) [ 37 >>age ] ::
 ```
 
-Parameters are written as they are on a type: `- Twin a (Pair a a)`. In a slot a synonym is saturated, `(Twin Num)`.
+Parameters stand before a dot inside the parentheses: `.PairOf ( a. Pair a a ) -`. In a slot a synonym is saturated, `(PairOf Num)`.
 
 ## Wrapper
 
-`;` with `==` is a distinct type with one constructor and one field. It does not unify with the field. In JavaScript the constructor returns its argument as it is.
+`==` declares a distinct newtype with one constructor and one field: `.Name ( [params.] Ctor Field ) ==`. It does not unify with the field. In JavaScript the constructor returns its argument as it is, and `Ctor>>` unpacks it with zero overhead.
 
 ```ply
-~ "@plylang/prelude/Classes/Arithmetic" add
-~ "@plylang/prelude/Data/Num"
+"@plylang/prelude/Classes/Arithmetic" ( add ) ~
+"@plylang/prelude/Data/Num" ~
 
-; Age == Age Num
+.Sum ( a. Sum a ) ==
 
-: older ( Age -- Age )
-  (Age ..) -> 1 add Age
+.addSum ( (Sum Num) (Sum Num) -- (Sum Num) ) [
+  [ Sum>> ] dip Sum>> add Sum
+] ::
 ```
 
-Zero fields, two fields, or two constructors do not fit `==`. A type with `=` is for those.
+Zero fields, two fields, or two constructors do not fit `==`. A data declaration `;` is for those.
 
 ## Dictionary
 
 `(StrMap a)` comes from `@plylang/prelude/Data/StrMap`. The key is `Str`. The program chooses the key when it runs, and the type does not name that key. There is no literal. An empty dictionary in JavaScript is `Object.create(null)`.
 
 ```ply
-~ "@plylang/prelude/Data/StrMap" StrMap, emptyStrMap, insertStrMap
+"@plylang/prelude/Data/StrMap" ( StrMap, emptyStrMap, insertStrMap ) ~
 
-: ages ( -- (StrMap Num) )
+.ages ( -- (StrMap Num) ) [
   emptyStrMap "Ada" 36 insertStrMap
+] ::
 ```
 
 The order in the example is the dictionary, the key, and the value on top.
 
-## Classes
+## Variables and local declarations
 
-`&` declares a class. A method is written without a colon. A constraint is not written in the class text: the compiler adds it. `#` declares an instance. The head is the type after the class name. Superclasses stand to the left of `=>`. A subclass constraint brings a superclass method when that method's name is imported. Several constraints in a scheme are separated by a comma.
+`:` pops the top value and declares a mutable variable. An explicit type may appear in parentheses before `:`. `=` pops the top value and updates that variable.
 
 ```ply
-& Equal a
-  equal ( a a -- Bool )
+0 .counter :
+Nothing .opt ( Maybe Num ) :
 
-& Equal a => Ordered a
-  before ( a a -- Bool )
+.inc ( -- Num ) [
+  counter 1 add dup .counter =
+] ::
+```
+
+Reading `counter` pushes a snapshot of its current value `( -- Num )`: a later update does not change a value already on the stack. `1 .counter =` updates `counter` `( Num -- )`. A variable imported under a module alias is updated as `10 .Mod:counter =`. Variable names are unique within their scope. Module-level variables are initialized when the module loads, may be listed in `@`, and may be imported by other modules.
+
+Inside a word or quotation body, local declarations introduce bindings scoped to that block: local words with `::` (including recursive helpers and stack-computed words), local variables with `:` and `=`, and local types with `;`, `==`, and `-`. Local variables may be captured and updated by inner quotations. A local type cannot escape its scope ([PL0149](docs/Errors.md#pl0149)).
+
+```ply
+.factLocal ( Num -- Num ) [
+  .loop ( Num Num -- Num ) [
+    over 1 lte
+    [ nip ]
+    [ over multiply [ 1 sub ] dip loop ]
+    if
+  ] ::
+  1 loop
+] ::
+```
+
+## Classes
+
+`&` declares a class: `.Name ( params. [Super =>] .method ( scheme ) ... ) &`. A constraint on the class itself is not written in a method signature: the compiler adds it. Superclasses stand to the left of `=>`. A subclass constraint brings a superclass method when that method's name is imported. Several constraints in a scheme are separated by a comma.
+
+```ply
+.Setoid ( a. .equal ( a a -- Bool ) ) &
+
+.Ord ( a. Setoid a => .lte ( a a -- Bool ) ) &
 ```
 
 ```ply
-~ "@plylang/prelude/Classes/Setoid" Setoid, equal
-~ "@plylang/prelude/Data/Num"
+"@plylang/prelude/Classes/Setoid" ( Setoid, equal ) ~
+"@plylang/prelude/Data/Num" ~
 
-: same ( Setoid a => a a -- Bool )
-  equal
+.same ( Setoid a => a a -- Bool ) [ equal ] ::
 ```
 
 The instance for numbers is declared in `@plylang/prelude/Data/Num`. The bare import brings the instances of that module and brings no names. That import gives `same` that instance.
 
-A hand-written instance is a word for each method. A module may write one when it defines the class, the type, or the wrapper in the head, or when the head contains a built-in constructor `Int`, `Num`, `Bool`, `Str`, `Unit`, or `Array`.
+`#` declares an instance. The header in parentheses holds any context before `=>`, one or more class names separated by commas, and the head type. A module may write an instance when it defines the class, the type, or the wrapper in the head, or when the head contains a built-in constructor `Int`, `Num`, `Bool`, `Str`, `Unit`, or `Array`.
+
+Each method in `[ ... ]` binds `.method` either to a word name or directly to an inline quotation:
 
 ```ply
-& Equal a
-  equal ( a a -- Bool )
+.Equal ( a. .equal ( a a -- Bool ) ) &
 
-; Box a = Mk a
+.Box ( a. Mk a ) ;
 
-: eqBox ( Equal a => (Box a) (Box a) -- Bool )
+.eqBox ( Equal a => (Box a) (Box a) -- Bool ) [
   (Mk x) (Mk y) -> x y equal
+] ::
 
-# Equal (Box a)
-  equal = eqBox
+( Equal a => Equal (Box a) ) [ .equal eqBox ] #
+
+( Equal Bool ) [
+  .equal [
+    true true -> true,
+    false false -> true,
+    _ _ -> drop drop false
+  ]
+] #
 ```
+
+Multiple classes sharing one head are listed with commas:
+
+```ply
+( Number a => Semigroup, Monoid (Sum a) ) [
+  .concat concat_sum
+  .empty empty_sum
+] #
+```
+
+A class with no methods takes an empty block or omits it: `( Monad Maybe ) [] #` or `( Monad Maybe ) #`. A newtype can forward an existing instance from its underlying type with `== #`, with no method block and zero wrapper overhead: `( Eq a => Eq (Sum a) ) == #`.
 
 A parameter of kind `Type -> Type` writes the constructor in the head.
 
 ```ply
-& Mapped f
-  map ( (f a) (a -- b) -- (f b) )
+.Mapped ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
 ```
 
-An instance of such a class begins with `# Mapped Box`.
+An instance of such a class is `( Mapped Box ) [ .map mapBox ] #`.
 
-Two classes with one head are written with a comma. An instance is not a name. Any import carries the instances of that module, and those instances pass along the next import. The word on the right of `=` stays in the file that writes `#` unless that name is also in the `@` list. The caller writes the class method. A module may write only instances. Its `@` list can be empty, and the build still includes that module.
+An instance is not a name. Any import carries the instances of that module, and those instances pass along the next import. A named word bound in `[ ... ]` stays in the file that writes `#` unless that name is also in the `@` list. The caller writes the class method. A module may write only instances. Its `@` list can be `() @`, and the build still includes that module.
 
 When an exported word has a constraint in its scheme, the method dictionary becomes the first argument in JavaScript.
 
@@ -300,24 +353,23 @@ When an exported word has a constraint in its scheme, the method dictionary beco
 
 One `*.ply` file is one module. The file itself has no name. The path from the source directory gives it: `src/Data/Maybe.ply` is called `Data.Maybe`. Each segment starts with a capital Latin letter.
 
-A module names what it publishes with one `@` list. The list may stand anywhere in the file. A name in the list leaves the file. Any other name stays in the file. The same list holds words, types, constructors, synonyms, classes, methods, and names brought in by an import. A type and its constructor share one entry when they share a name. Names are separated by commas. A bare `@` publishes no names. A module that writes an instance an importer can see is still built. A second `@` is a duplicate definition.
+A module names what it publishes with one `@` list: `( Maybe, Just, Nothing ) @`. The list may stand anywhere in the file. A name in the list leaves the file. Any other name stays in the file. The same list holds words, variables, types, constructors, synonyms, classes, methods, and names brought in by an import. A type and its constructor share one entry when they share a name. Names are separated by commas. `() @` publishes no names. A module that writes an instance an importer can see is still built. A second `@` is a duplicate definition.
 
 ```ply
-~ "Data/Maybe" Just, Nothing, fromMaybe
-~ "@algosail/example/Num" add
+"Data/Maybe" ( Maybe, fromMaybe .unwrap ) ~
+"Data/StrMap" .M ~
+"@algosail/example/Num" ( add ) ~
 
-@ Maybe, Nothing, Just, fromMaybe
+( Maybe, unwrap ) @
 ```
 
-Imports stay together and come before the first `:`, `;`, `-`, `&`, `#`, `?`, or `=`. A path inside this package is written from the source directory. A path into another package is a package specifier. The names after the path are what this file uses. `: Alias` brings every published name as `Alias:name`, and a call is `Alias:send`. `send : busSend` brings `send` as `busSend`. A bare path brings instances and no names. Writing the local name again in the `@` list publishes it. A colon in column 0 still starts a word.
+Imports end with `~`. A path inside this package is written from the source directory. A path into another package is a package specifier. A parenthesized list imports those names, with an optional `.local` rename (`fromMaybe .unwrap`). A symbol alias (`"Data/Maybe" .M ~`) brings every published name as `M:name`, and a call is `M:fromMaybe` (updating an aliased variable is `10 .M:counter =`). A bare `"Data/Maybe" ~` brings instances and no names. Writing a local name again in the `@` list publishes it.
 
-A word `main` with scheme `( -- Unit )` may stay off the list. Node still runs it when it starts that file.
+A comment starts with `/` and runs to the end of the line. It is the only newline-terminated construct in Ply. `//` at the first non-space of a line, directly above a declaration with no blank line between them, is the doc comment of that declaration. One space after `//` is not part of the text. A line that is only `//` keeps a paragraph break. A leading `//` block separated by a blank line at the top of a file is the module's description. A type has one text for all of its constructors. The lines above `&` are the text of the class. A `//` block inside a class directly above `.method` is the text of that method; a method without one keeps the class text in hover.
 
-A comment runs from `.` to the end of the line, when the dot is not inside `()`. `..` in column 0, directly above `:`, `;`, `-`, `&`, `?`, or `=`, is the text of that declaration. One space after `..` is not part of the text. A line that is only `..` keeps a paragraph break. A type has one text for all of its constructors. The lines above `&` are the text of the class. A `..` line at the start of an indented line, directly above a method, is the text of that method. A method without that line keeps the class text in the hover. A `..` line above `#` does not attach to the declaration.
+Each top-level declaration ends with its rune: `@` exports, `~` import, `;` data type, `==` newtype, `-` type synonym, `*` foreign type, `&` class, `#` instance, `::` word, `**` foreign word, `:` variable declaration, and `?` check.
 
-A declaration stands in column 0 and starts with `@`, `:`, `;`, `-`, `&`, `#`, `?`, `~`, or `=`.
-
-A place is one value the module keeps off the stack. `= base Num` declares it. The program under that line has scheme `( -- Num )` and runs once, when the module loads. After that, `base` reads the current frame `( -- Num )`. `=base` writes the top value `( Num -- )`. `=>base` runs the quotation under a new frame and restores the previous frame afterwards, including when the quotation throws: `( ..s Num ( ..s -- ..t ) -- ..t )`. The stored type is monomorphic. Importing `base` also opens `=base` and `=>base`. The program that fills the place does not read or write it.
+Executable terms may also stand at the top level of a module. They run in source order when the module loads, starting and ending with an empty stack. Top-level code initializes module-level variables and top-level stack-computed words, and acts as the program of an entry module.
 
 A package is described by `package.json`.
 
@@ -325,7 +377,7 @@ A package is described by `package.json`.
 {
   "name": "@algosail/example",
   "type": "module",
-  "ply": { "source": "src", "foreign": "foreign", "out": "dist", "language": 1 },
+  "ply": { "source": "src", "foreign": "foreign", "out": "dist", "language": 2 },
   "exports": {
     "./Data/Maybe": {
       "ply": "./dist/Data/Maybe.d.ply",
@@ -335,13 +387,16 @@ A package is described by `package.json`.
 }
 ```
 
-A `foreign` word has no body. Its implementation lives in the foreign directory, and the number of JavaScript parameters matches the input length. Leave it out of the `@` list when it stays in this file. A foreign word that receives an array or a `StrMap` does not change that value. It copies, then writes. `dup` shares the reference. `Cell` is the type of a shared cell.
+A foreign word ends with `**` and has no body. Its implementation lives in the foreign directory, and the number of JavaScript parameters matches the input length. Leave it out of the `@` list when it stays in this file. A foreign word that receives an array or a `StrMap` does not change that value. It copies, then writes. `dup` shares the reference. `Cell` is the type of a shared cell. A foreign type has no constructors and ends with `*`:
 
 ```ply
-: foreign length ( (Array a) -- Num )
+.Hub ( a. ) *
+.Gate () *
+
+.length ( (Array a) -- Num ) **
 ```
 
-The foreign directory is `foreign` when that directory exists, or the string `ply.foreign` when the field is set. It is required when the package has such a word. It lies inside the package and is distinct from the source directory and the output directory. The generated `.js` imports the implementation from there. Those files are not copied into `dist`. A new package writes `ply.language` and leaves `source`, `foreign`, and `out` unset: those directories are `src`, `foreign`, and `dist`. `ply.entry` names the module a pathless package import opens, and the `exports` key `.`. `plylang compile` writes one classic script for a page. Without `--out` that file is `script.js` in the output directory. `--entry`, `--out`, and `--foreign` override the entry module, the script path, and the foreign directory for that one run. They are not written back. The entry module's `main` of scheme `( -- Unit )` is the root, and the script calls `main()`. A module with no `main` and at least one place roots the script at those places and does not call `main`. The bindings that root reaches are inlined.
+The foreign directory is `foreign` when that directory exists, or the string `ply.foreign` when the field is set. It is required when the package has a `**` word. It lies inside the package and is distinct from the source directory and the output directory. The generated `.js` imports the implementation from there. Those files are not copied into `dist`. A new package writes `ply.language` (`2`) and leaves `source`, `foreign`, and `out` unset: those directories are `src`, `foreign`, and `dist`. `ply.entry` names the module a pathless package import opens, and the `exports` key `.`. `plylang compile` writes one classic script for a page. Without `--out` that file is `script.js` in the output directory. `--entry`, `--out`, and `--foreign` override the entry module, the script path, and the foreign directory for that one run. They are not written back. The entry module's top-level executable code is the root of the script, and the bindings it reaches are inlined.
 
 ```text
 plylang check [dir]
@@ -353,26 +408,26 @@ plylang check --parse <file>
 plylang check --js <file>
 ```
 
-`plylang check` checks every file under the source directory, the imports, `foreign`, and each `?` check. It writes no files. The default directory is the current one. `plylang build` checks the modules and writes them into the output directory. It leaves each `?` check out of that typecheck and out of both files. An import is written when the built program uses that name, when `@` re-exports it, or when an instance in this file binds that imported word. A `.js` file is written when the module has a JavaScript export, `main`, a place, or is `ply.entry`. A `.d.ply` file is written when `@` names something, or when the file writes an instance an importer can see. A file with an empty `@`, no such instance, and no `main`, place, or entry writes nothing, and a file already at that path is removed. A `.js` or `.d.ply` under the output directory is removed when its path is a module path and that source file is gone. Any other file stays, including the page script `script.js`. An empty directory under the output directory is removed. The output directory itself stays. `build` does not change `exports`. `plylang build --exports` refreshes the `ply` and `import` paths of modules already listed in `exports`. A source file is added when its name is passed, as in `plylang build --exports Data/Sheet`, or when `--all` is passed. `--all` adds each source module whose `@` names something, and each source module that writes an instance an importer can see. Several names may follow `--exports`. A name that is not a source file is an error, and this run writes nothing. Names that stay out of the list are printed under `not exported`. `plylang build --exports --check` prints that report and leaves `package.json` unchanged. The modules are still written. The exit code is 1 when a path would change, an entry names a module that is gone, or `--all` would add a module whose `@` names something or that writes an instance an importer can see. `not exported` by itself leaves the exit code at 0. `--all` together with a module name is rejected. `--watch` cannot be combined with `--exports`. A module whose file is gone is removed when its entry has a `ply` field. A key that does not name a module of this package stays as written. On a module that stays, the `ply` and `import` strings are updated and the other fields stay. A module with no `.js` keeps `ply` and has no `import`. `.` follows `ply.entry` from the file on disk when that module is listed or is being added. With no `ply.entry`, a hand-written `.` stays. Each written path uses `ply.out` from that file. `--entry`, `--out`, and `--foreign` apply to this run and stay out of `package.json`. A module of this package is imported by its path under the source directory, whether or not `exports` lists it. Another package finds the module through the `exports` entry.
+`plylang check` checks every file under the source directory, the imports, foreign words, and each `?` check. It writes no files. The default directory is the current one. `plylang build` checks the modules and writes them into the output directory. It leaves each `?` check out of that typecheck and out of both files. An import is written when the built program uses that name, when `@` re-exports it, or when an instance in this file binds that imported word. A `.js` file is written when the module has a JavaScript export, top-level executable code, or is `ply.entry`. A `.d.ply` file begins with `language 2` and is written when `@` names something, or when the file writes an instance an importer can see. A file with `() @` (or no `@`), no such instance, no top-level code, and not `ply.entry` writes nothing, and a file already at that path is removed. A `.js` or `.d.ply` under the output directory is removed when its path is a module path and that source file is gone. Any other file stays, including the page script `script.js`. An empty directory under the output directory is removed. The output directory itself stays. `build` does not change `exports`. `plylang build --exports` refreshes the `ply` and `import` paths of modules already listed in `exports`. A source file is added when its name is passed, as in `plylang build --exports Data/Sheet`, or when `--all` is passed. `--all` adds each source module whose `@` names something, and each source module that writes an instance an importer can see. Several names may follow `--exports`. A name that is not a source file is an error, and this run writes nothing. Names that stay out of the list are printed under `not exported`. `plylang build --exports --check` prints that report and leaves `package.json` unchanged. The modules are still written. The exit code is 1 when a path would change, an entry names a module that is gone, or `--all` would add a module whose `@` names something or that writes an instance an importer can see. `not exported` by itself leaves the exit code at 0. `--all` together with a module name is rejected. `--watch` cannot be combined with `--exports`. A module whose file is gone is removed when its entry has a `ply` field. A key that does not name a module of this package stays as written. On a module that stays, the `ply` and `import` strings are updated and the other fields stay. A module with no `.js` keeps `ply` and has no `import`. `.` follows `ply.entry` from the file on disk when that module is listed or is being added. With no `ply.entry`, a hand-written `.` stays. Each written path uses `ply.out` from that file. `--entry`, `--out`, and `--foreign` apply to this run and stay out of `package.json`. A module of this package is imported by its path under the source directory, whether or not `exports` lists it. Another package finds the module through the `exports` entry.
 
-A check stands in column 0.
+A check (probe) ends with `?`:
 
 ```ply
-? "seed stays" < 0 > [
+"seed stays" < 0 > [
   < 2 10 Occurrence > streamFrom
   0 stepper
   0 runAt
   1 valueAt
-]
+] ?
 ```
 
 The name is a string literal. The picture is the stack from the bottom upward. The quotation is the program, and it starts from an empty stack. `< 1 2 >` is two values. `<>` is an empty stack. The quotation calls words of this file, including a word that stays off the `@` list. A word the check alone needs is written inside the quotation. The check is not a published name.
 
-`plylang test` builds the package, then finds `?` in source files that match one pattern. The pattern is relative to the source directory. The default is `**/*.ply`. `*` matches inside one path segment. `**` matches across directories. Quote the pattern so the shell does not expand `*`. A file with no `?` is left out. The runner typechecks each check and runs it. The comparison is structural. A failure prints the name, `file:line`, and both stack pictures. One failed check still lets the other checks in that file run. A throw is a failure of that named check. One file that does not compile still lets the other files run. The runner writes the check into a temporary directory inside the package and deletes that directory when the run ends, including when a check fails to compile. The modules in the output directory stay, and they contain no check. A source file cannot import a package that is only a `devDependency`. A failed check, a compile error, or a throw exits 1. No file matched exits 1 with `no tests matched`. Color is used when stdout is a terminal and `NO_COLOR` is unset.
+`plylang test` builds the package, then finds `?` checks in source files that match one pattern. The pattern is relative to the source directory. The default is `**/*.ply`. `*` matches inside one path segment. `**` matches across directories. Quote the pattern so the shell does not expand `*`. A file with no `?` is left out. The runner typechecks each check and runs it. The comparison is structural. A failure prints the name, `file:line`, and both stack pictures. One failed check still lets the other checks in that file run. A throw is a failure of that named check. One file that does not compile still lets the other files run. The runner writes the check into a temporary directory inside the package and deletes that directory when the run ends, including when a check fails to compile. The modules in the output directory stay, and they contain no check. A source file cannot import a package that is only a `devDependency`. A failed check, a compile error, or a throw exits 1. No file matched exits 1 with `no tests matched`. Color is used when stdout is a terminal and `NO_COLOR` is unset.
 
-A word named `main` whose scheme is `( -- Unit )` is the program of that module. It may stay off the `@` list. `build` calls it at the bottom of that module's `.js`, and only when Node started that file. `node dist/App.js` runs the program. An import of the module does not. A `package.json` script can name that file. Several modules may each have a `main`. A module without one is a library. Any other scheme on the name `main` is an error. `plylang compile` also writes those modules, then the page script. `--out` names that file. Otherwise it is `script.js` beside the modules. `--entry` names the module for this run, instead of `ply.entry`. The root is `main` when that module defines `main` of scheme `( -- Unit )`, and the script calls `main()`. A module with no `main` and at least one place roots the script at those places, and the script does not call `main`. A module with neither is an error. A binding is inlined when the root can call it. The modules themselves still carry the Node guard. `compile` does not rewrite `exports`. `--foreign` names the foreign directory for this run. A relative `--out` or `--foreign` stays inside the package.
+A module with top-level executable code runs that code when loaded, so `node dist/App.js` runs the program directly and a `package.json` script can name that file. A module without top-level code is a pure library. `plylang compile` also writes the modules, then one classic page script. `--out` names that file; otherwise it is `script.js` beside the modules. `--entry` names the module for this run, instead of `ply.entry`. The entry module must contain top-level executable code, which roots the page script, and bindings reachable from it are inlined. `compile` does not rewrite `exports`. `--foreign` names the foreign directory for this run. A relative `--out` or `--foreign` stays inside the package.
 
-`plylang docs` writes `DOCS.md` at the package root. `--out` names another file. A module heading is the string used to import it: the package name and the path, or only the path when there is no name. The prose comes from `..`. Inside a module the sections are `Types`, `Classes`, `Instances`, and `Words`. An empty section is left out. The name of a type, a class, or a word is a heading under its section. A method is a heading after its class. The class heading carries the class text. The method heading carries that method's text. `Instances` lists each class written in that file, one class on a line. A line has the class and the type, with no comment and no method bindings.
+`plylang docs` writes `DOCS.md` at the package root. `--out` names another file. A module heading is the string used to import it: the package name and the path, or only the path when there is no name. The prose comes from `//`. Inside a module the sections are `Types`, `Classes`, `Instances`, and `Words`. An empty section is left out. The name of a type, a class, or a word is a heading under its section. A method is a heading after its class. The class heading carries the class text. The method heading carries that method's text. `Instances` lists each class written in that file, one class on a line. A line has the class and the type, with no comment and no method bindings.
 
 `plylang check --parse` prints how one file was parsed, and it does not check types. `plylang check --js` prints the JavaScript that `build` would write for that file. Outside a package that is the JavaScript of the one file, and imports are not resolved.
 
@@ -390,7 +445,7 @@ cargo build --release
 
 `target/release/plylang` and `target/release/plylang-ls` are the compiler and the server. The server speaks LSP over stdio. In a package with a `ply` field it resolves imports the same way `plylang build` does.
 
-`@plylang/plylang` installs the `plylang` command. `@plylang/language-server` installs `plylang-ls` and depends on the same version of the compiler. Publish the compiler and its six platform packages before the server package and its six platform packages. `.github/workflows/publish.yml` does that when a GitHub release is published. Version `1.x` is language `1`. A minor or a patch of the compiler does not change the language number. `PLYLANG_BIN` and `PLYLANG_LS_BIN` supply a binary of their own.
+`@plylang/plylang` installs the `plylang` command. `@plylang/language-server` installs `plylang-ls` and depends on the same version of the compiler. Publish the compiler and its six platform packages before the server package and its six platform packages. `.github/workflows/publish.yml` does that when a GitHub release is published. Version `2.x` is language `2`. A minor or a patch of the compiler does not change the language number. `PLYLANG_BIN` and `PLYLANG_LS_BIN` supply a binary of their own.
 
 `node script/stage-native.js <platform> <binary-dir> <out-dir> plylang` writes one compiler platform package. The same command with `plylang-ls` writes `@plylang/language-server-<os>-<arch>`. Each archive holds one binary.
 

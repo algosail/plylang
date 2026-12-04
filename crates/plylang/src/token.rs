@@ -11,64 +11,72 @@ pub struct Token {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
-    Newline,
     Ident(String),
+    /// `.name` or `.Alias:name` symbol literal (declaration name, variable, method, field, alias).
+    Sym(String),
     Int(String),
     Number(String),
     String(String),
     /// `..name`
     Tail(String),
-    /// `name>>` reads a field.
+    /// `name>>` reads a field or unpacks a constructor (`Sum>>`).
     Field(String),
     /// `>>name` replaces a field and returns a new value.
     FieldSet(String),
-    /// Bare `..` inside parentheses.
+    /// Bare `..` inside parentheses or patterns.
     All,
-    /// `.`
+    /// Standalone `.` (empty stack or trailing quantifier `a.`).
     Dot,
     /// `--`
     StackArrow,
     /// `->` separates a pattern from its body.
     Arrow,
-    /// `=>` in a scheme, and between superclasses and the declared class.
+    /// `=>` in a scheme, class, or instance header.
     FatArrow,
+    /// `:` declares a variable or annotates a rename.
     Colon,
+    /// `::` defines a word.
+    ColonColon,
+    /// `=` updates a variable.
     Eq,
-    /// `=name` writes the current frame of a place. Glued; a space is `Eq`.
-    PlaceSet(String),
-    /// `=>name` runs a quotation under a new frame of a place. Glued.
-    PlaceBind(String),
-    /// `==` on a `;` type. One constructor, one field, erased in JavaScript.
+    /// `==` declares a newtype or forwards an instance through a newtype.
     EqEq,
+    /// `*` declares a foreign type.
+    Star,
+    /// `**` declares a foreign word.
+    StarStar,
     Pipe,
     Comma,
     LParen,
     RParen,
-    /// `[` opens a quotation.
+    /// `[` opens a quotation or match block.
     LBrack,
-    /// `]` closes a quotation.
+    /// `]` closes a quotation or match block.
     RBrack,
-    /// `<` opens an array.
+    /// `<` opens an array or check picture.
     LAngle,
-    /// `>` closes an array.
+    /// `>` closes an array or check picture.
     RAngle,
-    /// `@` opens the module's name list.
+    /// `@` declares the module's export list.
     Export,
+    /// `~` declares an import.
     Import,
     Language,
+    /// `;` declares a data type.
     Data,
-    /// Transparent type synonym.
+    /// `-` declares a type synonym.
     Type,
-    Foreign,
+    /// `&` declares a type class.
     Class,
+    /// `#` declares an instance.
     Instance,
-    /// `?` starts a check at column 0.
+    /// `?` declares a check.
     Probe,
     True,
     False,
     /// The one value of type `Unit`. JavaScript emits `undefined`.
     Unit,
-    /// A `..` line at column 0, outside parentheses. One leading space is already stripped.
+    /// A `//` doc comment line. One leading space is already stripped.
     Doc(String),
     Eof,
 }
@@ -76,7 +84,6 @@ pub enum TokenKind {
 pub fn keyword(name: &str) -> Option<TokenKind> {
     Some(match name {
         "language" => TokenKind::Language,
-        "foreign" => TokenKind::Foreign,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "unit" => TokenKind::Unit,

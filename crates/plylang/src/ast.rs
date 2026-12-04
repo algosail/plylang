@@ -15,10 +15,9 @@ pub struct Module {
 /// The names another module can import.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Exports {
-    /// Written `@ names`. A bare `@` names nothing.
+    /// Written `( a, b ) @`. `() @` names nothing.
     List(PublicList),
-    /// No list. Nothing leaves the file. A test entry is this, and so is a
-    /// snippet checked outside a package.
+    /// No list. Nothing leaves the file.
     Closed,
 }
 
@@ -55,7 +54,7 @@ impl Exports {
 pub struct ImportedName {
     pub remote: String,
     pub local: String,
-    /// The local name as written. A rename `send : busSend` spans `busSend`.
+    /// The local name as written. A rename `fromMaybe .unwrap` spans `.unwrap`.
     pub span: Span,
 }
 
@@ -65,9 +64,9 @@ pub struct Import {
     pub path: String,
     /// Chosen names. Empty when the import is an alias or only instances.
     pub names: Vec<ImportedName>,
-    /// `: Alias` opens every published name as `Alias:name`.
+    /// `.Alias ~` opens every published name as `Alias:name`.
     pub alias: Option<String>,
-    /// The alias ident. Set only together with `alias`.
+    /// The alias symbol. Set only together with `alias`.
     pub alias_span: Option<Span>,
 }
 
@@ -108,13 +107,25 @@ pub enum Item {
     /// Transparent synonym. Saturated uses expand to the right-hand side.
     Synonym(Synonym),
     Def(Def),
-    /// One value the module keeps off the stack. The name reads it.
-    Place(Place),
+    /// Interface-only module variable declaration `.name ( Type ) :`.
+    Var(Var),
     Class(Class),
     Instance(Instance),
     /// A check. The picture and the program both start from an empty stack.
     /// `build` and `compile` leave it out of `.js` and `.d.ply`.
     Probe(Probe),
+    /// Top-level executable code (including module variable declarations `:` and stack-computed `::`).
+    Exec(Vec<Term>),
+}
+
+/// Module-level variable signature (used in `.d.ply` interfaces).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Var {
+    pub span: Span,
+    pub name_span: Span,
+    pub name: String,
+    pub ty: Type,
+    pub doc: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,12 +134,11 @@ pub struct Data {
     pub name: String,
     pub params: Vec<String>,
     pub ctors: Vec<Ctor>,
-    /// No constructors and no JavaScript. Values come from foreign words.
-    /// A parameter indexes that value and is not a field.
+    /// No constructors and no JavaScript (`*`). Values come from foreign words.
     pub foreign: bool,
-    /// One constructor, one field, nominal, and free in JavaScript.
+    /// One constructor, one field, nominal, and free in JavaScript (`==`).
     pub newtype: bool,
-    /// Text of the `..` lines directly above this declaration. Empty if there are none.
+    /// Text of the `//` lines directly above this declaration. Empty if there are none.
     pub doc: String,
 }
 
@@ -138,7 +148,7 @@ pub struct Synonym {
     pub name: String,
     pub params: Vec<String>,
     pub rhs: Type,
-    /// Text of the `..` lines directly above this declaration. Empty if there are none.
+    /// Text of the `//` lines directly above this declaration. Empty if there are none.
     pub doc: String,
 }
 
@@ -162,7 +172,6 @@ impl Ctor {
     }
 }
 
-/// `foreign` may be absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vis {
     pub foreign: bool,
@@ -183,16 +192,19 @@ pub struct Def {
     pub vis: Vis,
     pub name: String,
     pub scheme: Scheme,
+    /// Quotation body. Empty for foreign words, interface signatures, clause words, or stack-computed words.
     pub body: Vec<Term>,
-    /// Equation body. Non-empty only when `body` is empty.
-    /// Patterns are bottom to top: the rightmost pattern is the top of the stack.
+    /// Match equation body `[ pat -> body, ... ]`. Non-empty only when `body` is empty.
     pub clauses: Vec<Clause>,
-    /// Text of the `..` lines directly above this declaration. Empty if there are none.
+    /// True when defined from a stack-computed quotation (`<expr> .name ( sig ) ::`).
+    pub from_stack: bool,
+    /// True when a source body `[ ... ]` was written (distinguishes `[] ::` from interface `::`).
+    pub has_body: bool,
+    /// Text of the `//` lines directly above this declaration. Empty if there are none.
     pub doc: String,
 }
 
-/// `? "name" < picture > [ program ]`. Both programs start from an empty stack.
-/// The picture is the stack the program must leave, bottom to top.
+/// `"name" < picture > [ program ] ?`. Both programs start from an empty stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probe {
     pub span: Span,
@@ -206,23 +218,11 @@ pub struct Probe {
     pub body_span: Span,
     /// Terms inside the quotation. They run on an empty stack.
     pub body: Vec<Term>,
-    /// Text of the `..` lines directly above this check. Empty if there are none.
+    /// Text of the `//` lines directly above this check. Empty if there are none.
     pub doc: String,
 }
 
-/// `= name Type` and a program `( -- Type )`. The program runs once, when the module loads.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Place {
-    pub span: Span,
-    pub name_span: Span,
-    pub name: String,
-    pub ty: Type,
-    pub body: Vec<Term>,
-    /// Text of the `..` lines directly above this declaration. Empty if there are none.
-    pub doc: String,
-}
-
-/// One equation of a word. The first one wins.
+/// One equation arm. The first one wins.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clause {
     pub span: Span,
@@ -230,29 +230,17 @@ pub struct Clause {
     pub body: Vec<Term>,
 }
 
-/// One stack slot. A bare constructor checks the tag and leaves the value.
-/// `(Name ..)` spills every field. `(Name a b)` names those fields.
-/// `(Some (Array Num) items)` is still `Ctor`: the checker reads the extra
-/// pattern as a type test when the count is not the field count.
-/// `(Some (Num) ..)` is that test with `Spill`: the value is pushed at once.
-/// An array matches one fixed length. Index 0 is the left element.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pattern {
-    /// Any value. A stack slot stays. A field was not on the stack, so it is not pushed.
+    /// Any value. Patterns never mutate the stack; matched slots stay in place.
     Wild,
-    /// A name for this slot. The span is the name, so a hover can show its type.
-    Bind(Span, String),
+    /// Literal value test (`0`, `"hi"`, `true`, `unit`).
     Lit(Lit),
-    /// Check the constructor and leave the value, narrowed to it.
-    /// A bare `Num`, `Int`, `Str`, `Bool`, `Array`, or `Unit` is a shape test
-    /// when that name is not a constructor of the slot. The value stays.
-    /// The arm's signature uses the shape; the other arms do not.
+    /// Bare constructor or host type test (`Just`, `Nothing`, `Array`, `Num`).
     Unpack(String),
-    /// `(Name ..)`. Check the constructor and spill every field. Last is on top.
-    Open(String),
-    /// `..` after a type test. The witnessed value is pushed when the arm matches.
-    Spill,
+    /// Nested constructor or compound host type test (`( Just 0 )`, `( Array Num )`).
     Ctor(String, Vec<Pattern>),
+    /// Fixed-length array test (`< 0 _ >`, `<>`).
     Array(Vec<Pattern>),
 }
 
@@ -264,7 +252,7 @@ pub struct Class {
     pub supers: Vec<Constraint>,
     pub params: Vec<String>,
     pub methods: Vec<MethodSig>,
-    /// Text of the `..` lines directly above this declaration. Empty if there are none.
+    /// Text of the `//` lines directly above this declaration. Empty if there are none.
     pub doc: String,
 }
 
@@ -273,29 +261,35 @@ pub struct MethodSig {
     pub name: String,
     pub name_span: Span,
     pub scheme: Scheme,
-    /// Text of the indented `..` lines directly above this method. Empty when
-    /// the method has none. The hover then uses the class text.
+    /// Text of the `//` lines directly above this method. Empty when the method has none.
     pub doc: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
     pub span: Span,
-    /// Constraints on the instance head: `# Number a => Semigroup (Sum a)`.
+    /// Constraints on the instance head: `( Number a => Semigroup (Sum a) )`.
     pub constraints: Vec<Constraint>,
     /// One head, one or more classes: `Comparable, Sortable`.
     pub class_names: Vec<String>,
     pub args: Vec<Type>,
-    /// Forwarded through a newtype (`==`): `# Eq a => Eq (Sum a) ==`.
+    /// Forwarded through a newtype (`==`): `( Eq a => Eq (Sum a) ) == #`.
     pub newtype: bool,
     pub methods: Vec<MethodBind>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MethodImpl {
+    Word(String),
+    /// Inline `[ ... ]` quotation or match block.
+    Quote(Term),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodBind {
     pub name: String,
     pub name_span: Span,
-    pub word: String,
+    pub body: MethodImpl,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -357,22 +351,34 @@ pub enum TermNode {
     Word(String),
     Lit(Lit),
     Quote(Vec<Term>),
+    /// First-class match quotation `[ pat -> body, pat -> body ]`.
+    Match(Vec<Clause>),
     /// `name>>` reads one field.
     Field(String),
     /// `Ctor>>` unpacks a single-constructor data type or newtype onto the stack.
     Unpack(String),
     /// `>>name`. The new value is above the base. The result is a new value.
     FieldSet(String),
-    /// `=name` writes the current frame.
-    PlaceSet(String),
-    /// `=>name` runs the quotation under a new frame and restores the previous one.
-    PlaceBind(String),
-    /// `< 1 2 3 >`. The terms are a program on an empty stack. What it leaves
-    /// are the elements, bottom first.
+    /// `< 1 2 3 >`. The terms are a program on an empty stack.
     Array(Vec<Term>),
-    /// Quotation header `x y ->`. The leftmost name is the deepest value.
-    /// The rightmost name is the top.
-    Bind(Vec<String>),
+    /// `.name [ ( Type ) ] :` pops top of stack and declares a unique variable in current scope.
+    VarDecl {
+        name: String,
+        name_span: Span,
+        ty: Option<Type>,
+        doc: String,
+    },
+    /// `.name =` or `.Alias:name =` pops top of stack and updates the nearest variable.
+    VarSet {
+        name: String,
+        name_span: Span,
+    },
+    /// Local (or stack-computed top-level) word `.name ( sig ) [ body ] ::` or `.name ( sig ) ::`.
+    LocalDef(Box<Def>),
+    /// Local data or newtype declaration inside a quotation/word.
+    LocalData(Box<Data>),
+    /// Local type synonym inside a quotation/word.
+    LocalSynonym(Box<Synonym>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -383,6 +389,64 @@ pub enum Lit {
     Bool(bool),
     /// The literal `unit`. JavaScript emits `undefined`.
     Unit,
+}
+
+impl Module {
+    /// All top-level variable declarations (both interface `Item::Var` and `TermNode::VarDecl` in `Item::Exec`).
+    pub fn top_var_decls(&self) -> Vec<(&str, Span, Option<&Type>, &str)> {
+        let mut out = Vec::new();
+        for item in &self.items {
+            match item {
+                Item::Var(var) => out.push((
+                    var.name.as_str(),
+                    var.name_span,
+                    Some(&var.ty),
+                    var.doc.as_str(),
+                )),
+                Item::Exec(terms) => {
+                    for term in terms {
+                        if let TermNode::VarDecl {
+                            name,
+                            name_span,
+                            ty,
+                            doc,
+                        } = &term.node
+                        {
+                            out.push((name.as_str(), *name_span, ty.as_ref(), doc.as_str()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// All top-level `Def` declarations (including stack-computed `LocalDef` directly in `Item::Exec`).
+    pub fn top_defs(&self) -> Vec<&Def> {
+        let mut out = Vec::new();
+        for item in &self.items {
+            match item {
+                Item::Def(def) => out.push(def),
+                Item::Exec(terms) => {
+                    for term in terms {
+                        if let TermNode::LocalDef(def) = &term.node {
+                            out.push(def);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// True when the module contains any executable top-level code (including module variables).
+    pub fn has_top_level_code(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, Item::Exec(terms) if !terms.is_empty()))
+    }
 }
 
 impl fmt::Display for Module {
@@ -425,21 +489,21 @@ impl fmt::Display for PublicList {
             .collect::<Vec<_>>()
             .join(", ");
         if names.is_empty() {
-            write!(formatter, "@")
+            write!(formatter, "() @")
         } else {
-            write!(formatter, "@ {names}")
+            write!(formatter, "( {names} ) @")
         }
     }
 }
 
 impl fmt::Display for Import {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "~ \"{}\"", self.path)?;
+        write!(formatter, "\"{}\"", escape_string(&self.path))?;
         if let Some(alias) = &self.alias {
-            return write!(formatter, " : {alias}");
+            return write!(formatter, " .{alias} ~");
         }
         if self.names.is_empty() {
-            return Ok(());
+            return write!(formatter, " ~");
         }
         let parts = self
             .names
@@ -448,12 +512,12 @@ impl fmt::Display for Import {
                 if imported.local == imported.remote {
                     imported.remote.clone()
                 } else {
-                    format!("{} : {}", imported.remote, imported.local)
+                    format!("{} .{}", imported.remote, imported.local)
                 }
             })
             .collect::<Vec<_>>()
             .join(", ");
-        write!(formatter, " {parts}")
+        write!(formatter, " ( {parts} ) ~")
     }
 }
 
@@ -463,18 +527,34 @@ impl fmt::Display for Item {
             Self::Data(data) => write!(formatter, "{data}"),
             Self::Synonym(synonym) => write!(formatter, "{synonym}"),
             Self::Def(def) => write!(formatter, "{def}"),
-            Self::Place(place) => write!(formatter, "{place}"),
+            Self::Var(var) => write!(formatter, "{var}"),
             Self::Class(class) => write!(formatter, "{class}"),
             Self::Instance(instance) => write!(formatter, "{instance}"),
             Self::Probe(probe) => write!(formatter, "{probe}"),
+            Self::Exec(terms) => {
+                for (index, term) in terms.iter().enumerate() {
+                    if index > 0 {
+                        write!(formatter, " ")?;
+                    }
+                    write!(formatter, "{}", term_string(term, 0))?;
+                }
+                Ok(())
+            }
         }
+    }
+}
+
+impl fmt::Display for Var {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_doc(formatter, &self.doc)?;
+        write!(formatter, ".{} ( {} ) :", self.name, type_string(&self.ty))
     }
 }
 
 impl fmt::Display for Probe {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, "? \"{}\" ", escape_string(&self.name))?;
+        write!(formatter, "\"{}\" ", escape_string(&self.name))?;
         write!(formatter, "{}", picture_string(&self.picture))?;
         write!(formatter, " [")?;
         if !self.body.is_empty() {
@@ -487,7 +567,7 @@ impl fmt::Display for Probe {
             }
             write!(formatter, " ")?;
         }
-        write!(formatter, "]")
+        write!(formatter, "] ?")
     }
 }
 
@@ -506,21 +586,16 @@ fn picture_string(terms: &[Term]) -> String {
 impl fmt::Display for Data {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, "; ")?;
+        write!(formatter, ".{} ", self.name)?;
         if self.foreign {
-            write!(formatter, "foreign ")?;
+            if self.params.is_empty() {
+                return write!(formatter, "() *");
+            }
+            return write!(formatter, "( {}. ) *", self.params.join(" "));
         }
-        write!(formatter, "{}", self.name)?;
-        for param in &self.params {
-            write!(formatter, " {param}")?;
-        }
-        if self.foreign {
-            return Ok(());
-        }
-        if self.newtype {
-            write!(formatter, " == ")?;
-        } else {
-            write!(formatter, " = ")?;
+        write!(formatter, "( ")?;
+        if !self.params.is_empty() {
+            write!(formatter, "{}. ", self.params.join(" "))?;
         }
         for (index, ctor) in self.ctors.iter().enumerate() {
             if index > 0 {
@@ -529,60 +604,63 @@ impl fmt::Display for Data {
             write!(formatter, "{}", ctor.name)?;
             write_ctor_fields(formatter, &ctor.fields)?;
         }
-        Ok(())
+        if self.newtype {
+            write!(formatter, " ) ==")
+        } else {
+            write!(formatter, " ) ;")
+        }
     }
 }
 
 impl fmt::Display for Synonym {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, "- {}", self.name)?;
-        for param in &self.params {
-            write!(formatter, " {param}")?;
+        write!(formatter, ".{} ( ", self.name)?;
+        if !self.params.is_empty() {
+            write!(formatter, "{}. ", self.params.join(" "))?;
         }
-        write!(formatter, " {}", type_string(&self.rhs))
+        write!(formatter, "{} ) -", type_string(&self.rhs))
     }
 }
 
 impl fmt::Display for Def {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, ": ")?;
-        if self.vis.foreign {
-            write!(formatter, "foreign ")?;
-        }
         write!(
             formatter,
-            "{} ( {} )",
+            ".{} ( {} )",
             self.name,
             scheme_string(&self.scheme)
         )?;
+        if self.vis.foreign {
+            return write!(formatter, " **");
+        }
         if !self.clauses.is_empty() {
-            for clause in &self.clauses {
+            write!(formatter, " [")?;
+            for (index, clause) in self.clauses.iter().enumerate() {
+                if index > 0 {
+                    write!(formatter, ",")?;
+                }
                 write!(formatter, "{}", clause_string(clause))?;
             }
+            write!(formatter, "\n] ::")
         } else if !self.body.is_empty() {
-            write!(formatter, "{}", body_string(&self.body, 2))?;
+            write!(formatter, " [ {} ] ::", inline_terms(&self.body, 0))
+        } else if self.has_body {
+            write!(formatter, " [] ::")
+        } else {
+            write!(formatter, " ::")
         }
-        Ok(())
-    }
-}
-
-impl fmt::Display for Place {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_doc(formatter, &self.doc)?;
-        write!(formatter, "= {} {}", self.name, type_string(&self.ty))?;
-        if !self.body.is_empty() {
-            write!(formatter, "{}", body_string(&self.body, 2))?;
-        }
-        Ok(())
     }
 }
 
 impl fmt::Display for Class {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, "& ")?;
+        write!(formatter, ".{} ( ", self.name)?;
+        if !self.params.is_empty() {
+            write!(formatter, "{}. ", self.params.join(" "))?;
+        }
         if !self.supers.is_empty() {
             for (index, constraint) in self.supers.iter().enumerate() {
                 if index > 0 {
@@ -591,22 +669,22 @@ impl fmt::Display for Class {
                 write!(formatter, "{}", constraint.class_name)?;
                 write_slots(formatter, &constraint.args)?;
             }
-            write!(formatter, " => ")?;
-        }
-        write!(formatter, "{}", self.name)?;
-        for param in &self.params {
-            write!(formatter, " {param}")?;
+            write!(formatter, " =>")?;
         }
         for method in &self.methods {
             write_indented_doc(formatter, &method.doc)?;
             write!(
                 formatter,
-                "\n  {} ( {} )",
+                "\n  .{} ( {} )",
                 method.name,
                 scheme_string(&method.scheme)
             )?;
         }
-        Ok(())
+        if !self.methods.is_empty() {
+            write!(formatter, "\n) &")
+        } else {
+            write!(formatter, " ) &")
+        }
     }
 }
 
@@ -615,7 +693,7 @@ fn write_indented_doc(formatter: &mut fmt::Formatter<'_>, doc: &str) -> fmt::Res
         return Ok(());
     }
     for line in doc.split('\n') {
-        write!(formatter, "\n  ..")?;
+        write!(formatter, "\n  //")?;
         if !line.is_empty() {
             write!(formatter, " {line}")?;
         }
@@ -625,7 +703,7 @@ fn write_indented_doc(formatter: &mut fmt::Formatter<'_>, doc: &str) -> fmt::Res
 
 impl fmt::Display for Instance {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "# ")?;
+        write!(formatter, "( ")?;
         if !self.constraints.is_empty() {
             for (index, constraint) in self.constraints.iter().enumerate() {
                 if index > 0 {
@@ -638,23 +716,33 @@ impl fmt::Display for Instance {
         }
         write!(formatter, "{}", self.class_names.join(", "))?;
         write_slots(formatter, &self.args)?;
+        write!(formatter, " )")?;
         if self.newtype {
-            write!(formatter, " ==")?;
+            return write!(formatter, " == #");
         }
+        if self.methods.is_empty() {
+            return write!(formatter, " [] #");
+        }
+        write!(formatter, " [")?;
         for method in &self.methods {
-            write!(formatter, "\n  {} = {}", method.name, method.word)?;
+            match &method.body {
+                MethodImpl::Word(word) => write!(formatter, "\n  .{} {word}", method.name)?,
+                MethodImpl::Quote(term) => {
+                    write!(formatter, "\n  .{} {}", method.name, term_string(term, 2))?
+                }
+            }
         }
-        Ok(())
+        write!(formatter, "\n] #")
     }
 }
 
-/// `..` lines, one per source line. An empty line in `doc` is a bare `..`.
+/// `//` lines, one per source line. An empty line in `doc` is a bare `//`.
 pub fn push_doc(out: &mut String, doc: &str) {
     if doc.is_empty() {
         return;
     }
     for line in doc.split('\n') {
-        out.push_str("..");
+        out.push_str("//");
         if !line.is_empty() {
             out.push(' ');
             out.push_str(line);
@@ -669,8 +757,7 @@ fn write_doc(formatter: &mut fmt::Formatter<'_>, doc: &str) -> fmt::Result {
     write!(formatter, "{text}")
 }
 
-/// Method scheme with the class constraint in front. The AST stores the
-/// constraint separately, on the class.
+/// Method scheme with the class constraint in front.
 pub fn method_line(class: &Class, method: &MethodSig) -> String {
     let mut scheme = method.scheme.clone();
     scheme.constraints.insert(
@@ -684,7 +771,7 @@ pub fn method_line(class: &Class, method: &MethodSig) -> String {
                 .collect(),
         },
     );
-    format!("{} ( {} )", method.name, scheme_string(&scheme))
+    format!(".{} ( {} )", method.name, scheme_string(&scheme))
 }
 
 /// The method's own text, or the class text when the method has none.
@@ -759,13 +846,10 @@ fn write_slots(formatter: &mut fmt::Formatter<'_>, items: &[Type]) -> fmt::Resul
 
 fn write_ctor_fields(formatter: &mut fmt::Formatter<'_>, fields: &[CtorField]) -> fmt::Result {
     if fields.iter().any(|field| field.name.is_some()) {
-        for (index, field) in fields.iter().enumerate() {
-            if index > 0 {
-                write!(formatter, ",")?;
-            }
+        for field in fields {
             write!(
                 formatter,
-                " {} : {}",
+                " .{} {}",
                 field.name.as_deref().unwrap_or("_"),
                 type_string(&field.ty)
             )?;
@@ -842,9 +926,7 @@ fn clause_string(clause: &Clause) -> String {
 fn pattern_string(pattern: &Pattern) -> String {
     match pattern {
         Pattern::Wild => "_".to_string(),
-        Pattern::Spill => "..".to_string(),
-        Pattern::Bind(_, name) | Pattern::Unpack(name) => name.clone(),
-        Pattern::Open(name) => format!("({name} ..)"),
+        Pattern::Unpack(name) => name.clone(),
         Pattern::Lit(lit) => lit_string(lit),
         Pattern::Ctor(name, fields) => {
             let mut out = format!("({name}");
@@ -880,54 +962,64 @@ fn lit_string(lit: &Lit) -> String {
     }
 }
 
-fn body_string(body: &[Term], indent: usize) -> String {
-    if body.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("\n");
-    out.push_str(&" ".repeat(indent));
-    for (index, term) in body.iter().enumerate() {
-        if index > 0 {
-            out.push(' ');
-        }
-        out.push_str(&term_string(term, indent));
-    }
-    out
+fn inline_terms(terms: &[Term], indent: usize) -> String {
+    terms
+        .iter()
+        .map(|term| term_string(term, indent))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn term_string(term: &Term, indent: usize) -> String {
     match &term.node {
         TermNode::Word(name) => name.clone(),
-        TermNode::Bind(names) => format!("{} ->", names.join(" ")),
         TermNode::Field(name) => format!("{name}>>"),
         TermNode::Unpack(name) => format!("{name}>>"),
         TermNode::FieldSet(name) => format!(">>{name}"),
-        TermNode::PlaceSet(name) => format!("={name}"),
-        TermNode::PlaceBind(name) => format!("=>{name}"),
         TermNode::Lit(lit) => lit_string(lit),
+        TermNode::VarDecl { name, ty, .. } => match ty {
+            Some(ty) => format!(".{name} ( {} ) :", type_string(ty)),
+            None => format!(".{name} :"),
+        },
+        TermNode::VarSet { name, .. } => format!(".{name} ="),
+        TermNode::LocalDef(def) => def.to_string(),
+        TermNode::LocalData(data) => data.to_string(),
+        TermNode::LocalSynonym(syn) => syn.to_string(),
         TermNode::Array(elements) => {
             if elements.is_empty() {
                 "<>".to_string()
             } else {
-                let inner = elements
-                    .iter()
-                    .map(|term| term_string(term, indent))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("< {inner} >")
+                format!("< {} >", inline_terms(elements, indent))
             }
         }
         TermNode::Quote(terms) => {
             if terms.is_empty() {
                 "[]".to_string()
             } else {
-                let inner = terms
-                    .iter()
-                    .map(|term| term_string(term, indent))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("[ {inner} ]")
+                format!("[ {} ]", inline_terms(terms, indent))
             }
+        }
+        TermNode::Match(clauses) => {
+            let mut out = String::from("[");
+            for (index, clause) in clauses.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push(' ');
+                for (pi, pat) in clause.patterns.iter().enumerate() {
+                    if pi > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(&pattern_string(pat));
+                }
+                out.push_str(" ->");
+                if !clause.body.is_empty() {
+                    out.push(' ');
+                    out.push_str(&inline_terms(&clause.body, indent));
+                }
+            }
+            out.push_str(" ]");
+            out
         }
     }
 }

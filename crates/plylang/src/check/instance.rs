@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::ast::{type_string, Class, Instance, Item, Module, Type};
+use crate::ast::{type_string, Class, Instance, Item, MethodImpl, Module, TermNode, Type};
 use crate::builtin;
 use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
@@ -36,17 +36,16 @@ impl Checker {
     /// sees them. They are not defined by the module, so the orphan rule stays.
     pub(super) fn install_service_classes(&mut self) {
         const SOURCE: &str = "\
-& Nullary a
-  checkNullary ( b. b -- Bool )
-
-& Unary f
-  checkUnary ( a. (f a) -- Bool )
-  checkUnary_1 ( a. (f a) (a -- Bool) -- Bool )
-
-& Binary f
-  checkBinary ( a b. (f a b) -- Bool )
-  checkBinary_1 ( a b. (f a b) (a -- Bool) -- Bool )
-  checkBinary_2 ( a b. (f a b) (b -- Bool) -- Bool )
+.Nullary ( a. .checkNullary ( b. b -- Bool ) ) &
+.Unary ( f.
+  .checkUnary ( a. (f a) -- Bool )
+  .checkUnary_1 ( a. (f a) (a -- Bool) -- Bool )
+) &
+.Binary ( f.
+  .checkBinary ( a b. (f a b) -- Bool )
+  .checkBinary_1 ( a b. (f a b) (a -- Bool) -- Bool )
+  .checkBinary_2 ( a b. (f a b) (b -- Bool) -- Bool )
+) &
 ";
         let module = crate::parser::parse(SOURCE, crate::paths::ParseMode::Source)
             .unwrap_or_else(|error| panic!("service classes: {}", error.message));
@@ -323,7 +322,7 @@ impl Checker {
             };
             self.import_instance_surface(dep, known)?;
         }
-        for item in &known_module.module.items {
+        for (item_index, item) in known_module.module.items.iter().enumerate() {
             if let Item::Instance(instance) = item {
                 // A head this file kept off `@` is not a type the importer can
                 // name. The interface omits that instance. Importing it would
@@ -333,6 +332,7 @@ impl Checker {
                 }
                 self.declare_instance(
                     instance,
+                    item_index,
                     &known_module.module,
                     false,
                     &key,
@@ -347,6 +347,7 @@ impl Checker {
     pub(super) fn declare_instance(
         &mut self,
         instance: &Instance,
+        item_index: usize,
         module: &Module,
         local: bool,
         origin: &str,
@@ -402,16 +403,20 @@ impl Checker {
             }
         }
         for (name, class) in instance.class_names.iter().zip(&classes) {
-            self.declare_class_instance(instance, module, local, name, class, origin, known, file)?;
+            self.declare_class_instance(
+                instance, item_index, module, local, name, class, origin, known, file,
+            )?;
         }
         Ok(())
     }
 
     /// One class from an instance declaration. The head is elaborated again so
     /// each class sees the argument kinds afresh.
+    #[allow(clippy::too_many_arguments)]
     fn declare_class_instance(
         &mut self,
         instance: &Instance,
+        item_index: usize,
         module: &Module,
         local: bool,
         class_name: &str,
@@ -538,47 +543,86 @@ impl Checker {
                     .iter()
                     .find(|binding| binding.name == method.name)
                     .expect("method was checked");
-                let word = self
-                    .lookup_word_scheme(
-                        module,
-                        &binding.word,
-                        binding.name_span,
-                        local,
-                        known,
-                        file,
-                    )
-                    .map_err(|diag| with_method(diag, &head_text, &method.name))?;
-                let (context, extra) = self
-                    .check_impl(class, method, &word, &head, binding.name_span)
-                    .map_err(|diag| with_method(diag, &head_text, &method.name))?;
-                if local && !inst_context.is_empty() {
-                    let saved_assumptions =
-                        std::mem::replace(&mut self.assumptions, inst_context.clone());
-                    let checked = (|| -> Result<(), Diagnostic> {
-                        for mc in &context {
-                            if self.solve_one(mc, binding.name_span).is_err() {
-                                return Err(self.error(
-                                    binding.name_span,
-                                    Error::NoInstance {
-                                        constraint: self
-                                            .show_constraint_named(mc, &scope.quantified_tys),
-                                        needed_by: String::new(),
-                                    },
-                                ));
-                            }
+                match &binding.body {
+                    MethodImpl::Word(word_name) => {
+                        let word = self
+                            .lookup_word_scheme(
+                                module,
+                                word_name,
+                                binding.name_span,
+                                local,
+                                known,
+                                file,
+                            )
+                            .map_err(|diag| with_method(diag, &head_text, &method.name))?;
+                        let (context, extra) = self
+                            .check_impl(class, method, &word, &head, binding.name_span)
+                            .map_err(|diag| with_method(diag, &head_text, &method.name))?;
+                        if local && !inst_context.is_empty() {
+                            let saved_assumptions =
+                                std::mem::replace(&mut self.assumptions, inst_context.clone());
+                            let checked = (|| -> Result<(), Diagnostic> {
+                                for mc in &context {
+                                    if self.solve_one(mc, binding.name_span).is_err() {
+                                        return Err(self.error(
+                                            binding.name_span,
+                                            Error::NoInstance {
+                                                constraint: self.show_constraint_named(
+                                                    mc,
+                                                    &scope.quantified_tys,
+                                                ),
+                                                needed_by: String::new(),
+                                            },
+                                        ));
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            self.assumptions = saved_assumptions;
+                            checked.map_err(|diag| with_method(diag, &head_text, &method.name))?;
                         }
-                        Ok(())
-                    })();
-                    self.assumptions = saved_assumptions;
-                    checked.map_err(|diag| with_method(diag, &head_text, &method.name))?;
+                        methods.push(InstanceMethod {
+                            name: method.name.clone(),
+                            word: word_name.clone(),
+                            context,
+                            extra,
+                            arity: method.arity,
+                        });
+                    }
+                    MethodImpl::Quote(quote_term) => {
+                        let synth_name =
+                            crate::surface::inline_method_word(item_index, &method.name);
+                        let (synth_scheme, extra) = self.synthesize_inline_method_scheme(
+                            class,
+                            method,
+                            &head,
+                            &scope.quantified_tys,
+                            &inst_context,
+                        );
+                        if local {
+                            let (body, clauses) = match &quote_term.node {
+                                TermNode::Match(clauses) => (Vec::new(), clauses.clone()),
+                                TermNode::Quote(terms) => (terms.clone(), Vec::new()),
+                                _ => (vec![quote_term.clone()], Vec::new()),
+                            };
+                            self.words.insert(synth_name.clone(), synth_scheme.clone());
+                            self.synth_defs.push(super::SynthDef {
+                                name: synth_name.clone(),
+                                name_span: binding.name_span,
+                                scheme: synth_scheme,
+                                body,
+                                clauses,
+                            });
+                        }
+                        methods.push(InstanceMethod {
+                            name: method.name.clone(),
+                            word: synth_name,
+                            context: inst_context.clone(),
+                            extra,
+                            arity: method.arity,
+                        });
+                    }
                 }
-                methods.push(InstanceMethod {
-                    name: method.name.clone(),
-                    word: binding.word.clone(),
-                    context,
-                    extra,
-                    arity: method.arity,
-                });
             }
         }
         let supers = self.substitute_constraints(&class.params, &head, &class.supers);
@@ -614,6 +658,86 @@ impl Checker {
         }
         self.instances.push(info);
         Ok(())
+    }
+
+    /// Build the concrete `SemScheme` for an inline `#` method quotation `[ ... ]`
+    /// by instantiating the class method's signature at `head` and attaching `inst_context`.
+    fn synthesize_inline_method_scheme(
+        &mut self,
+        class: &ClassInfo,
+        method: &ClassMethod,
+        head: &[TyId],
+        head_vars: &[(String, TyId)],
+        inst_context: &[SemConstraint],
+    ) -> (SemScheme, usize) {
+        let mut subst = Subst::default();
+        let class_param_ids: HashSet<TyId> = class.params.iter().map(|(_, id)| *id).collect();
+        for ((_, param_id), &arg_id) in class.params.iter().zip(head) {
+            subst.ty.insert(*param_id, arg_id);
+        }
+        let mut tys = head_vars.to_vec();
+        for (name, id) in &method.scheme.tys {
+            if class_param_ids.contains(id) {
+                continue;
+            }
+            let kind = self.ty_kind.get(id).copied().unwrap_or_else(|| self.kind_type());
+            let fresh = self.ty_of_kind(kind);
+            subst.ty.insert(*id, fresh);
+            tys.push((name.clone(), fresh));
+        }
+        let mut tails = Vec::with_capacity(method.scheme.tails.len());
+        for tail in &method.scheme.tails {
+            let fresh = self.push_stack(StackNode::Template);
+            subst.stack.insert(tail.id, fresh);
+            tails.push(super::QuantTail {
+                name: tail.name.clone(),
+                id: fresh,
+                skolem: tail.skolem,
+            });
+        }
+        let mut effect_vars = Vec::with_capacity(method.scheme.effect_vars.len());
+        for eff in &method.scheme.effect_vars {
+            let fresh = self.push_effect(super::EffectNode::Template);
+            subst.effect.insert(eff.id, fresh);
+            effect_vars.push(super::QuantEffect {
+                name: eff.name.clone(),
+                id: fresh,
+                skolem: eff.skolem,
+            });
+        }
+        let mut memo = Memo::default();
+        let input = self.copy_stack(method.scheme.input, &subst, &mut memo);
+        let output = self.copy_stack(method.scheme.output, &subst, &mut memo);
+        let effect = self.copy_effect(method.scheme.effect, &subst, &mut memo);
+        let extra_constraints: Vec<SemConstraint> = method
+            .scheme
+            .constraints
+            .iter()
+            .skip(1)
+            .map(|c| SemConstraint {
+                class_name: c.class_name.clone(),
+                args: c
+                    .args
+                    .iter()
+                    .map(|arg| self.copy_ty(*arg, &subst, &mut memo))
+                    .collect(),
+            })
+            .collect();
+        let extra = extra_constraints.len();
+        let mut constraints = inst_context.to_vec();
+        constraints.extend(extra_constraints);
+        (
+            SemScheme {
+                tys,
+                tails,
+                constraints,
+                input,
+                output,
+                effect_vars,
+                effect,
+            },
+            extra,
+        )
     }
 
     fn unwrap_newtype_head(
@@ -1737,7 +1861,7 @@ impl Checker {
     }
 
     /// Like [`Self::show_constraint`], but a quantified variable keeps its name.
-    fn show_constraint_named(
+    pub(super) fn show_constraint_named(
         &self,
         constraint: &SemConstraint,
         names: &[(String, TyId)],
@@ -1750,7 +1874,7 @@ impl Checker {
         out
     }
 
-    fn show_ty_named(&self, id: TyId, names: &[(String, TyId)]) -> String {
+    pub(super) fn show_ty_named(&self, id: TyId, names: &[(String, TyId)]) -> String {
         let id = self.find_ty(id);
         if let Some((name, _)) = names.iter().find(|(_, var)| self.find_ty(*var) == id) {
             if matches!(

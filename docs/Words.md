@@ -138,6 +138,8 @@ Copies the pair under the top pair onto the top. On `a b c d` the result is `a b
 
 ## Quotations
 
+A quotation `[ ... ]` is a value of a stack type `( in -- out )`, including a first-class match quotation `[ p -> ..., ... ]`.
+
 ### dip
 
 ```ply
@@ -241,6 +243,14 @@ Pushes the value, then runs the quotation. The value sits under the quotation. `
 ```
 
 Pops a `Bool` and two quotations. The `true` branch is pushed first, so the `false` branch is on top. The two branches leave the same stack.
+
+### throw
+
+```ply
+..s Str -- ..t
+```
+
+Pops a `Str` message, throws a JavaScript `Error` with that message, and stops execution. Because control never returns past `throw`, its output stack tail `..t` unifies with any expected stack in a branch or word body.
 
 ## Value
 

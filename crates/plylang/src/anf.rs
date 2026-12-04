@@ -15,21 +15,23 @@ pub struct AnfModule {
     /// Dictionaries that do not close over a parameter. Emitted once, before the functions.
     pub dicts: Vec<Let>,
     pub defs: Vec<AnfDef>,
-    /// Source order. An empty list leaves the JavaScript unchanged.
-    pub places: Vec<AnfPlace>,
+    /// Module-level mutable variables and top-level stack-computed words.
+    pub vars: Vec<AnfVar>,
+    /// Top-level executable code (`Item::Exec`), run once at module load.
+    pub init: Option<AnfDef>,
     /// Checks. `javascript` leaves them out. The test runner appends them.
     pub checks: Vec<AnfCheck>,
     /// Instance words this module calls, and the module that wrote the `#`.
     pub method_homes: Vec<MethodHome>,
 }
 
-/// One place. `init` fills the first frame and is not exported.
-/// The reader, the writer, and the binder are emitted beside the slot.
+/// One module-level variable (`.x :`) or stack-computed top-level word (`<expr> .f ( sig ) ::`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct AnfPlace {
+pub struct AnfVar {
     pub name: String,
     pub export: bool,
-    pub init: AnfDef,
+    /// True for a top-level stack-computed word (callable with `...args`, setter is private).
+    pub is_fn: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +68,19 @@ pub struct AnfDef {
 pub struct Expr {
     pub lets: Vec<Let>,
     pub result: Vec<LocalId>,
+}
+
+impl Expr {
+    pub fn diverges(&self) -> bool {
+        match self.lets.last().map(|let_| &let_.value) {
+            Some(Value::Throw(_)) => true,
+            Some(Value::If { yes, no, .. }) => yes.diverges() && no.diverges(),
+            Some(Value::Choose { arms }) => {
+                !arms.is_empty() && arms.iter().all(|arm| arm.body.diverges())
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +218,29 @@ pub enum Value {
     Dict {
         fields: Vec<DictField>,
     },
+    /// Declare a mutable local variable initialized from `LocalId` (`let vN = vInit;`).
+    Var(LocalId),
+    /// Snapshot a mutable local variable (`const vSnap = vVar;`).
+    Read(LocalId),
+    /// Mutate a local variable (`vTarget = vValue;`).
+    Assign {
+        target: LocalId,
+        value: LocalId,
+    },
+    /// Local (possibly recursive) word (`function vN(params...) { ... }`).
+    LocalFn {
+        params: Vec<LocalId>,
+        body: Expr,
+    },
+    /// Inline construction of a local `data` / `newtype` value.
+    LocalCtor {
+        tag: String,
+        fields: Vec<LocalId>,
+        names: Vec<Option<String>>,
+        newtype: bool,
+    },
+    /// Throw a JS `Error` with the given string message and abort execution.
+    Throw(LocalId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -271,11 +309,21 @@ impl AnfModule {
             out.push_str(&def_export(def));
             out.push('\n');
         }
-        for place in &self.places {
+        for var in &self.vars {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&place_runtime(place));
+            out.push_str(&var_runtime(var));
+        }
+        if let Some(init) = &self.init {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let mut init_def = init.clone();
+            init_def.export = false;
+            out.push_str(&def_export(&init_def));
+            out.push('\n');
+            out.push_str(&format!("{}();\n", js_ident(&init_def.name)));
         }
         out
     }
@@ -293,47 +341,48 @@ impl AnfModule {
     }
 }
 
-/// The slot is a stack of frames. The binder restores the previous frame
-/// when the quotation throws. Init runs at load, after the functions exist.
-fn place_runtime(place: &AnfPlace) -> String {
-    let js_name = js_ident(&place.name);
-    let slot = format!("ply$place${js_name}");
-    let set = js_ident(&format!("ply_set_{}", place.name));
-    let bind = js_ident(&format!("ply_bind_{}", place.name));
-    let init = js_ident(&place.init.name);
+/// One module-level variable slot (or top-level stack-computed word).
+fn var_runtime(var: &AnfVar) -> String {
+    let js_name = js_ident(&var.name);
+    let slot = format!("ply$var${js_name}");
+    let set = js_ident(&format!("ply_set_{}", var.name));
     let mut out = String::new();
-    out.push_str(&format!("const {slot} = [];\n"));
-    out.push_str(&function_text(
-        place.export,
-        &js_name,
-        &place.name,
-        "",
-        &format!("  return {slot}[{slot}.length - 1];\n"),
-    ));
-    out.push('\n');
-    out.push_str(&function_text(
-        place.export,
-        &set,
-        &set,
-        "value",
-        &format!("  {slot}[{slot}.length - 1] = value;\n"),
-    ));
-    out.push('\n');
-    out.push_str(&function_text(
-        place.export,
-        &bind,
-        &bind,
-        "value, quot",
-        &format!(
-            "  {slot}.push(value);\n  try {{\n    return quot();\n  }} finally {{\n    {slot}.pop();\n  }}\n"
-        ),
-    ));
-    out.push('\n');
-    let mut init_def = place.init.clone();
-    init_def.export = false;
-    out.push_str(&def_export(&init_def));
-    out.push('\n');
-    out.push_str(&format!("{slot}.push({init}());\n"));
+    out.push_str(&format!("let {slot};\n"));
+    if var.is_fn {
+        out.push_str(&function_text(
+            var.export,
+            &js_name,
+            &var.name,
+            "...args",
+            &format!("  return {slot}(...args);\n"),
+        ));
+        out.push('\n');
+        out.push_str(&function_text(
+            false,
+            &set,
+            &set,
+            "value",
+            &format!("  {slot} = value;\n"),
+        ));
+        out.push('\n');
+    } else {
+        out.push_str(&function_text(
+            var.export,
+            &js_name,
+            &var.name,
+            "",
+            &format!("  return {slot};\n"),
+        ));
+        out.push('\n');
+        out.push_str(&function_text(
+            var.export,
+            &set,
+            &set,
+            "value",
+            &format!("  {slot} = value;\n"),
+        ));
+        out.push('\n');
+    }
     out
 }
 
@@ -365,6 +414,12 @@ fn ctor_export(ctor: &AnfCtor) -> String {
         return format!("export const {name} = {{ {TAG}: \"{}\" }};", ctor.name);
     }
     if ctor.fields == 1 {
+        if let Some(Some(label)) = ctor.names.first() {
+            return format!(
+                "export const {name} = (value) => ({{ {TAG}: \"{}\", {label}: value }});",
+                ctor.name
+            );
+        }
         return format!(
             "export const {name} = (value) => ({{ {TAG}: \"{}\", value }});",
             ctor.name
@@ -482,6 +537,43 @@ fn write_let(out: &mut String, let_: &Let, indent: usize) {
             out.push_str(" = ");
             out.push_str(&quote_expr(quote, indent));
             out.push_str(";\n");
+        }
+        Value::Var(init) => {
+            out.push_str(&pad);
+            out.push_str("let ");
+            out.push_str(&local_name(let_.binds[0]));
+            out.push_str(" = ");
+            out.push_str(&local_name(*init));
+            out.push_str(";\n");
+        }
+        Value::Assign { target, value } => {
+            out.push_str(&pad);
+            out.push_str(&local_name(*target));
+            out.push_str(" = ");
+            out.push_str(&local_name(*value));
+            out.push_str(";\n");
+        }
+        Value::Throw(message) => {
+            out.push_str(&pad);
+            out.push_str("throw new Error(");
+            out.push_str(&local_name(*message));
+            out.push_str(");\n");
+        }
+        Value::LocalFn { params, body } => {
+            let param_list = params
+                .iter()
+                .map(|id| local_name(*id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&pad);
+            out.push_str("function ");
+            out.push_str(&local_name(let_.binds[0]));
+            out.push('(');
+            out.push_str(&param_list);
+            out.push_str(") {\n");
+            write_expr(out, body, indent + 1, true);
+            out.push_str(&pad);
+            out.push_str("}\n");
         }
         other => {
             let rendered = render_value(other);
@@ -694,7 +786,51 @@ fn render_value(value: &Value) -> String {
             format!("[{list}]")
         }
         Value::Dict { fields } => render_dict(fields),
-        Value::Quote(_) | Value::If { .. } | Value::Choose { .. } => {
+        Value::Read(src) => local_name(*src),
+        Value::LocalCtor {
+            tag,
+            fields,
+            names,
+            newtype,
+        } => {
+            if *newtype {
+                local_name(fields[0])
+            } else if fields.is_empty() {
+                format!("({{ {TAG}: \"{tag}\" }})")
+            } else if fields.len() == 1 {
+                let val = local_name(fields[0]);
+                if let Some(Some(label)) = names.first() {
+                    format!("({{ {TAG}: \"{tag}\", {label}: {val} }})")
+                } else {
+                    format!("({{ {TAG}: \"{tag}\", value: {val} }})")
+                }
+            } else {
+                let named = names.len() == fields.len() && names.iter().all(|n| n.is_some());
+                let body = if named {
+                    names
+                        .iter()
+                        .zip(fields)
+                        .map(|(n, id)| format!("{}: {}", n.as_deref().unwrap(), local_name(*id)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| format!("value{i}: {}", local_name(*id)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!("({{ {TAG}: \"{tag}\", {body} }})")
+            }
+        }
+        Value::Quote(_)
+        | Value::If { .. }
+        | Value::Choose { .. }
+        | Value::Var(_)
+        | Value::Assign { .. }
+        | Value::LocalFn { .. }
+        | Value::Throw(_) => {
             unreachable!("compound value")
         }
     }
@@ -710,8 +846,8 @@ pub(crate) fn referenced_words(module: &AnfModule) -> Vec<String> {
     for def in &module.defs {
         collect_words(&def.body, &mut names);
     }
-    for place in &module.places {
-        collect_words(&place.init.body, &mut names);
+    if let Some(init) = &module.init {
+        collect_words(&init.body, &mut names);
     }
     names
 }
@@ -752,6 +888,7 @@ fn collect_value(value: &Value, names: &mut Vec<String>) {
             }
         }
         Value::Quote(quote) => collect_words(&quote.body, names),
+        Value::LocalFn { body, .. } => collect_words(body, names),
         Value::If { yes, no, .. } => {
             collect_words(yes, names);
             collect_words(no, names);
@@ -772,7 +909,12 @@ fn collect_value(value: &Value, names: &mut Vec<String>) {
         | Value::Index { .. }
         | Value::Prop { .. }
         | Value::SetProp { .. }
-        | Value::Array(_) => {}
+        | Value::Array(_)
+        | Value::Var(_)
+        | Value::Read(_)
+        | Value::Assign { .. }
+        | Value::LocalCtor { .. }
+        | Value::Throw(_) => {}
     }
 }
 
@@ -939,6 +1081,14 @@ impl fmt::Display for AnfModule {
             write_anf_expr(formatter, &def.body, 1)?;
             write!(formatter, "}}")?;
         }
+        if let Some(init) = &self.init {
+            if !first {
+                writeln!(formatter)?;
+            }
+            writeln!(formatter, "init {{")?;
+            write_anf_expr(formatter, &init.body, 1)?;
+            write!(formatter, "}}")?;
+        }
         Ok(())
     }
 }
@@ -1097,5 +1247,28 @@ fn write_anf_value(
             }
             write!(formatter, "{}}}", "  ".repeat(indent))
         }
+        Value::Var(init) => write!(formatter, "var {}", local_name(*init)),
+        Value::Read(src) => write!(formatter, "read {}", local_name(*src)),
+        Value::Assign { target, value } => {
+            write!(formatter, "{} := {}", local_name(*target), local_name(*value))
+        }
+        Value::LocalFn { params, body } => {
+            let names = params
+                .iter()
+                .map(|id| local_name(*id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(formatter, "fn({names}) {{")?;
+            write_anf_expr(formatter, body, indent + 1)?;
+            write!(formatter, "{}}}", "  ".repeat(indent))
+        }
+        Value::LocalCtor { tag, fields, .. } => {
+            write!(formatter, "local:{tag}")?;
+            for id in fields {
+                write!(formatter, " {}", local_name(*id))?;
+            }
+            Ok(())
+        }
+        Value::Throw(message) => write!(formatter, "throw {}", local_name(*message)),
     }
 }

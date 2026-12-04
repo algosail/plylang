@@ -2,15 +2,15 @@ use std::path::Path;
 
 use plylang::ast::{
     method_doc, method_line, scheme_string, type_string, Class, Ctor, Data, Def, Import, Item,
-    MethodSig, Module, Scheme, Stack, StackEffect, StackTail, Type,
+    MethodSig, Module, Scheme, Stack, StackEffect, StackTail, Term, TermNode, Type,
 };
 use plylang::builtin;
 use plylang::span::Span;
 use plylang::surface::{self, Found};
 use plylang::token::{Token, TokenKind};
 use plylang::{
-    available_import_paths, is_upper, load_surface, mode_from_path, parse, provider_file,
-    read_module,
+    available_import_paths, is_upper, load_surface, mode_from_path, parse, parse_recovering,
+    provider_file, read_module,
 };
 
 use super::walk::{name_space_at, NameSpace};
@@ -104,20 +104,40 @@ pub(super) fn export_names(
                     );
                 }
             }
-            Item::Place(place) => {
-                if !listed(&place.name) {
+            Item::Var(var) => {
+                if !listed(&var.name) {
                     push(
                         &mut items,
                         entry(
-                            &place.name,
-                            &place.name,
+                            &var.name,
+                            &var.name,
                             CompletionKind::Word,
-                            &format!("-- {}", type_string(&place.ty)),
-                            &place.doc,
+                            &format!("-- {}", type_string(&var.ty)),
+                            &var.doc,
                             "1",
                             replace,
                         ),
                     );
+                }
+            }
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def) if !listed(&def.name) => {
+                            push(&mut items, def_entry(def, "1", replace));
+                        }
+                        TermNode::VarDecl { name, ty, doc, .. } if !listed(name) => {
+                            let detail = ty
+                                .as_ref()
+                                .map(|t| format!("-- {}", type_string(t)))
+                                .unwrap_or_default();
+                            push(
+                                &mut items,
+                                entry(name, name, CompletionKind::Word, &detail, doc, "1", replace),
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             Item::Instance(_) | Item::Probe(_) => {}
@@ -350,7 +370,11 @@ pub(super) fn type_names(
                         replace,
                     ),
                 ),
-                Item::Def(_) | Item::Instance(_) | Item::Place(_) | Item::Probe(_) => {}
+                Item::Def(_)
+                | Item::Instance(_)
+                | Item::Var(_)
+                | Item::Exec(_)
+                | Item::Probe(_) => {}
             }
         }
         for name in imported_types(from, module) {
@@ -366,9 +390,15 @@ pub(super) fn type_names(
     items
 }
 
-pub(super) fn word_names(from: &Path, module: Option<&Module>, replace: Span) -> Vec<Completion> {
+pub(super) fn word_names(
+    from: &Path,
+    module: Option<&Module>,
+    offset: u32,
+    replace: Span,
+) -> Vec<Completion> {
     let mut items = Vec::new();
     if let Some(module) = module {
+        collect_local_completions(module, offset, replace, &mut items);
         for item in &module.items {
             match item {
                 Item::Def(def) => push(&mut items, def_entry(def, "1", replace)),
@@ -382,18 +412,46 @@ pub(super) fn word_names(from: &Path, module: Option<&Module>, replace: Span) ->
                         push(&mut items, method_entry(class, method, "1", replace));
                     }
                 }
-                Item::Place(place) => push(
+                Item::Var(var) => push(
                     &mut items,
                     entry(
-                        &place.name,
-                        &place.name,
+                        &var.name,
+                        &var.name,
                         CompletionKind::Word,
-                        &format!("-- {}", type_string(&place.ty)),
-                        &place.doc,
+                        &format!("-- {}", type_string(&var.ty)),
+                        &var.doc,
                         "1",
                         replace,
                     ),
                 ),
+                Item::Exec(terms) => {
+                    for term in terms {
+                        match &term.node {
+                            TermNode::LocalDef(def) => {
+                                push(&mut items, def_entry(def, "1", replace));
+                            }
+                            TermNode::VarDecl { name, ty, doc, .. } => {
+                                let detail = ty
+                                    .as_ref()
+                                    .map(|t| format!("-- {}", type_string(t)))
+                                    .unwrap_or_default();
+                                push(
+                                    &mut items,
+                                    entry(
+                                        name,
+                                        name,
+                                        CompletionKind::Word,
+                                        &detail,
+                                        doc,
+                                        "1",
+                                        replace,
+                                    ),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Item::Synonym(_) | Item::Instance(_) | Item::Probe(_) => {}
             }
         }
@@ -408,6 +466,75 @@ pub(super) fn word_names(from: &Path, module: Option<&Module>, replace: Span) ->
         );
     }
     items
+}
+
+fn collect_local_completions(
+    module: &Module,
+    offset: u32,
+    replace: Span,
+    items: &mut Vec<Completion>,
+) {
+    for item in &module.items {
+        if let Item::Def(def) = item {
+            if def.span.start <= offset && offset <= def.span.end {
+                collect_locals_in_terms(&def.body, offset, replace, items);
+                for clause in &def.clauses {
+                    if clause.span.start <= offset && offset <= clause.span.end {
+                        collect_locals_in_terms(&clause.body, offset, replace, items);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_locals_in_terms(
+    terms: &[Term],
+    offset: u32,
+    replace: Span,
+    items: &mut Vec<Completion>,
+) {
+    for term in terms {
+        if term.span.start > offset {
+            break;
+        }
+        match &term.node {
+            TermNode::VarDecl { name, ty, doc, .. } => {
+                let detail = ty
+                    .as_ref()
+                    .map(|t| format!("-- {}", type_string(t)))
+                    .unwrap_or_else(|| "local variable".to_string());
+                push(
+                    items,
+                    entry(name, name, CompletionKind::Word, &detail, doc, "0", replace),
+                );
+            }
+            TermNode::LocalDef(def) => {
+                push(items, def_entry(def, "0", replace));
+                if def.span.start <= offset && offset <= def.span.end {
+                    collect_locals_in_terms(&def.body, offset, replace, items);
+                    for clause in &def.clauses {
+                        if clause.span.start <= offset && offset <= clause.span.end {
+                            collect_locals_in_terms(&clause.body, offset, replace, items);
+                        }
+                    }
+                }
+            }
+            TermNode::Quote(inner) | TermNode::Array(inner)
+                if term.span.start <= offset && offset <= term.span.end =>
+            {
+                collect_locals_in_terms(inner, offset, replace, items);
+            }
+            TermNode::Match(clauses) if term.span.start <= offset && offset <= term.span.end => {
+                for clause in clauses {
+                    if clause.span.start <= offset && offset <= clause.span.end {
+                        collect_locals_in_terms(&clause.body, offset, replace, items);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn builtin_words() -> Vec<(&'static str, CompletionKind, &'static str, &'static str)> {
@@ -477,32 +604,20 @@ pub(super) fn complete_alias(path: &Path, offset: usize, tokens: &[Token]) -> Op
     Some(items)
 }
 
-/// `~ "Path" : Alias` above the cursor. The use `Alias:` is not this import.
+/// `"Path" .Alias ~` above the cursor. The use `Alias:` is not this import.
 fn alias_import_path(tokens: &[Token], offset: usize, alias: &str) -> Option<String> {
     let mut found = None;
     let mut index = 0;
     while index < tokens.len() && (tokens[index].span.start as usize) < offset {
-        if matches!(tokens[index].kind, TokenKind::Import) {
-            let mut next = index + 1;
-            if let Some(TokenKind::String(path)) = tokens.get(next).map(|token| &token.kind) {
-                next += 1;
-                while matches!(
-                    tokens.get(next).map(|token| &token.kind),
-                    Some(TokenKind::Newline)
-                ) {
-                    next += 1;
-                }
-                if matches!(
-                    tokens.get(next).map(|token| &token.kind),
-                    Some(TokenKind::Colon)
-                ) {
-                    next += 1;
-                    if let Some(TokenKind::Ident(name)) = tokens.get(next).map(|token| &token.kind)
-                    {
-                        if name == alias {
-                            found = Some(path.clone());
-                        }
-                    }
+        if let TokenKind::String(path) = &tokens[index].kind {
+            if let Some(TokenKind::Sym(name)) = tokens.get(index + 1).map(|token| &token.kind) {
+                if name == alias
+                    && matches!(
+                        tokens.get(index + 2).map(|token| &token.kind),
+                        Some(TokenKind::Import)
+                    )
+                {
+                    found = Some(path.clone());
                 }
             }
         }
@@ -529,7 +644,7 @@ fn kind_in(kind: CompletionKind, space: NameSpace) -> bool {
 /// The cursor is on a glued `Alias:` or on the name typed after it.
 fn alias_cursor(tokens: &[Token], offset: usize) -> Option<AliasCursor> {
     let index = tokens.iter().position(|token| {
-        !matches!(token.kind, TokenKind::Eof | TokenKind::Newline)
+        !matches!(token.kind, TokenKind::Eof)
             && (token.span.start as usize) < offset
             && offset <= (token.span.end as usize)
     })?;
@@ -605,11 +720,11 @@ fn imported_words(from: &Path, module: &Module) -> Vec<Named> {
                     documentation: doc_text(&def.doc),
                     group: "2",
                 }),
-                Found::Place(place) if place.name == remote => names.push(Named {
+                Found::Var(var) if var.name == remote => names.push(Named {
                     label: local,
                     kind: CompletionKind::Word,
-                    detail: format!("-- {}", type_string(&place.ty)),
-                    documentation: doc_text(&place.doc),
+                    detail: format!("-- {}", type_string(&var.ty)),
+                    documentation: doc_text(&var.doc),
                     group: "2",
                 }),
                 Found::Data(data) => {
@@ -749,11 +864,11 @@ fn found_exports(found: &Found, name: &str) -> Vec<(CompletionKind, String, Stri
                 doc_text(&def.doc),
             ));
         }
-        Found::Place(place) if place.name == name => {
+        Found::Var(var) if var.name == name => {
             entries.push((
                 CompletionKind::Word,
-                format!("-- {}", type_string(&place.ty)),
-                doc_text(&place.doc),
+                format!("-- {}", type_string(&var.ty)),
+                doc_text(&var.doc),
             ));
         }
         _ => {}
@@ -902,6 +1017,45 @@ pub(super) fn parsed_module(source: &str, path: &Path, offset: usize) -> Option<
     if let Ok(module) = parse(source, mode) {
         return Some(module);
     }
-    let cut = source[..offset].rfind('\n')?;
-    parse(&source[..=cut], mode).ok()
+    let end = offset.min(source.len());
+    if let Some(closed) = close_open_body(&source[..end]) {
+        if let Ok(module) = parse(&closed, mode) {
+            return Some(module);
+        }
+    }
+    if let (Some(module), _) = parse_recovering(source, mode) {
+        if !module.items.is_empty() || !module.imports.is_empty() {
+            return Some(module);
+        }
+    }
+    let mut cursor = end;
+    while let Some(cut) = source[..cursor].rfind('\n') {
+        if let Ok(module) = parse(&source[..=cut], mode) {
+            return Some(module);
+        }
+        cursor = cut;
+    }
+    None
+}
+
+fn close_open_body(prefix: &str) -> Option<String> {
+    let tokens = plylang::lexer::tokenize(prefix).ok()?;
+    let mut depth = 0usize;
+    for token in &tokens {
+        match token.kind {
+            TokenKind::LBrack => depth += 1,
+            TokenKind::RBrack => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut closed = prefix.to_string();
+    closed.push(' ');
+    for _ in 0..depth {
+        closed.push_str("] ");
+    }
+    closed.push_str("::\n");
+    Some(closed)
 }

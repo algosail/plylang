@@ -433,6 +433,43 @@ impl Checker {
                 }
                 Value::Choose { arms: choices }
             }
+            Value::Var(init) => Value::Var(local(init)),
+            Value::Read(src) => Value::Read(local(src)),
+            Value::Assign { target, value } => Value::Assign {
+                target: local(target),
+                value: local(value),
+            },
+            Value::LocalFn { params, body } => {
+                let mut inner = map.clone();
+                let mut new_params = Vec::with_capacity(params.len());
+                for old in params {
+                    let new = self.fresh_local();
+                    inner.insert(*old, new);
+                    if let Some(ty) = self.local_tys.get(old).copied() {
+                        self.note_fn(new, ty);
+                    }
+                    if let Some(arity) = self.fn_arity.get(old).copied() {
+                        self.fn_arity.insert(new, arity);
+                    }
+                    new_params.push(new);
+                }
+                Value::LocalFn {
+                    params: new_params,
+                    body: self.freshen_expr(body, &mut inner),
+                }
+            }
+            Value::LocalCtor {
+                tag,
+                fields,
+                names,
+                newtype,
+            } => Value::LocalCtor {
+                tag: tag.clone(),
+                fields: fields.iter().map(local).collect(),
+                names: names.clone(),
+                newtype: *newtype,
+            },
+            Value::Throw(message) => Value::Throw(local(message)),
         }
     }
 

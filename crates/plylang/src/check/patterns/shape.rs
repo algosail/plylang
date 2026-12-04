@@ -6,8 +6,8 @@ use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
 
-use super::super::{Checker, StackId, StackNode, TyId, TyNode};
-use super::{CheckDecision, CtorShape, SlotPat, TypeWitness};
+use super::super::{Checker, TyId, TyNode};
+use super::CheckDecision;
 
 /// The part of a pattern `Nullary`, `Unary`, or `Binary` can read.
 /// A spill or a literal is absent.
@@ -87,12 +87,12 @@ impl<'a> CheckView<'a> {
         }
     }
 
-    /// The pattern names a parameter, such as `(Hub Num)`. `_` and a binder do not.
+    /// The pattern names a parameter, such as `(Hub Num)`. `_` does not.
     fn names_parameter(&self) -> bool {
         match self {
             CheckView::Applied { args, .. } => args
                 .iter()
-                .any(|arg| !matches!(arg, Pattern::Wild | Pattern::Bind(..))),
+                .any(|arg| !matches!(arg, Pattern::Wild)),
             _ => false,
         }
     }
@@ -100,106 +100,6 @@ impl<'a> CheckView<'a> {
 
 
 impl Checker {
-    /// `(Some (Array Num) items)` binds `items` at the field. The arm's
-    /// substitution turns that field into `(Array Num)`. The live skolem stays.
-    pub(super) fn effect_type_tests(
-        &mut self,
-        shape: &CtorShape,
-        groups: &[SlotPat],
-        span: Span,
-        binds: &mut Vec<(String, TyId)>,
-        pushes: &mut Vec<(TyId, Option<String>)>,
-        subst: &mut HashMap<TyId, TyId>,
-    ) -> Result<(), Diagnostic> {
-        for (index, group) in groups.iter().enumerate() {
-            match group {
-                SlotPat::Plain(pattern) => {
-                    self.pattern_effect(pattern, shape.fields[index], span, binds, pushes, subst)?;
-                }
-                SlotPat::Test { ty, bind } => {
-                    let witness = self.check_type_test(ty, shape.fields[index], span, subst)?;
-                    self.bind_type_test(bind, witness.ty, span, binds, pushes)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// A parenthesized type, then the name of that value. `test` is absent when
-    /// the field is already that type. The bound type is the field, so the arm
-    /// substitution and the name stay one variable.
-    pub(in crate::check) fn check_type_test(
-        &mut self,
-        pattern: &Pattern,
-        field: TyId,
-        span: Span,
-        subst: &mut HashMap<TyId, TyId>,
-    ) -> Result<TypeWitness, Diagnostic> {
-        if let CheckDecision::Use(shape) = self.decide_check(pattern, span)? {
-            let exposed = self.expose(field);
-            if matches!(self.tys[exposed.0 as usize], TyNode::Ctor(..)) {
-                let pattern_ty = self.pattern_type(pattern, span)?;
-                if !self.types_overlap(field, pattern_ty) {
-                    return Err(self.error(span, self.ty_mismatch(pattern_ty, field)));
-                }
-            }
-            let test = self.match_host(field, &shape, span, subst)?;
-            return Ok(TypeWitness { ty: field, test });
-        }
-        let ty = self.pattern_type(pattern, span)?;
-        if !self.types_overlap(field, ty) {
-            return Err(self.error(span, self.ty_mismatch(ty, field)));
-        }
-        if self.same_ground(field, ty) {
-            return Ok(TypeWitness { ty, test: None });
-        }
-        match self.shape_of_ty(ty) {
-            Some(test) => Ok(TypeWitness {
-                ty,
-                test: Some(test),
-            }),
-            None => Err(self.error(span, Error::PatternCannotTest(self.show_ty(ty)))),
-        }
-    }
-
-    fn bind_type_test(
-        &mut self,
-        bind: &Pattern,
-        ty: TyId,
-        span: Span,
-        binds: &mut Vec<(String, TyId)>,
-        pushes: &mut Vec<(TyId, Option<String>)>,
-    ) -> Result<(), Diagnostic> {
-        match bind {
-            Pattern::Wild => Ok(()),
-            Pattern::Spill => {
-                pushes.push((ty, None));
-                Ok(())
-            }
-            Pattern::Bind(name_span, name) => {
-                if binds.iter().any(|(bound, _)| bound == name) {
-                    return Err(self.error(span, Error::DuplicateDefinition(name.to_string())));
-                }
-                binds.push((name.clone(), ty));
-                self.note_pattern_bind(*name_span, ty);
-                Ok(())
-            }
-            _ => unreachable!("a type test binder is a name, _, or .."),
-        }
-    }
-
-    /// The head of every type test is a type. A value constructor falls through
-    /// to the ordinary pattern, so `(Some (Right text) extra)` stays an error.
-    pub(in crate::check) fn type_test_heads(&self, groups: &[SlotPat]) -> bool {
-        groups.iter().all(|group| match group {
-            SlotPat::Plain(_) => true,
-            SlotPat::Test { ty, .. } => match ty {
-                Pattern::Ctor(name, _) | Pattern::Unpack(name) => self.type_known(name),
-                _ => false,
-            },
-        })
-    }
-
     fn type_known(&self, name: &str) -> bool {
         self.type_arity.contains_key(name)
             || self.extra_arity.contains_key(name)
@@ -216,7 +116,7 @@ impl Checker {
 
     fn pattern_type(&mut self, pattern: &Pattern, span: Span) -> Result<TyId, Diagnostic> {
         match pattern {
-            Pattern::Bind(..) | Pattern::Wild => Ok(self.ty_var()),
+            Pattern::Wild => Ok(self.ty_var()),
             Pattern::Unpack(name) => self.pattern_ctor(name, Vec::new(), span),
             Pattern::Ctor(name, args) => {
                 let mut ids = Vec::with_capacity(args.len());
@@ -246,78 +146,6 @@ impl Checker {
         }
         let canon = self.canonical(name).to_string();
         Ok(self.ty_ctor(&canon, args))
-    }
-
-    /// A variable on either side still overlaps. This does not bind it.
-    fn types_overlap(&self, left: TyId, right: TyId) -> bool {
-        self.overlap_ty(left, right, &mut HashSet::new())
-    }
-
-    fn overlap_ty(&self, left: TyId, right: TyId, seen: &mut HashSet<(u32, u32)>) -> bool {
-        let left = self.expose(left);
-        let right = self.expose(right);
-        if left == right {
-            return true;
-        }
-        let key = if left.0 < right.0 {
-            (left.0, right.0)
-        } else {
-            (right.0, left.0)
-        };
-        if !seen.insert(key) {
-            return true;
-        }
-        match (&self.tys[left.0 as usize], &self.tys[right.0 as usize]) {
-            (TyNode::Var | TyNode::Rigid(_) | TyNode::Template, _)
-            | (_, TyNode::Var | TyNode::Rigid(_) | TyNode::Template) => true,
-            (TyNode::Ctor(left_name, left_args), TyNode::Ctor(right_name, right_args)) => {
-                left_name == right_name
-                    && left_args.len() == right_args.len()
-                    && left_args
-                        .iter()
-                        .zip(right_args)
-                        .all(|(left, right)| self.overlap_ty(*left, *right, seen))
-            }
-            _ => false,
-        }
-    }
-
-    fn same_ground(&self, left: TyId, right: TyId) -> bool {
-        self.type_is_ground(left) && self.type_is_ground(right) && self.congruent_ty(left, right)
-    }
-
-    fn type_is_ground(&self, ty: TyId) -> bool {
-        self.ground_ty(ty, &mut HashSet::new())
-    }
-
-    fn ground_ty(&self, ty: TyId, seen: &mut HashSet<u32>) -> bool {
-        let ty = self.expose(ty);
-        if !seen.insert(ty.0) {
-            return true;
-        }
-        match &self.tys[ty.0 as usize] {
-            TyNode::Var | TyNode::Rigid(_) | TyNode::Template => false,
-            TyNode::Ctor(_, args) => args.iter().all(|arg| self.ground_ty(*arg, seen)),
-            TyNode::App(head, args) => {
-                self.ground_ty(*head, seen) && args.iter().all(|arg| self.ground_ty(*arg, seen))
-            }
-            TyNode::Fun { input, output, .. } => {
-                self.ground_stack(*input, seen) && self.ground_stack(*output, seen)
-            }
-            TyNode::Link(_) | TyNode::Alias { .. } => true,
-        }
-    }
-
-    fn ground_stack(&self, stack: StackId, seen: &mut HashSet<u32>) -> bool {
-        match &self.stacks[self.find_stack(stack).0 as usize] {
-            StackNode::Cons(rest, ty) => {
-                self.ground_ty(*ty, seen) && self.ground_stack(*rest, seen)
-            }
-            StackNode::Empty => true,
-            StackNode::Var | StackNode::Rigid { .. } | StackNode::Template | StackNode::Link(_) => {
-                false
-            }
-        }
     }
 
     /// A visible `# Nullary`, `# Unary`, or `# Binary` whose head is unsaturated.
@@ -513,7 +341,7 @@ impl Checker {
         };
         let mut params = Vec::new();
         for (index, arg) in args.iter().enumerate() {
-            if matches!(arg, Pattern::Wild | Pattern::Bind(..)) {
+            if matches!(arg, Pattern::Wild) {
                 continue;
             }
             let CheckDecision::Use(inner) = self.decide_check(arg, span)? else {
@@ -569,16 +397,6 @@ impl Checker {
             });
         }
         Ok(CheckDecision::Use(shape_from(&open, params)))
-    }
-
-    /// The elaborated type of a field that is already a constructor, when the
-    /// pattern itself was not a `Check` form. A variable element is any array.
-    fn shape_of_ty(&mut self, ty: TyId) -> Option<ShapeTest> {
-        let decided = self.decide_ty(ty, Span::new(0, 0)).ok()?;
-        match decided {
-            CheckDecision::Use(shape) => Some(shape),
-            CheckDecision::NotCheck => None,
-        }
     }
 
     /// Learn what this shape says about `slot`. The returned test is what
@@ -848,7 +666,7 @@ fn check_view(pattern: &Pattern) -> Option<CheckView<'_>> {
 
 fn is_check_arg(pattern: &Pattern) -> bool {
     match pattern {
-        Pattern::Wild | Pattern::Bind(..) => true,
+        Pattern::Wild => true,
         other => check_view(other).is_some(),
     }
 }
@@ -877,7 +695,7 @@ pub(super) fn check_shape(pattern: &Pattern, heads: &[OpenHead]) -> Option<SeenC
             }
             let mut params = Vec::new();
             for (index, arg) in args.iter().enumerate() {
-                if matches!(arg, Pattern::Wild | Pattern::Bind(..)) {
+                if matches!(arg, Pattern::Wild) {
                     continue;
                 }
                 params.push(SeenParam {

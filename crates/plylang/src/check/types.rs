@@ -113,14 +113,23 @@ pub(super) struct DeferredUse {
     pub(super) constraints: Vec<SemConstraint>,
 }
 
+/// Constructor narrowing on a stack cell, recursively tracking narrowed fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::check) struct Refinement {
+    pub(in crate::check) tag: String,
+    pub(in crate::check) fields: Vec<Option<Refinement>>,
+}
+
 /// A field read or update whose base type was still a variable inside a quotation.
 #[derive(Clone)]
 pub(super) struct DeferredField {
     pub(super) span: Span,
+    pub(super) stack: StackId,
+    pub(super) output: Option<StackId>,
     pub(super) base: TyId,
     pub(super) name: String,
     pub(super) field: TyId,
-    pub(super) ctor: Option<String>,
+    pub(super) ctor: Option<Refinement>,
 }
 
 /// A quotation whose stack effect depends on a higher-rank or self-referential
@@ -130,11 +139,23 @@ pub(super) struct DeferredField {
 pub(super) struct DeferredQuote {
     pub(super) span: Span,
     pub(super) terms: Vec<Term>,
+    pub(super) clauses: Option<Vec<crate::ast::Clause>>,
     pub(super) input: StackId,
     pub(super) output: StackId,
     pub(super) effect: EffectId,
     pub(super) locals: Vec<HashMap<String, SemScheme>>,
+    pub(super) local_vars: Vec<HashMap<String, TyId>>,
     pub(super) checked: bool,
+}
+
+/// Synthetic private word synthesized for an inline `[ ... ]` method in a `#` instance.
+#[derive(Clone)]
+pub(super) struct SynthDef {
+    pub(super) name: String,
+    pub(super) name_span: Span,
+    pub(super) scheme: SemScheme,
+    pub(super) body: Vec<Term>,
+    pub(super) clauses: Vec<crate::ast::Clause>,
 }
 
 /// A `call` site whose quotation arity or input types are verified after
@@ -326,9 +347,21 @@ pub(super) struct Scope {
 }
 
 /// A constructor word that is in scope, with the type it builds.
+#[derive(Clone)]
 pub(super) struct CtorWord {
     pub(super) type_name: String,
     pub(super) fields: usize,
+}
+
+/// Snapshot of type/constructor tables on entry to a local scope, restored on exit.
+pub(super) struct LocalScopeMark {
+    pub(super) saved_type_arity: HashMap<String, usize>,
+    pub(super) saved_datas: HashMap<String, DataType>,
+    pub(super) saved_synonyms: HashMap<String, SynBody>,
+    pub(super) saved_local_type_names: HashMap<String, String>,
+    pub(super) saved_ctor_words: HashMap<String, CtorWord>,
+    pub(super) saved_installed: HashSet<String>,
+    pub(super) local_type_start: u32,
 }
 
 
@@ -345,9 +378,9 @@ impl Checker {
             TyNode::Var | TyNode::Template => "_".to_string(),
             TyNode::Rigid(name) => name,
             TyNode::Link(next) => self.show_ty_at(next, depth + 1, fold),
-            TyNode::Ctor(name, args) if args.is_empty() => name,
+            TyNode::Ctor(name, args) if args.is_empty() => self.display_ctor_name(&name),
             TyNode::Ctor(name, args) => {
-                let mut out = format!("({name}");
+                let mut out = format!("({}", self.display_ctor_name(&name));
                 for arg in args {
                     out.push(' ');
                     out.push_str(&self.show_ty_at(arg, depth + 1, fold));
@@ -417,7 +450,7 @@ impl Checker {
         for _ in 0..64 {
             match self.stacks[current.0 as usize].clone() {
                 StackNode::Cons(rest, _) => {
-                    items.push(self.refinements.get(&current.0).cloned());
+                    items.push(self.refinements.get(&current.0).map(|r| r.tag.clone()));
                     current = self.find_stack(rest);
                 }
                 _ => break,

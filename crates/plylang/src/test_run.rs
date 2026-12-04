@@ -647,41 +647,43 @@ Time   12ms
         let temp = Temp::new("ply-test-run");
         temp.write(
             "package.json",
-            "{\n  \"name\": \"fixture\",\n  \"type\": \"module\",\n  \"ply\": { \"source\": \"src\", \"foreign\": \"foreign\", \"out\": \"dist\", \"language\": 1 }\n}\n",
+            "{\n  \"name\": \"fixture\",\n  \"type\": \"module\",\n  \"ply\": { \"source\": \"src\", \"foreign\": \"foreign\", \"out\": \"dist\", \"language\": 2 }\n}\n",
         );
         temp.write(
             "src/Lib.ply",
             "\
-@ answer
+( answer ) @
 
-: answer ( -- Num )
+.answer ( -- Num ) [
   1
+] ::
 
-: hidden ( -- Num )
+.hidden ( -- Num ) [
   1
+] ::
 
-? \"yes\" < 1 > [
+\"yes\" < 1 > [
   answer
-]
+] ?
 
-? \"off\" < 1 > [
+\"off\" < 1 > [
   2
-]
+] ?
 ",
         );
         temp.write(
             "src/Also.ply",
             "\
-@
+() @
 
-: foreign boom ( -- Num )
+.boom ( -- Num ) **
 
-? \"named\" < 1 > [
+\"named\" < 1 > [
   boom
-]
+] ?
 
-? \"empty\" <> [
-]
+\"empty\" <> [
+] ?
 ",
         );
         temp.write(
@@ -691,20 +693,21 @@ Time   12ms
         temp.write(
             "src/Bad.ply",
             "\
-@
+() @
 
-? \"bad\" < 1 > [
+\"bad\" < 1 > [
   \"no\"
-]
+] ?
 ",
         );
         temp.write(
             "src/Miss.ply",
             "\
-@
+() @
 
-: other ( -- Num )
+.other ( -- Num ) [
   1
+] ::
 ",
         );
 

@@ -9,7 +9,8 @@
 use std::collections::HashSet;
 
 use plylang::ast::{
-    Constraint, Exports, Import, Item, Module, Pattern, Scheme, Stack, Term, TermNode, Type,
+    Constraint, Exports, Import, Item, MethodImpl, Module, Pattern, Scheme, Stack, Term, TermNode,
+    Type,
 };
 use plylang::{KnownModule, ResolvedImport};
 use plylang::Hint;
@@ -77,7 +78,7 @@ enum Kind {
     Word,
     Type,
     Class,
-    Place,
+    Var,
 }
 
 impl Kind {
@@ -86,7 +87,7 @@ impl Kind {
             Kind::Word => "word",
             Kind::Type => "type",
             Kind::Class => "class",
-            Kind::Place => "place",
+            Kind::Var => "variable",
         }
     }
 }
@@ -134,7 +135,16 @@ fn defined_kind(module: &Module, name: &str) -> Option<Kind> {
             Item::Data(data) if data.name == name => return Some(Kind::Type),
             Item::Synonym(synonym) if synonym.name == name => return Some(Kind::Type),
             Item::Def(def) if def.name == name => return Some(Kind::Word),
-            Item::Place(place) if place.name == name => return Some(Kind::Place),
+            Item::Var(var) if var.name == name => return Some(Kind::Var),
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::VarDecl { name: v, .. } if v == name => return Some(Kind::Var),
+                        TermNode::LocalDef(def) if def.name == name => return Some(Kind::Word),
+                        _ => {}
+                    }
+                }
+            }
             Item::Class(class) if class.name == name => return Some(Kind::Class),
             _ => {}
         }
@@ -180,9 +190,11 @@ fn uses_of(module: &Module) -> HashSet<String> {
                     walk_terms(&clause.body, &mut uses);
                 }
             }
-            Item::Place(place) => {
-                walk_type(&place.ty, &mut uses);
-                walk_terms(&place.body, &mut uses);
+            Item::Var(var) => {
+                walk_type(&var.ty, &mut uses);
+            }
+            Item::Exec(terms) => {
+                walk_terms(terms, &mut uses);
             }
             Item::Class(class) => {
                 for constraint in &class.supers {
@@ -203,7 +215,14 @@ fn uses_of(module: &Module) -> HashSet<String> {
                     walk_type(ty, &mut uses);
                 }
                 for binding in &instance.methods {
-                    uses.insert(binding.word.clone());
+                    match &binding.body {
+                        MethodImpl::Word(word) => {
+                            uses.insert(word.clone());
+                        }
+                        MethodImpl::Quote(term) => {
+                            walk_terms(std::slice::from_ref(term), &mut uses);
+                        }
+                    }
                 }
             }
             Item::Probe(probe) => {
@@ -258,21 +277,48 @@ fn walk_type(ty: &Type, uses: &mut HashSet<String>) {
 fn walk_terms(terms: &[Term], uses: &mut HashSet<String>) {
     for term in terms {
         match &term.node {
-            TermNode::Word(name) | TermNode::PlaceSet(name) | TermNode::PlaceBind(name) => {
+            TermNode::Word(name) | TermNode::VarSet { name, .. } | TermNode::Unpack(name) => {
                 uses.insert(name.clone());
             }
             TermNode::Quote(inner) | TermNode::Array(inner) => walk_terms(inner, uses),
-            TermNode::Unpack(name) => {
-                uses.insert(name.clone());
+            TermNode::Match(clauses) => {
+                for clause in clauses {
+                    for pattern in &clause.patterns {
+                        walk_pattern(pattern, uses);
+                    }
+                    walk_terms(&clause.body, uses);
+                }
             }
-            TermNode::Bind(_) | TermNode::Field(_) | TermNode::FieldSet(_) | TermNode::Lit(_) => {}
+            TermNode::VarDecl { ty: Some(ty), .. } => walk_type(ty, uses),
+            TermNode::LocalDef(def) => {
+                walk_scheme(&def.scheme, uses);
+                walk_terms(&def.body, uses);
+                for clause in &def.clauses {
+                    for pattern in &clause.patterns {
+                        walk_pattern(pattern, uses);
+                    }
+                    walk_terms(&clause.body, uses);
+                }
+            }
+            TermNode::LocalData(data) => {
+                for ctor in &data.ctors {
+                    for field in &ctor.fields {
+                        walk_type(&field.ty, uses);
+                    }
+                }
+            }
+            TermNode::LocalSynonym(syn) => walk_type(&syn.rhs, uses),
+            TermNode::VarDecl { ty: None, .. }
+            | TermNode::Field(_)
+            | TermNode::FieldSet(_)
+            | TermNode::Lit(_) => {}
         }
     }
 }
 
 fn walk_pattern(pattern: &Pattern, uses: &mut HashSet<String>) {
     match pattern {
-        Pattern::Unpack(name) | Pattern::Open(name) => {
+        Pattern::Unpack(name) => {
             uses.insert(name.clone());
         }
         Pattern::Ctor(name, fields) => {
@@ -286,7 +332,7 @@ fn walk_pattern(pattern: &Pattern, uses: &mut HashSet<String>) {
                 walk_pattern(item, uses);
             }
         }
-        Pattern::Wild | Pattern::Bind(_, _) | Pattern::Lit(_) | Pattern::Spill => {}
+        Pattern::Wild | Pattern::Lit(_) => {}
     }
 }
 
@@ -313,7 +359,7 @@ mod tests {
             fs::create_dir_all(path.join("src")).unwrap();
             fs::write(
                 path.join("package.json"),
-                "{\n  \"ply\": { \"language\": 1, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
+                "{\n  \"ply\": { \"language\": 2, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
             )
             .unwrap();
             Self(path)
@@ -335,25 +381,15 @@ mod tests {
     }
 
     const HOST: &str = "\
-@ answer, spare, Box, Show, base, Just, Age
+( answer, spare, Box, Show, base, Just, Age ) @
 
-: answer ( -- Num )
-  1
-
-: spare ( -- Num )
-  1
-
-; Box = Box
-
-& Show a
-  show ( a -- Str )
-
-= base Num
-  0
-
-; Wrap = Just
-
-- Age Num
+.answer ( -- Num ) [ 1 ] ::
+.spare ( -- Num ) [ 1 ] ::
+.Box ( Box ) ;
+.Show ( a. .show ( a -- Str ) ) &
+0 .base ( Num ) :
+.Wrap ( Just ) ;
+.Age ( Num ) -
 ";
 
     fn messages(source: &str, temp: &Temp) -> Vec<String> {
@@ -372,31 +408,28 @@ mod tests {
     }
 
     #[test]
-    fn fades_an_unused_word_type_class_and_place() {
+    fn fades_an_unused_word_type_class_and_variable() {
         let temp = Temp::new("kinds");
-        temp.write("src/Instances.ply", "@\n");
+        temp.write("src/Instances.ply", "() @\n");
         let source = "\
-@ kept
-~ \"Host\" answer, spare : echo, Box, Show, base, Just, Age
-~ \"Instances\"
-~ \"Host\" : Host
+( kept ) @
+\"Host\" ( answer, spare .echo, Box, Show, base, Just, Age ) ~
+\"Instances\" ~
+\"Host\" .Host ~
 
-: kept ( a. Show a => a -- a )
-  dup drop
-
-: boxed ( Box -- Box )
-  dup drop
+.kept ( a. Show a => a -- a ) [ dup drop ] ::
+.boxed ( Box -- Box ) [ dup drop ] ::
 ";
         let temp_messages = messages(source, &temp);
         assert_eq!(
             temp_messages,
             vec![
                 "answer: unused word answer",
-                "echo: unused word echo",
-                "base: unused place base",
+                ".echo: unused word echo",
+                "base: unused variable base",
                 "Just: unused word Just",
                 "Age: unused type Age",
-                "Host: unused import Host",
+                ".Host: unused import Host",
             ],
             "{temp_messages:?}"
         );
@@ -409,19 +442,14 @@ mod tests {
     fn a_check_an_export_and_a_qualified_name_count_as_uses() {
         let temp = Temp::new("uses");
         let source = "\
-@ answer
-~ \"Host\" answer, spare, base, Just
-~ \"Host\" : Host
+( answer ) @
+\"Host\" ( answer, spare, base, Just ) ~
+\"Host\" .Host ~
 
-: write ( Num -- )
-  =base
+.write ( Num -- ) [ .base = ] ::
+.build ( -- Num ) [ Just drop Host:answer ] ::
 
-: build ( -- Num )
-  Just drop Host:answer
-
-? \"spare\" < 1 > [
-  spare
-]
+\"spare\" < 1 > [ spare ] ?
 ";
         let found = messages(source, &temp);
         assert!(found.is_empty(), "{found:?}");
@@ -431,11 +459,10 @@ mod tests {
     fn a_type_error_still_fades_the_unused_import() {
         let temp = Temp::new("beside-error");
         let source = "\
-@
-~ \"Host\" spare
+() @
+\"Host\" ( spare ) ~
 
-: bad ( Int -- Int )
-  dup
+.bad ( Int -- Int ) [ dup ] ::
 ";
         let path = temp.0.join("src/App.ply");
         temp.write("src/Host.ply", HOST);
@@ -456,11 +483,16 @@ mod tests {
     #[test]
     fn a_reexported_type_fades_when_this_file_does_not_name_it() {
         let temp = Temp::new("reexport");
-        temp.write("src/Data.ply", "@ Box\n\n; Box = Box\n");
-        temp.write("src/Host.ply", "@ Box\n~ \"Data\" Box\n");
-        let source = "@\n~ \"Host\" Box\n\n: main ( -- Unit )\n  unit\n";
+        temp.write("src/Data.ply", "( Box ) @\n.Box ( Box ) ;\n");
+        temp.write("src/Host.ply", "( Box ) @\n\"Data\" ( Box ) ~\n");
+        let source = "() @\n\"Host\" ( Box ) ~\n.run ( -- Unit ) [ unit ] ::\n";
         temp.write("src/App.ply", source);
-        let notes = buffer_notes_editor_with(&temp.0.join("src/App.ply"), source, &[], super::unused_imports);
+        let notes = buffer_notes_editor_with(
+            &temp.0.join("src/App.ply"),
+            source,
+            &[],
+            super::unused_imports,
+        );
         assert!(notes.error.is_none(), "{:?}", notes.error);
         assert_eq!(
             notes
@@ -470,7 +502,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["unused type Box"]
         );
-        let host = buffer_notes_editor_with(&temp.0.join("src/Host.ply"), "@ Box\n~ \"Data\" Box\n", &[], super::unused_imports);
+        let host = buffer_notes_editor_with(
+            &temp.0.join("src/Host.ply"),
+            "( Box ) @\n\"Data\" ( Box ) ~\n",
+            &[],
+            super::unused_imports,
+        );
         assert!(host.hints.is_empty(), "{:?}", host.hints);
     }
 
@@ -478,15 +515,14 @@ mod tests {
     fn unpack_and_instance_context_count_as_uses() {
         let temp = Temp::new("unpack-context");
         let source = "\
-@
-~ \"Host\" Box, Show
+() @
+\"Host\" ( Box, Show ) ~
 
-& Marker a
-; Wrap a == Wrap a
-# Show a => Marker (Wrap a)
+.Marker ( a. ) &
+.Wrap ( a. Wrap a ) ==
+( Show a => Marker (Wrap a) ) #
 
-: open ( Box -- )
-  Box>>
+.open ( Box -- ) [ Box>> ] ::
 ";
         let found = messages(source, &temp);
         assert!(found.is_empty(), "{found:?}");

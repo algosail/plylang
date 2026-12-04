@@ -1,14 +1,20 @@
 //! Text of a generated `.d.ply` interface.
 
 use crate::ast::{
-    push_doc, scheme_string, type_string, Data, Def, Exports, Instance, Item, Module, Type,
+    push_doc, scheme_string, type_string, Data, Def, Exports, Instance, Item, MethodBind,
+    MethodImpl, Module, TermNode, Type, Var,
 };
+use crate::LANGUAGE_VERSION;
 
-pub(super) fn interface_text(module: &Module) -> String {
+pub(super) fn interface_text(
+    module: &Module,
+    var_types: &[(String, String)],
+    synth_sigs: &[(String, String)],
+) -> String {
     let Exports::List(list) = &module.exports else {
-        return closed_interface(module);
+        return closed_interface(module, var_types, synth_sigs);
     };
-    let mut out = String::from("language 1\n\n");
+    let mut out = format!("language {LANGUAGE_VERSION}\n\n");
     out.push_str(&list.to_string());
     out.push('\n');
     for import in &module.imports {
@@ -16,19 +22,57 @@ pub(super) fn interface_text(module: &Module) -> String {
         out.push_str(&import.to_string());
         out.push('\n');
     }
-    for item in &module.items {
+    let mut emitted_vars = std::collections::HashSet::new();
+    for (item_index, item) in module.items.iter().enumerate() {
         if !interface_keeps(module, item) {
             continue;
         }
-        out.push('\n');
         match item {
-            Item::Def(def) => push_interface_def(&mut out, def),
-            Item::Place(place) => push_interface_place(&mut out, place),
+            Item::Def(def) => {
+                out.push('\n');
+                push_interface_def(&mut out, def);
+            }
+            Item::Var(var) => {
+                if emitted_vars.insert(var.name.clone()) {
+                    out.push('\n');
+                    push_interface_var(&mut out, var);
+                }
+            }
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def) if crate::surface::js_exports_def(module, def) => {
+                            out.push('\n');
+                            push_interface_def(&mut out, def);
+                        }
+                        TermNode::VarDecl { name, ty, .. } if list.has(name) => {
+                            if emitted_vars.insert(name.clone()) {
+                                let ty_str = ty.as_ref().map(type_string).or_else(|| {
+                                    var_types
+                                        .iter()
+                                        .find(|(n, _)| n == name)
+                                        .map(|(_, t)| t.clone())
+                                });
+                                if let Some(ty_str) = ty_str {
+                                    out.push('\n');
+                                    out.push_str(&format!(".{name} ( {ty_str} ) :\n"));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Item::Data(data) => {
+                out.push('\n');
                 out.push_str(&interface_data(module, data));
                 out.push('\n');
             }
+            Item::Instance(instance) => {
+                push_interface_instance(&mut out, item_index, instance, synth_sigs);
+            }
             other => {
+                out.push('\n');
                 out.push_str(&other.to_string());
                 out.push('\n');
             }
@@ -47,7 +91,12 @@ fn interface_keeps(module: &Module, item: &Item) -> bool {
         }
         Item::Synonym(synonym) => list.has(&synonym.name),
         Item::Def(def) => crate::surface::js_exports_def(module, def),
-        Item::Place(place) => list.has(&place.name),
+        Item::Var(var) => list.has(&var.name),
+        Item::Exec(terms) => terms.iter().any(|term| match &term.node {
+            TermNode::VarDecl { name, .. } => list.has(name),
+            TermNode::LocalDef(def) => crate::surface::js_exports_def(module, def),
+            _ => false,
+        }),
         Item::Class(class) => {
             list.has(&class.name) || class.methods.iter().any(|method| list.has(&method.name))
         }
@@ -125,32 +174,65 @@ fn local_unlisted(module: &Module, name: &str) -> bool {
 
 fn push_interface_def(out: &mut String, def: &Def) {
     push_doc(out, &def.doc);
-    out.push_str(": ");
-    if def.vis.is_foreign() {
-        out.push_str("foreign ");
-    }
+    out.push('.');
     out.push_str(&def.name);
     out.push_str(" ( ");
     out.push_str(&scheme_string(&def.scheme));
-    out.push_str(" )\n");
+    out.push_str(" ) ");
+    if def.vis.is_foreign() {
+        out.push_str("**\n");
+    } else {
+        out.push_str("::\n");
+    }
 }
 
-fn push_interface_place(out: &mut String, place: &crate::ast::Place) {
-    push_doc(out, &place.doc);
-    out.push_str("= ");
-    out.push_str(&place.name);
-    out.push(' ');
-    out.push_str(&type_string(&place.ty));
+fn push_interface_var(out: &mut String, var: &Var) {
+    push_doc(out, &var.doc);
+    out.push('.');
+    out.push_str(&var.name);
+    out.push_str(" ( ");
+    out.push_str(&type_string(&var.ty));
+    out.push_str(" ) :\n");
+}
+
+fn push_interface_instance(
+    out: &mut String,
+    item_index: usize,
+    instance: &Instance,
+    synth_sigs: &[(String, String)],
+) {
+    let mut rewritten = instance.clone();
+    for binding in &mut rewritten.methods {
+        if matches!(binding.body, MethodImpl::Quote(_)) {
+            let synth_name = crate::surface::inline_method_word(item_index, &binding.name);
+            if let Some((_, sig)) = synth_sigs.iter().find(|(n, _)| n == &synth_name) {
+                out.push('\n');
+                out.push_str(&format!(".{synth_name} ( {sig} ) ::\n"));
+            }
+            *binding = MethodBind {
+                name: binding.name.clone(),
+                name_span: binding.name_span,
+                body: MethodImpl::Word(synth_name),
+            };
+        }
+    }
+    out.push('\n');
+    out.push_str(&rewritten.to_string());
     out.push('\n');
 }
 
-fn closed_interface(module: &Module) -> String {
-    let mut out = String::from("language 1\n");
+fn closed_interface(
+    module: &Module,
+    var_types: &[(String, String)],
+    synth_sigs: &[(String, String)],
+) -> String {
+    let mut out = format!("language {LANGUAGE_VERSION}\n");
     for import in &module.imports {
         out.push_str(&import.to_string());
         out.push('\n');
     }
-    for item in &module.items {
+    let mut emitted_vars = std::collections::HashSet::new();
+    for (item_index, item) in module.items.iter().enumerate() {
         match item {
             Item::Data(data) => {
                 out.push('\n');
@@ -166,9 +248,36 @@ fn closed_interface(module: &Module) -> String {
                 out.push('\n');
                 push_interface_def(&mut out, def);
             }
-            Item::Place(place) => {
-                out.push('\n');
-                push_interface_place(&mut out, place);
+            Item::Var(var) => {
+                if emitted_vars.insert(var.name.clone()) {
+                    out.push('\n');
+                    push_interface_var(&mut out, var);
+                }
+            }
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def) => {
+                            out.push('\n');
+                            push_interface_def(&mut out, def);
+                        }
+                        TermNode::VarDecl { name, ty, .. } => {
+                            if emitted_vars.insert(name.clone()) {
+                                let ty_str = ty.as_ref().map(type_string).or_else(|| {
+                                    var_types
+                                        .iter()
+                                        .find(|(n, _)| n == name)
+                                        .map(|(_, t)| t.clone())
+                                });
+                                if let Some(ty_str) = ty_str {
+                                    out.push('\n');
+                                    out.push_str(&format!(".{name} ( {ty_str} ) :\n"));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             Item::Class(class) => {
                 out.push('\n');
@@ -176,9 +285,7 @@ fn closed_interface(module: &Module) -> String {
                 out.push('\n');
             }
             Item::Instance(instance) => {
-                out.push('\n');
-                out.push_str(&instance.to_string());
-                out.push('\n');
+                push_interface_instance(&mut out, item_index, instance, synth_sigs);
             }
             Item::Probe(_) => {}
         }
@@ -195,19 +302,19 @@ mod tests {
 
     #[test]
     fn an_unexported_constructor_is_omitted_from_the_interface() {
-        let hidden = parse("@ Box\n\n; Box a = Mk a\n", ParseMode::Source).unwrap();
-        let text = interface_text(&hidden);
-        assert!(text.contains("; foreign Box a"), "{text}");
+        let hidden = parse("( Box ) @\n.Box ( a. Mk a ) ;\n", ParseMode::Source).unwrap();
+        let text = interface_text(&hidden, &[], &[]);
+        assert!(text.contains(".Box ( a. ) *"), "{text}");
         assert!(!text.contains("Mk"), "{text}");
-        let shared = parse("@ Box\n\n; Box a = Box a\n", ParseMode::Source).unwrap();
-        let text = interface_text(&shared);
-        assert!(text.contains("= Box a"), "{text}");
+        let shared = parse("( Box ) @\n.Box ( a. Box a ) ;\n", ParseMode::Source).unwrap();
+        let text = interface_text(&shared, &[], &[]);
+        assert!(text.contains(".Box ( a. Box a ) ;"), "{text}");
         let one = parse(
-            "@ Maybe, Nothing\n\n; Maybe a = Nothing | Just a\n",
+            "( Maybe, Nothing ) @\n.Maybe ( a. Nothing | Just a ) ;\n",
             ParseMode::Source,
         )
         .unwrap();
-        let text = interface_text(&one);
+        let text = interface_text(&one, &[], &[]);
         assert!(text.contains("Nothing"), "{text}");
         assert!(!text.contains("Just"), "{text}");
     }

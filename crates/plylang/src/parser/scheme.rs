@@ -7,23 +7,9 @@ use super::{is_lower, Parser};
 
 impl Parser {
     pub(super) fn parse_scheme(&mut self) -> Result<Scheme, Diagnostic> {
-        self.skip_newlines();
-        let mut vars = Vec::new();
-        if self.binder_ahead() {
-            loop {
-                vars.push(self.expect_lower(Error::ExpectedTypeVariable)?);
-                self.skip_newlines();
-                if self.eat(&TokenKind::Dot) {
-                    break;
-                }
-                if !self.is_lower_ident() {
-                    return Err(self.error(Error::ExpectedDot));
-                }
-            }
-        }
+        let vars = self.parse_opt_binders()?;
         let mut constraints = Vec::new();
         loop {
-            self.skip_newlines();
             if !self.constraint_ahead() {
                 break;
             }
@@ -31,7 +17,6 @@ impl Parser {
                 let class_name = self.expect_qualified(Error::ExpectedClassName)?;
                 let mut args = Vec::new();
                 loop {
-                    self.skip_newlines();
                     if self.is(TokenKind::FatArrow) || self.is(TokenKind::Comma) {
                         break;
                     }
@@ -42,7 +27,6 @@ impl Parser {
                 }
                 constraints.push(Constraint { class_name, args });
                 if self.eat(&TokenKind::Comma) {
-                    self.skip_newlines();
                     continue;
                 }
                 break;
@@ -63,13 +47,29 @@ impl Parser {
         })
     }
 
-    /// `a b.` at the start of a scheme. A bare `.` is the empty stack tail.
-    fn binder_ahead(&self) -> bool {
+    /// Optional `a b.` binders at the start of a scheme, data, synonym, or class header.
+    pub(super) fn parse_opt_binders(&mut self) -> Result<Vec<String>, Diagnostic> {
+        let mut vars = Vec::new();
+        if self.binder_ahead() {
+            loop {
+                vars.push(self.expect_lower(Error::ExpectedTypeVariable)?);
+                if self.eat(&TokenKind::Dot) {
+                    break;
+                }
+                if !self.is_lower_ident() {
+                    return Err(self.error(Error::ExpectedDot));
+                }
+            }
+        }
+        Ok(vars)
+    }
+
+    /// `a b.` at the start of a scheme or declaration paren. A bare `.` is the empty stack tail.
+    pub(super) fn binder_ahead(&self) -> bool {
         let mut index = self.pos;
         let mut saw_var = false;
         while index < self.tokens.len() {
             match &self.tokens[index].kind {
-                TokenKind::Newline => index += 1,
                 TokenKind::Ident(name) if is_lower(name) => {
                     saw_var = true;
                     index += 1;
@@ -83,18 +83,18 @@ impl Parser {
 
     fn constraint_ahead(&self) -> bool {
         let mut index = self.pos;
-        let mut depth = self.group_depth;
+        let mut depth = 0u32;
         while index < self.tokens.len() {
             match &self.tokens[index].kind {
                 TokenKind::Eof => return false,
-                TokenKind::FatArrow if depth == self.group_depth => return true,
-                TokenKind::StackArrow if depth == self.group_depth => return false,
+                TokenKind::FatArrow if depth == 0 => return true,
+                TokenKind::StackArrow if depth == 0 => return false,
                 TokenKind::LParen => depth += 1,
                 TokenKind::RParen => {
-                    if depth == self.group_depth {
+                    if depth == 0 {
                         return false;
                     }
-                    depth = depth.saturating_sub(1);
+                    depth -= 1;
                 }
                 _ => {}
             }
@@ -104,11 +104,9 @@ impl Parser {
     }
 
     fn parse_input_stack(&mut self) -> Result<Stack, Diagnostic> {
-        self.skip_newlines();
         let tail = self.parse_tail()?;
         let mut items = Vec::new();
         loop {
-            self.skip_newlines();
             if self.is_tail_token() {
                 return Err(self.error(Error::StackTailNotBottom));
             }
@@ -121,10 +119,7 @@ impl Parser {
     }
 
     fn parse_output_stack(&mut self) -> Result<Stack, Diagnostic> {
-        if self.group_depth > 0 {
-            self.skip_newlines();
-        }
-        if self.output_stops() {
+        if self.is(TokenKind::RParen) || self.is_eof() {
             return Ok(Stack {
                 tail: StackTail::Implicit,
                 items: Vec::new(),
@@ -133,10 +128,7 @@ impl Parser {
         let tail = self.parse_tail()?;
         let mut items = Vec::new();
         loop {
-            if self.group_depth > 0 {
-                self.skip_newlines();
-            }
-            if self.output_stops() {
+            if self.is(TokenKind::RParen) || self.is_eof() {
                 break;
             }
             if self.is_tail_token() {
@@ -150,23 +142,7 @@ impl Parser {
         Ok(Stack { tail, items })
     }
 
-    fn output_stops(&self) -> bool {
-        if self.is_eof() {
-            return true;
-        }
-        if self.group_depth == 0 && self.is(TokenKind::Newline) {
-            return true;
-        }
-        if self.group_depth > 0 && self.is(TokenKind::RParen) {
-            return true;
-        }
-        false
-    }
-
     fn parse_tail(&mut self) -> Result<StackTail, Diagnostic> {
-        if self.group_depth > 0 {
-            self.skip_newlines();
-        }
         if self.eat(&TokenKind::Dot) {
             return Ok(StackTail::Empty);
         }
@@ -183,45 +159,24 @@ impl Parser {
         self.parse_atom()
     }
 
-    fn parse_atom(&mut self) -> Result<Type, Diagnostic> {
-        self.skip_grouped_newlines();
-        if self.is_lower_ident() {
-            return Ok(Type::Var(self.expect_lower(Error::ExpectedType)?));
-        }
-        if self.is_upper_ident() {
-            let name = self.expect_qualified(Error::ExpectedType)?;
-            return Ok(Type::Ctor(name));
-        }
-        if self.eat_group(&TokenKind::LParen) {
-            return self.parse_paren();
-        }
-        Err(self.error(Error::ExpectedType))
-    }
-
-    fn parse_paren(&mut self) -> Result<Type, Diagnostic> {
+    /// Unparenthesized type expression inside `( ... )`, e.g. `Person`, `Pair a a`, or `Num -- Num`.
+    pub(super) fn parse_paren_type_body(&mut self) -> Result<Type, Diagnostic> {
         if self.stack_effect_ahead() {
             let input = self.parse_input_stack()?;
             self.expect(&TokenKind::StackArrow, Error::ExpectedStackArrow)?;
             let output = self.parse_output_stack()?;
-            self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
-            self.group_depth -= 1;
             return Ok(Type::Fun(Box::new(StackEffect {
                 input,
                 output,
                 effects: None,
             })));
         }
-        self.skip_newlines();
         if self.is(TokenKind::RParen) || self.is_tail_token() || !self.starts_type_item() {
             return Err(self.error(Error::ExpectedStackArrow));
         }
         let head = self.parse_type_item()?;
         let mut args = Vec::new();
-        loop {
-            self.skip_newlines();
-            if self.is(TokenKind::RParen) || self.is_eof() {
-                break;
-            }
+        while !self.is(TokenKind::RParen) && !self.is_eof() {
             if self.is_tail_token() {
                 return Err(self.error(Error::ExpectedStackArrow));
             }
@@ -230,22 +185,36 @@ impl Parser {
             }
             args.push(self.parse_atom()?);
         }
-        self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
-        self.group_depth -= 1;
         Ok(apply(head, args))
     }
 
-    /// True when `--` appears at the current parenthesis depth before its `)`.
+    fn parse_atom(&mut self) -> Result<Type, Diagnostic> {
+        if self.is_lower_ident() {
+            return Ok(Type::Var(self.expect_lower(Error::ExpectedType)?));
+        }
+        if self.is_upper_ident() {
+            let name = self.expect_qualified(Error::ExpectedType)?;
+            return Ok(Type::Ctor(name));
+        }
+        if self.eat(&TokenKind::LParen) {
+            let ty = self.parse_paren_type_body()?;
+            self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
+            return Ok(ty);
+        }
+        Err(self.error(Error::ExpectedType))
+    }
+
+    /// True when `--` appears at depth 0 before the closing `)`.
     fn stack_effect_ahead(&self) -> bool {
         let mut index = self.pos;
-        let mut depth = self.group_depth;
+        let mut depth = 0u32;
         while index < self.tokens.len() {
             match &self.tokens[index].kind {
                 TokenKind::Eof => return false,
-                TokenKind::StackArrow if depth == self.group_depth => return true,
-                TokenKind::RParen if depth == self.group_depth => return false,
+                TokenKind::StackArrow if depth == 0 => return true,
+                TokenKind::RParen if depth == 0 => return false,
                 TokenKind::LParen => depth += 1,
-                TokenKind::RParen => depth = depth.saturating_sub(1),
+                TokenKind::RParen => depth -= 1,
                 _ => {}
             }
             index += 1;

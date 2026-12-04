@@ -11,11 +11,10 @@ use crate::check::{
 };
 use crate::codes::Error;
 use crate::diagnostic::{Diagnostic, Hint, Related};
-use crate::parser::parse;
+use crate::parser::{parse, parse_recovering};
 use crate::paths::ParseMode;
 use crate::span::{line_col, Span};
 
-use super::header::reject_bad_entry;
 use super::package::{
     canonical, classify, export_key, export_map, find_installed, find_ply_root, interface_file,
     module_key_of, module_path_of, path_under, read_package, target_file, Package, Spec,
@@ -144,39 +143,37 @@ pub fn buffer_notes_editor_with(
     } else {
         ParseMode::Source
     };
-    let module = match parse(source, mode) {
-        Ok(module) => module,
-        Err(error) => {
-            return assemble_notes(
-                Some(error),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                None,
-            );
-        }
+    let (module, parse_errors) = parse_recovering(source, mode);
+    let Some(module) = module else {
+        return assemble_notes(
+            None,
+            parse_errors,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
     };
-    let entry_error = if mode == ParseMode::Source {
-        reject_bad_entry(&module).err()
-    } else {
-        None
-    };
+    let had_parse_errors = !parse_errors.is_empty();
     let Some(root) = find_ply_root(path) else {
-        let (errors, sites, ready) = module_notes(&module);
-        let surface = ready.then(|| crate::surface::surface_key(&module));
-        return assemble_notes(entry_error, errors, sites, Vec::new(), Vec::new(), surface);
+        let (mut errors, sites, ready) = module_notes(&module);
+        let mut all_errors = parse_errors;
+        all_errors.append(&mut errors);
+        let surface = (!had_parse_errors && ready).then(|| crate::surface::surface_key(&module));
+        return assemble_notes(None, all_errors, sites, Vec::new(), Vec::new(), surface);
     };
     let package = match read_package(&root) {
         Ok(package) => package,
         Err(error) => {
+            let mut all_errors = parse_errors;
+            all_errors.push(Diagnostic::with_code(
+                Span::new(0, 0),
+                error.code,
+                error.message,
+            ));
             return assemble_notes(
-                entry_error,
-                vec![Diagnostic::with_code(
-                    Span::new(0, 0),
-                    error.code,
-                    error.message,
-                )],
+                None,
+                all_errors,
                 collect_sites(&module),
                 Vec::new(),
                 Vec::new(),
@@ -207,19 +204,24 @@ pub fn buffer_notes_editor_with(
     };
     doc.push_buffer(path, module.clone());
     if let Err(error) = doc.visit(0, None) {
+        let mut all_errors = parse_errors;
+        all_errors.push(error);
         return assemble_notes(
-            entry_error,
-            vec![error],
+            None,
+            all_errors,
             collect_sites(&module),
             doc.dependency_paths(),
             Vec::new(),
             None,
         );
     }
-    let (errors, sites, hints, surface) = doc.noted(extra_hints);
+    let (mut errors, sites, hints, surface) = doc.noted(extra_hints);
+    let mut all_errors = parse_errors;
+    all_errors.append(&mut errors);
+    let surface = if had_parse_errors { None } else { surface };
     assemble_notes(
-        entry_error,
-        errors,
+        None,
+        all_errors,
         sites,
         doc.dependency_paths(),
         hints,

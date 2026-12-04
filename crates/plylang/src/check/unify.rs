@@ -99,7 +99,9 @@ impl Checker {
             }
         }
         let mut memo = Memo::default();
-        let input = self.copy_stack(input, &subst, &mut memo);
+        let new_input = self.copy_stack(input, &subst, &mut memo);
+        self.carry_refinements(input, new_input);
+        let input = new_input;
         let output = self.copy_stack(output, &subst, &mut memo);
         let effect = self.copy_effect(effect, &subst, &mut memo);
         if self.recording_sites {
@@ -132,7 +134,9 @@ impl Checker {
             subst.stack.insert(root, skolem);
         }
         let mut memo = Memo::default();
-        let input = self.copy_stack(input, &subst, &mut memo);
+        let new_input = self.copy_stack(input, &subst, &mut memo);
+        self.carry_refinements(input, new_input);
+        let input = new_input;
         let output = self.copy_stack(output, &subst, &mut memo);
         let effect = self.copy_effect(effect, &subst, &mut memo);
         (input, output, effect)

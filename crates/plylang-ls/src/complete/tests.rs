@@ -36,7 +36,7 @@ fn labels(source: &str, needle: &str) -> Vec<String> {
 
 #[test]
 fn completes_words_after_a_foreign_type() {
-    let source = "; foreign Promise a\n\n: fork ( a. (Promise a) -- a )\n  aw";
+    let source = ".Promise ( a. ) *\n\n.fork ( a. (Promise a) -- a ) [\n  aw";
     let items = labels(source, "aw");
     assert!(items.iter().any(|label| label == "fork"), "{items:?}");
     assert!(items.iter().any(|label| label == "dup"), "{items:?}");
@@ -46,14 +46,14 @@ fn completes_words_after_a_foreign_type() {
 #[test]
 fn completes_words_in_a_check() {
     let picture = "\
-; Box = Box Int
+.Box ( Box Int ) ;
 
-? \"made\" <
+\"made\" <
   < 1n >
   Bo
 > [
   dup
-]
+] ?
 ";
     let found = labels(picture, "Bo");
     assert!(found.iter().any(|label| label == "Box"), "{found:?}");
@@ -61,51 +61,53 @@ fn completes_words_in_a_check() {
     assert!(!found.iter().any(|label| label == "Int"), "{found:?}");
 
     let after_quote = "\
-; Box = Box Int
+.Box ( Box Int ) ;
 
-? \"made\" <
+\"made\" <
   [ 1n ]
   Bo
 > [
   dup
-]
+] ?
 ";
     let found = labels(after_quote, "Bo");
     assert!(found.iter().any(|label| label == "Box"), "{found:?}");
 
     let program = "\
-; Box = Box Int
+.Box ( Box Int ) ;
 
-? \"made\" < 1n > [
+\"made\" < 1n > [
   < 1n >
   Bo
-]
+] ?
 ";
     let found = labels(program, "Bo");
     assert!(found.iter().any(|label| label == "Box"), "{found:?}");
     assert!(found.iter().any(|label| label == "dup"), "{found:?}");
 
     let after = "\
-? \"made\" < 1n > [
+\"made\" < 1n > [
   dup
-]
+] ?
 
-: next ( Int -- Int )
+.next ( Int -- Int ) [
   du
+] ::
 ";
     let found = labels(after, "du");
     assert!(found.iter().any(|label| label == "dup"), "{found:?}");
     assert!(found.iter().any(|label| label == "next"), "{found:?}");
 
     let kept = "\
-: hold ( Int -- Int )
+.hold ( Int -- Int ) [
   dup drop
+] ::
 
-? \"kept\" <
+\"kept\" <
   ho
 > [
   dup
-]
+] ?
 ";
     let found = labels(kept, "ho");
     assert!(found.iter().any(|label| label == "hold"), "{found:?}");
@@ -114,7 +116,7 @@ fn completes_words_in_a_check() {
 
 #[test]
 fn completes_words_in_the_body() {
-    let source = ".. Copy.\n: double ( Int -- Int )\n  du";
+    let source = "// Copy.\n.double ( Int -- Int ) [\n  du";
     let (line, character) = at(source, "du");
     let items = complete(source, Path::new("M.ply"), line, character);
     let dup = items.iter().find(|item| item.label == "dup").unwrap();
@@ -135,13 +137,13 @@ fn completes_words_in_the_body() {
 
 #[test]
 fn completes_types_in_the_signature_and_constructor_fields() {
-    let source = "; Maybe a = Nothing | Just a\n\n: use ( a. (M\n  drop\n";
+    let source = ".Maybe ( a. Nothing | Just a ) ;\n\n.use ( a. (M\n  drop\n";
     let types = labels(source, "(M");
     assert!(types.iter().any(|label| label == "Maybe"), "{types:?}");
     assert!(types.iter().any(|label| label == "a"), "{types:?}");
     assert!(types.iter().any(|label| label == "Int"), "{types:?}");
     assert!(!types.iter().any(|label| label == "dup"), "{types:?}");
-    let fields = labels("; Maybe a = Just ", "Just ");
+    let fields = labels(".Maybe ( a. Just ", "Just ");
     assert!(fields.iter().any(|label| label == "a"), "{fields:?}");
     assert!(fields.iter().any(|label| label == "Int"), "{fields:?}");
     assert!(!fields.iter().any(|label| label == "Nothing"), "{fields:?}");
@@ -149,7 +151,8 @@ fn completes_types_in_the_signature_and_constructor_fields() {
 
 #[test]
 fn completes_a_class_and_its_method() {
-    let source = ".. Equality.\n& Eq a\n  eq ( a a -- Bool )\n\n: use ( E Int -- Bool )\n  e";
+    let source =
+        "// Equality.\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.use ( E Int -- Bool ) [\n  e\n] ::";
     let (line, character) = at(source, "( E");
     let types = complete(source, Path::new("M.ply"), line, character);
     let eq_class = types
@@ -166,7 +169,20 @@ fn completes_a_class_and_its_method() {
     assert_eq!(eq.detail, "Eq a => a a -- Bool");
     assert_eq!(eq.kind, CompletionKind::Word);
     assert_eq!(eq.documentation, "Equality.");
-    let own = ".. Equality.\n& Eq a\n  .. Two values are the same.\n  ..\n  .. The top two.\n  eq ( a a -- Bool )\n  differ ( a a -- Bool )\n\n: use ( Int Int -- Bool )\n  e";
+    let own = "\
+// Equality.
+.Eq (
+  a.
+  // Two values are the same.
+  //
+  // The top two.
+  .eq ( a a -- Bool )
+  .differ ( a a -- Bool )
+) &
+
+.use ( Int Int -- Bool ) [
+  e
+] ::";
     let (line, character) = at(own, "\n  e");
     let items = complete(own, Path::new("M.ply"), line, character);
     let eq = items.iter().find(|item| item.label == "eq").expect("eq");
@@ -181,27 +197,27 @@ fn completes_a_class_and_its_method() {
 #[test]
 fn completes_names_on_an_export_line() {
     let source = "\
-@ 
+(  ) @
 
-~ \"Data/Missing\" Nothing, just
+\"Data/Missing\" ( Nothing, just ) ~
 
-; Box a = Box a
+.Box ( a. Box a ) ;
 
-- Age Num
+.Age ( Num ) -
 
-& Show a
-  show ( a -- Str )
+.Show ( a. .show ( a -- Str ) ) &
 
-= base Num
-  0
+0 .base ( Num ) :
 
-: keep ( Int -- Int )
+.keep ( Int -- Int ) [
   dup drop
+] ::
 
-: hide ( Int -- Int )
+.hide ( Int -- Int ) [
   dup drop
+] ::
 ";
-    let open = labels(source, "@ ");
+    let open = labels(source, "(  ");
     for name in [
         "Box", "Age", "Show", "base", "keep", "hide", "Nothing", "just",
     ] {
@@ -211,8 +227,8 @@ fn completes_names_on_an_export_line() {
     assert!(!open.iter().any(|label| label == "show"), "{open:?}");
     assert!(!open.iter().any(|label| label == "true"), "{open:?}");
 
-    let typed = source.replacen("@ \n", "@ ke\n", 1);
-    let (line, character) = at(&typed, "@ ke");
+    let typed = source.replacen("(  ) @\n", "( ke ) @\n", 1);
+    let (line, character) = at(&typed, "( ke");
     let items = complete(&typed, Path::new("M.ply"), line, character);
     let keep = items
         .iter()
@@ -224,95 +240,36 @@ fn completes_names_on_an_export_line() {
     assert_eq!(keep.replace.end, (ke + 2) as u32);
     assert!(items.iter().any(|item| item.label == "hide"));
 
-    let listed = source.replacen("@ \n", "@ keep,\n  ", 1);
-    let after = labels(&listed, "@ keep,\n  ");
+    let listed = source.replacen("(  ) @\n", "( keep,\n  ) @\n", 1);
+    let after = labels(&listed, "( keep,\n  ");
     assert!(after.iter().any(|label| label == "hide"), "{after:?}");
     assert!(!after.iter().any(|label| label == "keep"), "{after:?}");
     assert!(!after.iter().any(|label| label == "dup"), "{after:?}");
 
-    let next = labels(source, "@ \n");
-    assert!(next.iter().any(|label| label == ":"), "{next:?}");
-    assert!(!next.iter().any(|label| label == "keep"), "{next:?}");
+    let next = labels(source, "(  ) @\n");
+    assert!(next.iter().any(|label| label == "dup"), "{next:?}");
+    assert!(next.iter().any(|label| label == "keep"), "{next:?}");
+    assert!(!next.iter().any(|label| label == "Age"), "{next:?}");
 
     let body = labels(&typed, "  du");
     assert!(body.iter().any(|label| label == "dup"), "{body:?}");
 }
 
 #[test]
-fn completes_keywords_and_skips_comments() {
-    let keywords = labels("de", "de");
-    assert!(!keywords.iter().any(|label| label == "def"), "{keywords:?}");
-    assert!(keywords.iter().any(|label| label == "~"), "{keywords:?}");
-    assert!(keywords.iter().any(|label| label == ";"), "{keywords:?}");
-    assert!(keywords.iter().any(|label| label == "-"), "{keywords:?}");
-    assert!(keywords.iter().any(|label| label == "&"), "{keywords:?}");
-    assert!(keywords.iter().any(|label| label == "#"), "{keywords:?}");
-    assert!(keywords.iter().any(|label| label == ":"), "{keywords:?}");
-    assert!(
-        !keywords.iter().any(|label| label == "foreign"),
-        "{keywords:?}"
-    );
-    assert!(
-        !keywords.iter().any(|label| label == "private"),
-        "{keywords:?}"
-    );
-    assert!(
-        !keywords.iter().any(|label| label == "class"),
-        "{keywords:?}"
-    );
-    assert!(
-        !keywords.iter().any(|label| label == "instance"),
-        "{keywords:?}"
-    );
-    assert!(
-        !keywords.iter().any(|label| label == "import"),
-        "{keywords:?}"
-    );
-    assert!(keywords.iter().any(|label| label == "@"), "{keywords:?}");
-    assert!(
-        !keywords.iter().any(|label| label == "public"),
-        "{keywords:?}"
-    );
-    let after_import = labels("~ ", "~ ");
-    assert!(
-        !after_import.iter().any(|label| label == "public"),
-        "{after_import:?}"
-    );
-    assert!(!keywords.iter().any(|label| label == "dup"), "{keywords:?}");
-    let after_colon = labels(": ", ": ");
-    assert!(
-        after_colon.iter().any(|label| label == "foreign"),
-        "{after_colon:?}"
-    );
-    assert!(
-        !after_colon.iter().any(|label| label == "private"),
-        "{after_colon:?}"
-    );
-    assert!(labels(": foreign ", ": foreign ").is_empty());
-    let again = ": foreign read ( -- Str )\n\n: ";
-    let after_next = labels(again, "\n\n: ");
-    assert!(
-        after_next.iter().any(|label| label == "foreign"),
-        "{after_next:?}"
-    );
-    assert!(
-        !after_next.iter().any(|label| label == "private"),
-        "{after_next:?}"
-    );
-    let (line, character) = at(": ", ": ");
-    let iface = complete(": ", Path::new("M.d.ply"), line, character);
-    assert!(
-        iface.iter().any(|item| item.label == "foreign"),
-        "{iface:?}"
-    );
-    assert!(
-        !iface.iter().any(|item| item.label == "private"),
-        "{iface:?}"
-    );
-    let (line, character) = at(": foreign ", ": foreign ");
-    let iface_foreign = complete(": foreign ", Path::new("M.d.ply"), line, character);
-    assert!(iface_foreign.is_empty(), "{iface_foreign:?}");
-    assert!(labels(": f ( Int -- Int )\n  dup . dr", ". dr").is_empty());
+fn completes_top_level_and_skips_comments() {
+    let top = labels("du", "du");
+    assert!(top.iter().any(|label| label == "dup"), "{top:?}");
+    assert!(top.iter().any(|label| label == "true"), "{top:?}");
+    assert!(top.iter().any(|label| label == "unit"), "{top:?}");
+    for removed in [
+        "def", "foreign", "private", "class", "instance", "import", "public", "~", ";", "-", "&",
+        "#", ":", "@",
+    ] {
+        assert!(!top.iter().any(|label| label == removed), "{removed} in {top:?}");
+    }
+    assert!(labels(".Maybe ( a. ", "a. ").is_empty());
+    assert!(labels(".f ( Int -- Int ) [\n  dup / dr\n] ::", "/ dr").is_empty());
+    assert!(labels("// doc comment dr", "dr").is_empty());
 }
 
 #[test]
@@ -328,7 +285,7 @@ fn completes_an_import_from_the_package() {
         root.join("package.json"),
         r#"{
   "name": "@algosail/c",
-  "ply": { "source": "src", "out": "dist", "language": 1 },
+  "ply": { "source": "src", "out": "dist", "language": 2 },
   "exports": {
     "./Data/Maybe": { "ply": "./dist/Data/Maybe.d.ply" },
     "./Try": { "ply": "./dist/Try.d.ply" },
@@ -339,18 +296,17 @@ fn completes_an_import_from_the_package() {
     .unwrap();
     fs::write(
         root.join("src/Data/Maybe.ply"),
-        "@ Maybe, Nothing, Just, fromMaybe, mapMaybe\n\n; Maybe a = Nothing | Just a\n\n: fromMaybe ( a (Maybe a) -- a )\n  (Nothing ..) ->\n  (Just ..) -> nip\n\n: mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) )\n  (Nothing ..) q -> q drop Nothing\n  (Just x) q -> x q call Just\n",
+        "( Maybe, Nothing, Just, fromMaybe, mapMaybe ) @\n\n.Maybe ( a. Nothing | Just a ) ;\n\n.fromMaybe ( a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> swap drop\n] ::\n\n.mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) ) [\n  Nothing _ -> drop drop Nothing,\n  Just _ -> .q : Just>> q call Just\n] ::\n",
     )
     .unwrap();
     fs::write(
         root.join("src/Data/Extra.ply"),
-        ": pass ( Int -- Int )\n  dup drop\n",
+        ".pass ( Int -- Int ) [\n  dup drop\n] ::\n",
     )
     .unwrap();
     let path = root.join("src/Try.ply");
     fs::write(&path, "").unwrap();
-    let (line, character) = at("~ \"\"\n", "~ \"");
-    let paths = complete("~ \"\"\n", &path, line, character);
+    let paths = complete("\"\" ~\n", &path, 0, 1);
     assert!(
         paths.iter().any(|item| item.label == "Data/Maybe"),
         "{paths:?}"
@@ -370,7 +326,13 @@ fn completes_an_import_from_the_package() {
         "Data/Maybe"
     );
 
-    let source = "~ \"Data/Maybe\" J\n";
+    let unclosed = complete("\"Data", &path, 0, 5);
+    assert!(
+        unclosed.iter().any(|item| item.label == "Data/Maybe"),
+        "{unclosed:?}"
+    );
+
+    let source = "\"Data/Maybe\" ( J ) ~\n";
     let (line, character) = at(source, "J");
     let names = complete(source, &path, line, character);
     assert!(names.iter().any(|item| item.label == "Just"), "{names:?}");
@@ -381,7 +343,7 @@ fn completes_an_import_from_the_package() {
     assert!(names.iter().any(|item| item.label == "Maybe"), "{names:?}");
     assert!(!names.iter().any(|item| item.label == "*"), "{names:?}");
 
-    let source = "~ \"Data/Maybe\" Just\n\n: use ( Int -- Int )\n  J";
+    let source = "\"Data/Maybe\" ( Just ) ~\n\n.use ( Int -- Int ) [\n  J\n] ::\n";
     let (line, character) = at(source, "\n  J");
     let words = complete(source, &path, line, character);
     assert!(words.iter().any(|item| item.label == "Just"), "{words:?}");
@@ -391,12 +353,12 @@ fn completes_an_import_from_the_package() {
     );
     assert!(words.iter().any(|item| item.label == "dup"), "{words:?}");
 
-    let source = "~ \"Data/Maybe\" Maybe\n\n: use ( M\n  drop\n";
+    let source = "\"Data/Maybe\" ( Maybe ) ~\n\n.use ( M\n  drop\n";
     let (line, character) = at(source, "( M");
     let types = complete(source, &path, line, character);
     assert!(types.iter().any(|item| item.label == "Maybe"), "{types:?}");
 
-    let source = "~ \"Data/Maybe\" Just, ";
+    let source = "\"Data/Maybe\" ( Just,  ) ~";
     let (line, character) = at(source, "Just, ");
     let names = complete(source, &path, line, character);
     assert!(
@@ -405,22 +367,22 @@ fn completes_an_import_from_the_package() {
     );
     assert!(!names.iter().any(|item| item.label == "Just"), "{names:?}");
 
-    let source = "~ \"Data/Maybe\"\n  J";
+    let source = "\"Data/Maybe\" (\n  J\n) ~";
     let (line, character) = at(source, "\n  J");
     let names = complete(source, &path, line, character);
     assert!(names.iter().any(|item| item.label == "Just"), "{names:?}");
 
     fs::write(
         root.join("src/Data/Num.ply"),
-        "@ add\n\n: add ( Int Int -- Int )\n  drop\n",
+        "( add ) @\n\n.add ( Int Int -- Int ) [\n  drop\n] ::\n",
     )
     .unwrap();
-    let source = "~ \"Data/Maybe\" Just\n\n~ \"Data/Maybe\" J";
-    let (line, character) = at(source, "Maybe\" J");
+    let source = "\"Data/Maybe\" ( Just ) ~\n\n\"Data/Maybe\" ( J ) ~";
+    let (line, character) = at(source, "Maybe\" ( J");
     let names = complete(source, &path, line, character);
     assert!(names.iter().any(|item| item.label == "Just"), "{names:?}");
-    let source = "~ \"Data/Maybe\" : M\n\n~ \"Data/Num\" a";
-    let (line, character) = at(source, "Num\" a");
+    let source = "\"Data/Maybe\" .M ~\n\n\"Data/Num\" ( a ) ~";
+    let (line, character) = at(source, "Num\" ( a");
     let names = complete(source, &path, line, character);
     assert!(names.iter().any(|item| item.label == "add"), "{names:?}");
     assert!(!names.iter().any(|item| item.label == "Just"), "{names:?}");
@@ -439,24 +401,24 @@ fn completes_members_of_an_import_alias() {
         root.join("package.json"),
         r#"{
   "name": "@algosail/c",
-  "ply": { "source": "src", "out": "dist", "language": 1 }
+  "ply": { "source": "src", "out": "dist", "language": 2 }
 }"#,
     )
     .unwrap();
     fs::write(
         root.join("src/Data/Maybe.ply"),
-        "@ Maybe, Nothing, Just, fromMaybe, Box, wrap\n\n.. A choice.\n; Maybe a = Nothing | Just a\n\n.. The other value.\n: fromMaybe ( a (Maybe a) -- a )\n  (Nothing ..) ->\n  (Just ..) -> nip\n\n.. A box.\n& Box a\n  wrap ( a -- a )\n",
+        "( Maybe, Nothing, Just, fromMaybe, Box, wrap ) @\n\n// A choice.\n.Maybe ( a. Nothing | Just a ) ;\n\n// The other value.\n.fromMaybe ( a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> swap drop\n] ::\n\n// A box.\n.Box ( a. .wrap ( a -- a ) ) &\n",
     )
     .unwrap();
     let path = root.join("src/Use.ply");
     fs::write(&path, "").unwrap();
 
-    let kinds = "; Maybe a = Nothing | Just a\n\n: use ( Maybe:";
+    let kinds = ".Maybe ( a. Nothing | Just a ) ;\n\n.use ( Maybe:";
     let open = labels(kinds, "Maybe:");
     assert!(open.iter().any(|label| label == "Maybe"), "{open:?}");
     assert!(open.iter().any(|label| label == "Int"), "{open:?}");
 
-    let signature = "~ \"Data/Maybe\" : M\n\n: use ( M:";
+    let signature = "\"Data/Maybe\" .M ~\n\n.use ( M:";
     let (line, character) = at(signature, "M:");
     let types = complete(signature, &path, line, character);
     let maybe = types
@@ -489,7 +451,7 @@ fn completes_members_of_an_import_alias() {
         "{types:?}"
     );
 
-    let body = "~ \"Data/Maybe\" : M\n\n: use ( Int -- Int )\n  M:";
+    let body = "\"Data/Maybe\" .M ~\n\n.use ( Int -- Int ) [\n  M:\n] ::";
     let (line, character) = at(body, "M:");
     let words = complete(body, &path, line, character);
     let just = words
@@ -519,7 +481,7 @@ fn completes_members_of_an_import_alias() {
     assert!(!words.iter().any(|item| item.label == "Box"), "{words:?}");
     assert!(!words.iter().any(|item| item.label == "dup"), "{words:?}");
 
-    let partial = "~ \"Data/Maybe\" : M\n\n: use ( Int -- Int )\n  M:fr";
+    let partial = "\"Data/Maybe\" .M ~\n\n.use ( Int -- Int ) [\n  M:fr\n] ::";
     let (line, character) = at(partial, "M:fr");
     let words = complete(partial, &path, line, character);
     let from = words
@@ -532,8 +494,8 @@ fn completes_members_of_an_import_alias() {
         "fr"
     );
 
-    let header = "~ \"Data/Maybe\" : M\n\n# ";
-    let (line, character) = at(header, "# ");
+    let header = "\"Data/Maybe\" .M ~\n\n(  ) [] #";
+    let (line, character) = at(header, "( ");
     let classes = complete(header, &path, line, character);
     assert!(
         classes.iter().any(|item| item.label == "M:Box"),
@@ -543,8 +505,8 @@ fn completes_members_of_an_import_alias() {
         !classes.iter().any(|item| item.label == "Maybe"),
         "{classes:?}"
     );
-    let qualified = "~ \"Data/Maybe\" : M\n\n# M:";
-    let (line, character) = at(qualified, "# M:");
+    let qualified = "\"Data/Maybe\" .M ~\n\n( M: ) [] #";
+    let (line, character) = at(qualified, "( M:");
     let classes = complete(qualified, &path, line, character);
     let box_class = classes
         .iter()
@@ -560,14 +522,15 @@ fn completes_members_of_an_import_alias() {
         "{classes:?}"
     );
 
-    let method = "~ \"Data/Maybe\" : M\n\n# M:Box a\n  w";
-    let (line, character) = at(method, "\n  w");
+    let method = "\"Data/Maybe\" .M ~\n\n( M:Box a ) [\n  .w\n] #";
+    let (line, character) = at(method, "\n  .w");
     let methods = complete(method, &path, line, character);
     let wrap = methods
         .iter()
         .find(|item| item.label == "wrap")
         .expect("wrap");
     assert_eq!(wrap.kind, CompletionKind::Word);
+    assert_eq!(wrap.insert, ".wrap");
     assert!(
         !methods.iter().any(|item| item.label == "dup"),
         "{methods:?}"
@@ -577,43 +540,46 @@ fn completes_members_of_an_import_alias() {
 #[test]
 fn completes_an_instance() {
     let prelude = "\
-& Eq a
-  .. Equal.
-  eq ( a a -- Bool )
-  differ ( a a -- Bool )
+.Eq (
+  a.
+  // Equal.
+  .eq ( a a -- Bool )
+  .differ ( a a -- Bool )
+) &
 
-& Show a
-  show ( a -- Str )
+.Show ( a. .show ( a -- Str ) ) &
 
-; Maybe a = Nothing | Just a
+.Maybe ( a. Nothing | Just a ) ;
 
-: eqInt ( Int Int -- Bool )
+.eqInt ( Int Int -- Bool ) [
   drop drop true
+] ::
 
-: differInt ( Int Int -- Bool )
+.differInt ( Int Int -- Bool ) [
   drop drop false
+] ::
 ";
-    let classes = labels(&format!("{prelude}\n# "), "\n# ");
+    let classes = labels(&format!("{prelude}\n(  ) [] #"), "\n( ");
     assert!(classes.iter().any(|label| label == "Eq"), "{classes:?}");
     assert!(classes.iter().any(|label| label == "Show"), "{classes:?}");
     assert!(!classes.iter().any(|label| label == "Maybe"), "{classes:?}");
     assert!(!classes.iter().any(|label| label == "dup"), "{classes:?}");
 
-    let source = format!("{prelude}\n# Eq ");
-    let (line, character) = at(&source, "# Eq ");
+    let source = format!("{prelude}\n( Eq  ) [] #");
+    let (line, character) = at(&source, "( Eq ");
     let types = complete(&source, Path::new("M.ply"), line, character);
     assert!(types.iter().any(|item| item.label == "Maybe"), "{types:?}");
     assert!(types.iter().any(|item| item.label == "Int"), "{types:?}");
     assert!(!types.iter().any(|item| item.label == "Eq"), "{types:?}");
     assert!(!types.iter().any(|item| item.label == "eq"), "{types:?}");
 
-    let source = format!("{prelude}\n# Eq a ");
-    let (line, character) = at(&source, "# Eq a ");
+    let source = format!("{prelude}\n( Eq a  ) [] #");
+    let (line, character) = at(&source, "( Eq a ");
     let types = complete(&source, Path::new("M.ply"), line, character);
     assert!(types.iter().any(|item| item.label == "a"), "{types:?}");
 
-    let source = format!("{prelude}\n# Eq, ");
-    let (line, character) = at(&source, "# Eq, ");
+    let source = format!("{prelude}\n( Eq,  ) [] #");
+    let (line, character) = at(&source, "( Eq, ");
     let classes = complete(&source, Path::new("M.ply"), line, character);
     assert!(
         classes.iter().any(|item| item.label == "Show"),
@@ -624,12 +590,13 @@ fn completes_an_instance() {
         "{classes:?}"
     );
 
-    let source = format!("{prelude}\n# Eq Int\n  ");
-    let (line, character) = at(&source, "\n  ");
+    let source = format!("{prelude}\n( Eq Int ) [\n  \n] #");
+    let (line, character) = at(&source, "[\n  ");
     let methods = complete(&source, Path::new("M.ply"), line, character);
     let eq = methods.iter().find(|item| item.label == "eq").expect("eq");
     assert!(eq.detail.contains("a a -- Bool"), "{eq:?}");
     assert_eq!(eq.documentation, "Equal.");
+    assert_eq!(eq.insert, ".eq");
     assert!(
         methods.iter().any(|item| item.label == "differ"),
         "{methods:?}"
@@ -643,13 +610,13 @@ fn completes_an_instance() {
         "{methods:?}"
     );
 
-    let source = format!("{prelude}\n# Eq Int\n  eq = ");
-    let (line, character) = at(&source, "eq = ");
+    let source = format!("{prelude}\n( Eq Int ) [\n  .eq \n] #");
+    let (line, character) = at(&source, ".eq ");
     let words = complete(&source, Path::new("M.ply"), line, character);
     assert!(words.iter().any(|item| item.label == "eqInt"), "{words:?}");
     assert!(words.iter().any(|item| item.label == "dup"), "{words:?}");
 
-    let source = format!("{prelude}\n# Eq Int\n  eq = eqInt\n  ");
+    let source = format!("{prelude}\n( Eq Int ) [\n  .eq eqInt\n  \n] #");
     let (line, character) = at(&source, "eqInt\n  ");
     let methods = complete(&source, Path::new("M.ply"), line, character);
     assert!(
@@ -661,8 +628,8 @@ fn completes_an_instance() {
         "{methods:?}"
     );
 
-    let source = format!("{prelude}\n# Eq, Show Int\n  ");
-    let (line, character) = at(&source, "\n  ");
+    let source = format!("{prelude}\n( Eq, Show Int ) [\n  \n] #");
+    let (line, character) = at(&source, "[\n  ");
     let methods = complete(&source, Path::new("M.ply"), line, character);
     assert!(methods.iter().any(|item| item.label == "eq"), "{methods:?}");
     assert!(
@@ -670,8 +637,8 @@ fn completes_an_instance() {
         "{methods:?}"
     );
 
-    let source = format!("{prelude}\n# Eq a => ");
-    let (line, character) = at(&source, "# Eq a => ");
+    let source = format!("{prelude}\n( Eq a =>  ) [] #");
+    let (line, character) = at(&source, "( Eq a => ");
     let classes = complete(&source, Path::new("M.ply"), line, character);
     assert!(
         classes.iter().any(|item| item.label == "Show"),
@@ -682,8 +649,8 @@ fn completes_an_instance() {
         "{classes:?}"
     );
 
-    let source = format!("{prelude}\n# Eq a => Show (Maybe a)\n  ");
-    let (line, character) = at(&source, "\n  ");
+    let source = format!("{prelude}\n( Eq a => Show (Maybe a) ) [\n  \n] #");
+    let (line, character) = at(&source, "[\n  ");
     let methods = complete(&source, Path::new("M.ply"), line, character);
     assert!(
         methods.iter().any(|item| item.label == "show"),
@@ -694,15 +661,18 @@ fn completes_an_instance() {
         "{methods:?}"
     );
 
-    let source = format!("{prelude}\n; Age == Age Int\n# Eq Age ==\n");
-    let (line, character) = at(&source, "==\n");
+    let source = format!("{prelude}\n.Age ( Age Int ) ==\n( Eq Age ) == #\n");
+    let (line, character) = at(&source, "== #\n");
     let after = complete(&source, Path::new("M.ply"), line, character);
+    assert!(after.iter().any(|item| item.label == "dup"), "{after:?}");
     assert!(
-        !after.iter().any(|item| item.label == "eq"),
+        !after.iter().any(|item| item.insert == ".eq"),
         "{after:?}"
     );
 
-    let source = format!("{prelude}\n# Eq Int\n  eq = eqInt\n\n: use ( Int -- Int )\n  du");
+    let source = format!(
+        "{prelude}\n( Eq Int ) [\n  .eq eqInt\n] #\n\n.use ( Int -- Int ) [\n  du\n] ::"
+    );
     let (line, character) = at(&source, "\n  du");
     let words = complete(&source, Path::new("M.ply"), line, character);
     assert!(words.iter().any(|item| item.label == "dup"), "{words:?}");
@@ -722,20 +692,20 @@ fn hides_an_unlisted_word_and_keeps_its_doc() {
         root.join("package.json"),
         r#"{
   "name": "@algosail/c",
-  "ply": { "source": "src", "out": "dist", "language": 1 },
+  "ply": { "source": "src", "out": "dist", "language": 2 },
   "exports": { "./Data/Num": { "ply": "./dist/Data/Num.d.ply" } }
 }"#,
     )
     .unwrap();
     fs::write(
         root.join("src/Data/Num.ply"),
-        "@ add\n\n.. Add two integers.\n: add ( Int Int -- Int )\n  drop\n\n: hidden ( Int -- Int )\n  dup drop\n",
+        "( add ) @\n\n// Add two integers.\n.add ( Int Int -- Int ) [\n  drop\n] ::\n\n.hidden ( Int -- Int ) [\n  dup drop\n] ::\n",
     )
     .unwrap();
     let app = root.join("src/App.ply");
     fs::write(&app, "").unwrap();
-    let source = "~ \"Data/Num\" \n";
-    let (line, character) = at(source, "Num\" ");
+    let source = "\"Data/Num\" (  ) ~\n";
+    let (line, character) = at(source, "Num\" ( ");
     let names = complete(source, &app, line, character);
     assert!(names.iter().any(|item| item.label == "add"), "{names:?}");
     let add = names.iter().find(|item| item.label == "add").unwrap();
@@ -750,10 +720,11 @@ fn hides_an_unlisted_word_and_keeps_its_doc() {
 #[test]
 fn completes_fields_of_a_type() {
     let source = "\
-; Person = Person name : Str, age : Num
+.Person ( Person .name Str .age Num ) ;
 
-: get ( Person -- Person )
-  1 >>";
+.get ( Person -- Person ) [
+  1 >>
+] ::";
     let (line, character) = at(source, "1 >>");
     let items = complete(source, Path::new("M.ply"), line, character);
     assert_eq!(
@@ -773,10 +744,11 @@ fn completes_fields_of_a_type() {
     );
 
     let source = "\
-; Person = Person name : Str, age : Num
+.Person ( Person .name Str .age Num ) ;
 
-: get ( Person -- Person )
-  1 >>na";
+.get ( Person -- Person ) [
+  1 >>na
+] ::";
     let (line, character) = at(source, ">>na");
     let items = complete(source, Path::new("M.ply"), line, character);
     let name = items.iter().find(|item| item.label == "name").unwrap();
@@ -787,10 +759,11 @@ fn completes_fields_of_a_type() {
     assert_eq!(name.insert, "name");
 
     let pair = "\
-; Pair a b = Pair frs : a, snd : b
+.Pair ( a b. Pair .frs a .snd b ) ;
 
-: get ( (Pair Int Str) -- (Pair Int Str) )
-  1 >>";
+.get ( (Pair Int Str) -- (Pair Int Str) ) [
+  1 >>
+] ::";
     let frs = complete(
         pair,
         Path::new("M.ply"),
@@ -813,11 +786,12 @@ fn completes_fields_of_a_type() {
     assert_eq!(snd.detail, "Str");
 
     let human = "\
-; Person = Person name : Str, age : Num
-- Human Person
+.Person ( Person .name Str .age Num ) ;
+.Human ( Person ) -
 
-: get ( Human -- Human )
-  1 >>";
+.get ( Human -- Human ) [
+  1 >>
+] ::";
     let name = complete(
         human,
         Path::new("M.ply"),
@@ -830,10 +804,11 @@ fn completes_fields_of_a_type() {
     assert_eq!(name.detail, "Str");
 
     let reading = "\
-; Person = Person name : Str, age : Num
+.Person ( Person .name Str .age Num ) ;
 
-: get ( Person -- Str )
-  na";
+.get ( Person -- Str ) [
+  na
+] ::";
     let reader = complete(
         reading,
         Path::new("M.ply"),
@@ -848,10 +823,11 @@ fn completes_fields_of_a_type() {
     assert_eq!(reader.kind, CompletionKind::Field);
 
     let slash = "\
-; Person = Person name : Str, age : Num
+.Person ( Person .name Str .age Num ) ;
 
-: get ( Person -- Str )
-  na>>";
+.get ( Person -- Str ) [
+  na>>
+] ::";
     let reader = complete(
         slash,
         Path::new("M.ply"),
@@ -867,31 +843,31 @@ fn completes_fields_of_a_type() {
         "na>>"
     );
 
-    assert!(labels(": bad ( Int -- Int )\n  1 >>", "1 >>").is_empty());
+    assert!(labels(".bad ( Int -- Int ) [\n  1 >>\n] ::", "1 >>").is_empty());
     assert!(labels(
-        "; Person = Person name : Str, age : Num\n\n: get ( Person -- Str )\n  name>> >>",
+        ".Person ( Person .name Str .age Num ) ;\n\n.get ( Person -- Str ) [\n  name>> >>\n] ::",
         "name>> >>"
     )
     .is_empty());
     assert_eq!(
         labels(
-            "; Person = Person name : Str, age : Num\n\n: get ( Person -- Str )\n  [ >> ] call\n",
+            ".Person ( Person .name Str .age Num ) ;\n\n.get ( Person -- Str ) [\n  [ >> ] call\n] ::",
             "[ >>"
         ),
         vec!["age".to_string(), "name".to_string()]
     );
     assert!(labels(
-        "; Shape = Circle | Rect w : Num, h : Num\n\n: get ( Shape -- Num )\n  1 >>",
+        ".Shape ( Circle | Rect .w Num .h Num ) ;\n\n.get ( Shape -- Num ) [\n  1 >>\n] ::",
         "1 >>"
     )
     .is_empty());
     assert!(labels(
-        "; Box a = Box a\n\n: get ( a. (Box a) -- a )\n  1 >>",
+        ".Box ( a. Box a ) ;\n\n.get ( a. (Box a) -- a ) [\n  1 >>\n] ::",
         "1 >>"
     )
     .is_empty());
     assert!(labels(
-        "; Person = Person name : Str, age : Num\n\n: get ( Person -- Str )\n  >> ! age",
+        ".Person ( Person .name Str .age Num ) ;\n\n.get ( Person -- Str ) [\n  >> ! age\n] ::",
         ">> !"
     )
     .is_empty());
@@ -905,17 +881,17 @@ fn completes_fields_of_a_type() {
     fs::create_dir_all(root.join("src/Data")).unwrap();
     fs::write(
         root.join("package.json"),
-        r#"{ "name": "@algosail/c", "ply": { "source": "src", "out": "dist", "language": 1 } }"#,
+        r#"{ "name": "@algosail/c", "ply": { "source": "src", "out": "dist", "language": 2 } }"#,
     )
     .unwrap();
     fs::write(
         root.join("src/Data/Entry.ply"),
-        "; Entry = Entry id : Num, at : Num\n- Clock Entry\n",
+        "( Entry, Clock ) @\n.Entry ( Entry .id Num .at Num ) ;\n.Clock ( Entry ) -\n",
     )
     .unwrap();
     let app = root.join("src/App.ply");
     fs::write(&app, "").unwrap();
-    let imported = "~ \"Data/Entry\" Clock\n\n: get ( Clock -- Clock )\n  1 >>";
+    let imported = "\"Data/Entry\" ( Clock ) ~\n\n.get ( Clock -- Clock ) [\n  1 >>\n] ::";
     let items = complete(
         imported,
         &app,

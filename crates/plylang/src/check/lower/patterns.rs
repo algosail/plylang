@@ -1,24 +1,25 @@
 use std::collections::HashMap;
 
-use crate::anf::{Access, Choice, Cond, Expr, Let, LocalId, PatTest, Value};
+use crate::anf::{Access, Choice, Cond, Expr, Let, LocalId, PatTest, ShapeTest, Value};
 use crate::ast::{Lit, Pattern};
 use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
 
-use super::super::patterns::{arm_subst, group_type_tests, CheckDecision, CtorShape, FieldMatch, SlotPat};
-use super::super::{Checker, Memo, SemConstraint, SemScheme, StackId, StackNode, Subst, TyId};
+use super::super::patterns::{arm_subst, CheckDecision};
+use super::super::{Checker, Memo, SemConstraint, StackId, StackNode, Subst, TyId};
 use super::{drain_results_as, Frame, Operand};
 
 impl Checker {
     pub(super) fn lower_clauses(
         &mut self,
-        def: &crate::ast::Def,
+        clauses: &[crate::ast::Clause],
+        span: Span,
         input: StackId,
         output: StackId,
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
-        let prepared = self.prepare_clauses(&def.clauses, input, def.name_span)?;
+        let prepared = self.prepare_clauses(clauses, input, span)?;
         let operands = frame.pop_n(self, prepared.slots.len());
         let mut roots = Vec::with_capacity(operands.len());
         for operand in operands {
@@ -26,44 +27,16 @@ impl Checker {
         }
         let below = frame.stack.clone();
         let mut choices = Vec::new();
-        for clause in &def.clauses {
+        let mut arm_diverged = Vec::new();
+        for (clause, info) in clauses.iter().zip(&prepared.infos) {
             let mut conds = Vec::new();
-            let mut binds = HashMap::new();
-            let mut schemes = HashMap::new();
             let mut learned = HashMap::new();
-            let mut arm_stack = prepared.rest;
-            let mut arm = Frame {
-                stack: below.clone(),
-                params: Vec::new(),
-                flexible: false,
-                lets: Vec::new(),
-                env: frame.env.clone(),
-            };
             for (pattern, (ty, root)) in clause
                 .patterns
                 .iter()
                 .zip(prepared.slots.iter().copied().zip(&roots))
             {
-                if matches!(pattern, Pattern::Wild) {
-                    let id = self.materialize(&mut arm, *root, &[]);
-                    self.note_fn(id, ty);
-                    arm_stack = self.stack_cons(arm_stack, ty);
-                    arm.stack.push(Operand::Local(id));
-                    continue;
-                }
-                self.lower_pattern(
-                    pattern,
-                    ty,
-                    *root,
-                    &[],
-                    &mut conds,
-                    &mut binds,
-                    &mut schemes,
-                    &mut learned,
-                    &mut arm_stack,
-                    &mut arm,
-                    clause.span,
-                )?;
+                self.lower_pattern(pattern, ty, *root, &[], &mut conds, &mut learned, clause.span)?;
             }
             let subst = arm_subst(&learned);
             let saved = self.assumptions.clone();
@@ -79,20 +52,30 @@ impl Checker {
                         .collect(),
                 })
                 .collect();
-            arm_stack = self.copy_refined_stack(arm_stack, &subst, &mut memo);
-            let schemes = schemes
-                .into_iter()
-                .map(|(name, scheme)| {
-                    let field = self.binding_top(&scheme);
-                    let field = self.copy_ty(field, &subst, &mut memo);
-                    (name, self.binding_scheme(field))
-                })
-                .collect();
-            arm.env.push(binds);
-            self.locals.push(schemes);
+            let mut arm_stack = self.copy_refined_stack(prepared.rest, &subst, &mut memo);
+            let mut arm = Frame {
+                stack: below.clone(),
+                params: Vec::new(),
+                flexible: false,
+                lets: Vec::new(),
+                env: frame.env.clone(),
+                diverged: false,
+            };
+            for ((ty, refine), root) in info.slots.iter().zip(&roots) {
+                let ty = self.copy_ty(*ty, &subst, &mut memo);
+                self.note_fn(*root, ty);
+                arm_stack = self.stack_cons(arm_stack, ty);
+                if let Some(refine) = refine {
+                    self.note_refine(arm_stack, refine.clone());
+                }
+                arm.stack.push(Operand::Local(*root));
+            }
+            arm.env.push(HashMap::new());
+            let scope_mark = self.enter_local_scope(HashMap::new());
             let checked = self.lower_terms(&clause.body, arm_stack, &mut arm);
-            self.locals.pop();
-            let checked = match checked {
+            let scope_ok =
+                self.leave_local_scope(scope_mark, checked.as_ref().ok().copied(), clause.span);
+            let checked = match checked.and_then(|s| scope_ok.map(|()| s)) {
                 Ok(checked) => checked,
                 Err(error) => {
                     self.assumptions = saved;
@@ -105,7 +88,12 @@ impl Checker {
                 return Err(self.error(clause.span, message));
             }
             self.assumptions = saved;
-            let result = drain_results_as(self, &mut arm, expected)?;
+            let result = if arm.diverged {
+                Vec::new()
+            } else {
+                drain_results_as(self, &mut arm, expected)?
+            };
+            arm_diverged.push(arm.diverged);
             choices.push(Choice {
                 conds,
                 body: Expr {
@@ -114,25 +102,36 @@ impl Checker {
                 },
             });
         }
-        let width = choices
-            .first()
-            .map(|choice| choice.body.result.len())
-            .unwrap_or(0);
-        for choice in &choices {
-            if choice.body.result.len() != width {
-                panic!(
-                    "{}: clauses produced {} and {width} values",
-                    def.name,
-                    choice.body.result.len()
-                );
+        let mut width: Option<usize> = None;
+        let mut all_diverged = !choices.is_empty();
+        for (choice, &diverged) in choices.iter().zip(&arm_diverged) {
+            if !diverged {
+                all_diverged = false;
+                match width {
+                    None => width = Some(choice.body.result.len()),
+                    Some(expected_width) if choice.body.result.len() != expected_width => {
+                        panic!(
+                            "clauses produced {} and {expected_width} values",
+                            choice.body.result.len()
+                        );
+                    }
+                    Some(_) => {}
+                }
             }
         }
+        let width = width.unwrap_or(0);
         let binds = self.fresh_vec(width);
         frame.lets.push(Let {
             binds: binds.clone(),
             value: Value::Choose { arms: choices },
         });
+        if all_diverged {
+            frame.stack.clear();
+            frame.diverged = true;
+            return Ok(output);
+        }
         frame.stack = binds.into_iter().map(Operand::Local).collect();
+        self.note_produced(output, width, frame);
         Ok(output)
     }
 
@@ -149,7 +148,7 @@ impl Checker {
         to
     }
 
-    pub(super) fn carry_refinements(&mut self, mut from: StackId, mut to: StackId) {
+    pub(in crate::check) fn carry_refinements(&mut self, mut from: StackId, mut to: StackId) {
         for _ in 0..64 {
             from = self.find_stack(from);
             to = self.find_stack(to);
@@ -169,14 +168,8 @@ impl Checker {
         }
     }
 
-    /// The value a pattern name stands for. A binding scheme stores it above a template tail.
-    pub(super) fn binding_top(&self, scheme: &SemScheme) -> TyId {
-        match &self.stacks[self.find_stack(scheme.output).0 as usize] {
-            StackNode::Cons(_, ty) => *ty,
-            _ => panic!("pattern binding has no value"),
-        }
-    }
-
+    /// Emit runtime guard conditions and record host type narrowings in `learned`.
+    /// Patterns never modify `arm.stack` or introduce bindings.
     pub(super) fn lower_pattern(
         &mut self,
         pattern: &Pattern,
@@ -184,26 +177,11 @@ impl Checker {
         root: LocalId,
         steps: &[Access],
         conds: &mut Vec<Cond>,
-        binds: &mut HashMap<String, LocalId>,
-        schemes: &mut HashMap<String, SemScheme>,
         learned: &mut HashMap<TyId, TyId>,
-        arm_stack: &mut StackId,
-        arm: &mut Frame,
         span: Span,
     ) -> Result<(), Diagnostic> {
         match pattern {
             Pattern::Wild => Ok(()),
-            Pattern::Spill => Err(self.error(span, Error::ExpectedPattern)),
-            Pattern::Bind(_, name) => {
-                if binds.contains_key(name) {
-                    return Err(self.error(span, Error::DuplicateDefinition(name.to_string())));
-                }
-                let id = self.materialize(arm, root, steps);
-                self.note_fn(id, ty);
-                binds.insert(name.clone(), id);
-                schemes.insert(name.clone(), self.binding_scheme(ty));
-                Ok(())
-            }
             Pattern::Lit(lit) => {
                 conds.push(Cond {
                     root,
@@ -221,44 +199,30 @@ impl Checker {
                             test: pat_tag(&shape.tag),
                         });
                     }
-                    let id = self.materialize(arm, root, steps);
-                    self.note_fn(id, ty);
-                    *arm_stack = self.stack_cons(*arm_stack, ty);
-                    self.note_refine(*arm_stack, &shape.tag);
-                    arm.stack.push(Operand::Local(id));
                     Ok(())
                 }
                 Err(error) => match self.decide_check(pattern, span)? {
-                    CheckDecision::Use(_) => self.lower_host(
-                        pattern, ty, root, steps, conds, learned, arm_stack, arm, span,
-                    ),
+                    CheckDecision::Use(shape) => {
+                        self.lower_host_cond(ty, &shape, root, steps, conds, learned, span)
+                    }
                     CheckDecision::NotCheck => Err(error),
                 },
             },
-            Pattern::Open(name) => {
-                self.spill_ctor(name, ty, root, steps, conds, arm_stack, arm, span)
-            }
             Pattern::Ctor(name, patterns) => {
                 let shape = match self.ctor_shape(name, ty, span) {
                     Ok(shape) => shape,
                     Err(error) => match self.decide_check(pattern, span)? {
-                        CheckDecision::Use(_) => {
-                            return self.lower_host(
-                                pattern, ty, root, steps, conds, learned, arm_stack, arm, span,
+                        CheckDecision::Use(shape) => {
+                            return self.lower_host_cond(
+                                ty, &shape, root, steps, conds, learned, span,
                             );
                         }
                         CheckDecision::NotCheck => return Err(error),
                     },
                 };
-                if let Some(groups) = group_type_tests(patterns, shape.fields.len()) {
-                    if self.type_test_heads(&groups) {
-                        return self.lower_type_tests(
-                            &shape, &groups, root, steps, conds, binds, schemes, learned,
-                            arm_stack, arm, span,
-                        );
-                    }
+                if patterns.len() != shape.fields.len() {
+                    return Err(self.error(span, Error::PatternForm(name.to_string())));
                 }
-                let mode = self.ctor_match(name, &shape, patterns, span)?;
                 let newtype = shape.newtype;
                 if !newtype {
                     conds.push(Cond {
@@ -269,22 +233,12 @@ impl Checker {
                 }
                 let width = shape.fields.len();
                 let names = shape.names.clone();
-                let paired: Vec<(usize, TyId)> = match mode {
-                    FieldMatch::Positional => shape.fields.iter().copied().enumerate().collect(),
-                    FieldMatch::Named(indexes) => indexes
-                        .into_iter()
-                        .map(|index| (index, shape.fields[index]))
-                        .collect(),
-                };
-                for (pattern, (index, field)) in patterns.iter().zip(paired) {
+                for (index, (pat, field)) in patterns.iter().zip(shape.fields).enumerate() {
                     let mut child = steps.to_vec();
                     if !newtype {
                         child.push(Self::field_step(index, width, names.get(index)));
                     }
-                    self.lower_pattern(
-                        pattern, field, root, &child, conds, binds, schemes, learned, arm_stack,
-                        arm, span,
-                    )?;
+                    self.lower_pattern(pat, field, root, &child, conds, learned, span)?;
                 }
                 Ok(())
             }
@@ -295,163 +249,32 @@ impl Checker {
                     steps: steps.to_vec(),
                     test: PatTest::Length(patterns.len()),
                 });
-                for (index, pattern) in patterns.iter().enumerate() {
+                for (index, pat) in patterns.iter().enumerate() {
                     let mut child = steps.to_vec();
                     child.push(Access::Index(index));
-                    self.lower_pattern(
-                        pattern, elem, root, &child, conds, binds, schemes, learned, arm_stack,
-                        arm, span,
-                    )?;
+                    self.lower_pattern(pat, elem, root, &child, conds, learned, span)?;
                 }
                 Ok(())
             }
         }
     }
 
-    /// Tag first, then a witness on each tested field. A name is the field type.
-    /// The arm substitution rewrites it before the body. `..` pushes that value now.
-    pub(super) fn lower_type_tests(
+    fn lower_host_cond(
         &mut self,
-        shape: &CtorShape,
-        groups: &[SlotPat],
-        root: LocalId,
-        steps: &[Access],
-        conds: &mut Vec<Cond>,
-        binds: &mut HashMap<String, LocalId>,
-        schemes: &mut HashMap<String, SemScheme>,
-        learned: &mut HashMap<TyId, TyId>,
-        arm_stack: &mut StackId,
-        arm: &mut Frame,
-        span: Span,
-    ) -> Result<(), Diagnostic> {
-        if !shape.newtype {
-            conds.push(Cond {
-                root,
-                steps: steps.to_vec(),
-                test: pat_tag(&shape.tag),
-            });
-        }
-        let width = shape.fields.len();
-        for (index, group) in groups.iter().enumerate() {
-            let mut child = steps.to_vec();
-            if !shape.newtype {
-                child.push(Self::field_step(index, width, shape.names.get(index)));
-            }
-            match group {
-                SlotPat::Plain(pattern) => {
-                    self.lower_pattern(
-                        pattern,
-                        shape.fields[index],
-                        root,
-                        &child,
-                        conds,
-                        binds,
-                        schemes,
-                        learned,
-                        arm_stack,
-                        arm,
-                        span,
-                    )?;
-                }
-                SlotPat::Test { ty, bind } => {
-                    let witness = self.check_type_test(ty, shape.fields[index], span, learned)?;
-                    if let Some(test) = witness.test {
-                        conds.push(Cond {
-                            root,
-                            steps: child.clone(),
-                            test: PatTest::Shape(self.plant_shape(&test)),
-                        });
-                    }
-                    match bind {
-                        Pattern::Bind(_, name) => {
-                            if binds.contains_key(name) {
-                                return Err(
-                                    self.error(span, Error::DuplicateDefinition(name.clone()))
-                                );
-                            }
-                            let id = self.materialize(arm, root, &child);
-                            self.note_fn(id, witness.ty);
-                            binds.insert(name.clone(), id);
-                            schemes.insert(name.clone(), self.binding_scheme(witness.ty));
-                        }
-                        Pattern::Spill => {
-                            let id = self.materialize(arm, root, &child);
-                            self.note_fn(id, witness.ty);
-                            *arm_stack = self.stack_cons(*arm_stack, witness.ty);
-                            arm.stack.push(Operand::Local(id));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// A shape test leaves the value. No constructor tag is recorded.
-    pub(super) fn lower_host(
-        &mut self,
-        pattern: &Pattern,
         ty: TyId,
+        shape: &ShapeTest,
         root: LocalId,
         steps: &[Access],
         conds: &mut Vec<Cond>,
         learned: &mut HashMap<TyId, TyId>,
-        arm_stack: &mut StackId,
-        arm: &mut Frame,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let CheckDecision::Use(shape) = self.decide_check(pattern, span)? else {
-            return Err(self.error(span, Error::ExpectedPattern));
-        };
-        if let Some(test) = self.match_host(ty, &shape, span, learned)? {
+        if let Some(test) = self.match_host(ty, shape, span, learned)? {
             conds.push(Cond {
                 root,
                 steps: steps.to_vec(),
                 test: PatTest::Shape(self.plant_shape(&test)),
             });
-        }
-        let id = self.materialize(arm, root, steps);
-        self.note_fn(id, ty);
-        *arm_stack = self.stack_cons(*arm_stack, ty);
-        arm.stack.push(Operand::Local(id));
-        Ok(())
-    }
-
-    /// `(Name ..)` puts every field on the stack. A newtype's one field is the value.
-    pub(super) fn spill_ctor(
-        &mut self,
-        name: &str,
-        ty: TyId,
-        root: LocalId,
-        steps: &[Access],
-        conds: &mut Vec<Cond>,
-        arm_stack: &mut StackId,
-        arm: &mut Frame,
-        span: Span,
-    ) -> Result<(), Diagnostic> {
-        let shape = self.ctor_shape(name, ty, span)?;
-        let newtype = shape.newtype;
-        if !newtype {
-            conds.push(Cond {
-                root,
-                steps: steps.to_vec(),
-                test: pat_tag(&shape.tag),
-            });
-        }
-        let width = shape.fields.len();
-        let names = shape.names;
-        for (index, field) in shape.fields.into_iter().enumerate() {
-            let id = if newtype {
-                self.materialize(arm, root, steps)
-            } else {
-                let mut child = steps.to_vec();
-                child.push(Self::field_step(index, width, names.get(index)));
-                self.materialize(arm, root, &child)
-            };
-            self.note_fn(id, field);
-            *arm_stack = self.stack_cons(*arm_stack, field);
-            arm.stack.push(Operand::Local(id));
         }
         Ok(())
     }
@@ -495,20 +318,18 @@ impl Checker {
         }
         base
     }
-
-}
-
-fn pat_tag(tag: &str) -> PatTest {
-    PatTest::Tag(tag.to_string())
 }
 
 fn pat_test(lit: &Lit) -> PatTest {
     match lit {
         Lit::Bool(value) => PatTest::Bool(*value),
-        Lit::Unit => PatTest::Undefined,
         Lit::Int(lexeme) => PatTest::Int(lexeme.clone()),
         Lit::Number(lexeme) => PatTest::Number(lexeme.clone()),
         Lit::String(value) => PatTest::String(value.clone()),
+        Lit::Unit => PatTest::Undefined,
     }
 }
 
+fn pat_tag(name: &str) -> PatTest {
+    PatTest::Tag(name.to_string())
+}

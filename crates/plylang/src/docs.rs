@@ -6,16 +6,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::ast::{
-    method_line, type_string, Class, Data, Def, Exports, Instance, Item, Module, Synonym,
+    method_line, type_string, Class, Data, Def, Exports, Instance, Item, Module, Synonym, TermNode,
+    Var,
 };
 use crate::build::{
     io_error, located, module_path_of, open_package, os_error, walk_ply, BuildError,
 };
 use crate::codes::Error;
-use crate::lexer::tokenize;
 use crate::parser::parse;
 use crate::paths::ParseMode;
-use crate::token::TokenKind;
 
 /// Write `DOCS.md` in the package root, or `out` when it is set.
 pub fn write_docs(dir: &Path, out: Option<&Path>) -> Result<(), BuildError> {
@@ -139,8 +138,29 @@ fn render_page(out: &mut String, title: &str, page: &Page, seen: &mut HashMap<St
             Item::Def(def) if docs_def(&page.module, def) => {
                 words.push((def.name.clone(), format_word(def), def.doc.clone()))
             }
-            Item::Place(place) if docs_name(&page.module, &place.name) => {
-                words.push((place.name.clone(), format_place(place), place.doc.clone()))
+            Item::Var(var) if docs_name(&page.module, &var.name) => {
+                words.push((var.name.clone(), format_var(var), var.doc.clone()))
+            }
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def) if docs_def(&page.module, def) => {
+                            words.push((def.name.clone(), format_word(def), def.doc.clone()))
+                        }
+                        TermNode::VarDecl {
+                            name,
+                            ty: Some(ty),
+                            ..
+                        } if docs_name(&page.module, name) => {
+                            words.push((
+                                name.clone(),
+                                format!(".{name} ( {} ) :", type_string(ty)),
+                                String::new(),
+                            ))
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -234,8 +254,8 @@ fn append_published(
             crate::surface::Found::Def(def) => {
                 words.push((def.name.clone(), format_word(&def), def.doc.clone()));
             }
-            crate::surface::Found::Place(place) => {
-                words.push((place.name.clone(), format_place(&place), place.doc.clone()));
+            crate::surface::Found::Var(var) => {
+                words.push((var.name.clone(), format_var(&var), var.doc.clone()));
             }
         }
     }
@@ -302,47 +322,36 @@ fn import_path(package_name: Option<&str>, module_path: &str) -> String {
     }
 }
 
-/// A leading `..` block with a blank line after it. A block glued to the
+/// A leading `//` block with a blank line after it. A block glued to the
 /// next declaration stays on that declaration.
 fn module_description(source: &str) -> Result<String, crate::diagnostic::Diagnostic> {
-    let tokens = tokenize(source)?;
-    let mut index = 0;
-    while matches!(
-        tokens.get(index).map(|token| &token.kind),
-        Some(TokenKind::Newline)
-    ) {
-        index += 1;
-    }
     let mut lines = Vec::new();
-    while let Some(TokenKind::Doc(text)) = tokens.get(index).map(|token| &token.kind) {
-        lines.push(text.clone());
-        index += 1;
-        let mut breaks = 0;
-        while matches!(
-            tokens.get(index).map(|token| &token.kind),
-            Some(TokenKind::Newline)
-        ) {
-            breaks += 1;
-            index += 1;
+    let mut iter = source.lines().peekable();
+    while let Some(line) = iter.peek() {
+        if line.trim().is_empty() {
+            iter.next();
+        } else {
+            break;
         }
-        let next_is_doc = matches!(
-            tokens.get(index).map(|token| &token.kind),
-            Some(TokenKind::Doc(_))
-        );
-        if breaks == 1 && next_is_doc {
-            continue;
+    }
+    while let Some(line) = iter.peek() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("//") {
+            let text = rest.strip_prefix(' ').unwrap_or(rest);
+            lines.push(text.to_string());
+            iter.next();
+        } else {
+            break;
         }
-        if breaks >= 2
-            || tokens
-                .get(index)
-                .map(|token| &token.kind)
-                .is_none_or(|kind| matches!(kind, TokenKind::Eof))
-        {
-            return Ok(join_doc(&lines));
-        }
+    }
+    if lines.is_empty() {
         return Ok(String::new());
     }
-    Ok(String::new())
+    match iter.peek() {
+        None => Ok(join_doc(&lines)),
+        Some(next) if next.trim().is_empty() => Ok(join_doc(&lines)),
+        Some(_) => Ok(String::new()),
+    }
 }
 
 fn join_doc(lines: &[String]) -> String {
@@ -353,11 +362,10 @@ fn join_doc(lines: &[String]) -> String {
     }
 }
 
-fn format_place(place: &crate::ast::Place) -> String {
-    let mut place = place.clone();
-    place.doc.clear();
-    place.body.clear();
-    place.to_string()
+fn format_var(var: &Var) -> String {
+    let mut var = var.clone();
+    var.doc.clear();
+    var.to_string()
 }
 
 fn format_word(def: &Def) -> String {
@@ -365,6 +373,7 @@ fn format_word(def: &Def) -> String {
     def.doc.clear();
     def.body.clear();
     def.clauses.clear();
+    def.has_body = false;
     def.to_string()
 }
 
@@ -398,9 +407,13 @@ fn push_class(classes: &mut Vec<(String, String, String)>, class: &Class) {
     }
 }
 
-/// The class line, without its methods. Each method is its own heading.
+/// The class header, without its methods. Each method is its own heading.
 fn format_class_head(class: &Class) -> String {
-    let mut out = String::from("& ");
+    let mut out = format!(".{} ( ", class.name);
+    if !class.params.is_empty() {
+        out.push_str(&class.params.join(" "));
+        out.push_str(". ");
+    }
     if !class.supers.is_empty() {
         for (index, constraint) in class.supers.iter().enumerate() {
             if index > 0 {
@@ -414,11 +427,7 @@ fn format_class_head(class: &Class) -> String {
         }
         out.push_str(" => ");
     }
-    out.push_str(&class.name);
-    for param in &class.params {
-        out.push(' ');
-        out.push_str(param);
-    }
+    out.push_str(") &");
     out
 }
 
@@ -522,7 +531,7 @@ mod tests {
         format!(
             r#"{{
   "name": "{name}",
-  "ply": {{ "source": "src", "out": "dist", "language": 1 }}
+  "ply": {{ "source": "src", "out": "dist", "language": 2 }}
 }}"#
         )
     }
@@ -533,23 +542,23 @@ mod tests {
         temp.write("package.json", &package_json("shelf"));
         temp.write(
             "src/Age.ply",
-            ".. An age in years.\n\n@ Age, older, zero\n\n.. A wrapper.\n; Age == Age Num\n\n.. One year older.\n: older ( Age -- Age )\n  (Age ..) -> 1 add Age\n\n.. True when the number is zero.\n: foreign zero ( Num -- Bool )\n\n.. Hidden.\n: step ( Num -- Num )\n  1 add\n",
+            "// An age in years.\n\n( Age, older, zero ) @\n\n// A wrapper.\n.Age ( Age Num ) ==\n\n// One year older.\n.older ( Age -- Age ) [ Age>> 1 add Age ] ::\n\n// True when the number is zero.\n.zero ( Num -- Bool ) **\n\n// Hidden.\n.step ( Num -- Num ) [ 1 add ] ::\n",
         );
         temp.write(
             "src/Equal.ply",
-            ".. Sameness of two values.\n\n@ Equal, eq\n\n& Equal a\n  eq ( a a -- Bool )\n\n# Equal Num\n  eq = eqNum\n\n# Equal, Sortable Int\n  eq = eqInt\n  compare = compareInt\n",
+            "// Sameness of two values.\n\n( Equal, eq ) @\n\n.Equal ( a. .eq ( a a -- Bool ) ) &\n\n( Equal Num ) [ .eq eqNum ] #\n\n( Equal, Sortable Int ) [ .eq eqInt .compare compareInt ] #\n",
         );
         temp.write(
             "src/Data/List.ply",
-            ".. Finite sequences.\n\n@ List, Nil, Cons, nil, length\n\n; List a = Nil | Cons head : a, tail : (List a)\n\n: nil ( -- (List a) )\n  Nil\n\n.. How many elements.\n: foreign length ( (List a) -- Num )\n",
+            "// Finite sequences.\n\n( List, Nil, Cons, nil, length ) @\n\n.List ( a. Nil | Cons .head a .tail (List a) ) ;\n\n.nil ( -- (List a) ) [ Nil ] ::\n\n// How many elements.\n.length ( (List a) -- Num ) **\n",
         );
         temp.write(
             "src/Data/Maybe.ply",
-            "@ Maybe, Nothing, Just, fromMaybe\n\n.. Nothing is absence. Just carries one field.\n..\n.. The type name is not a constructor.\n; Maybe a = Nothing | Just a\n\n.. The spare value stays.\n: fromMaybe ( a (Maybe a) -- a )\n  (Nothing ..) ->\n  (Just ..) -> nip\n\n# Equal (Maybe a)\n  eq = eqMaybe\n",
+            "( Maybe, Nothing, Just, fromMaybe ) @\n\n// Nothing is absence. Just carries one field.\n//\n// The type name is not a constructor.\n.Maybe ( a. Nothing | Just a ) ;\n\n// The spare value stays.\n.fromMaybe ( a (Maybe a) -- a ) [ _ Nothing -> drop, _ Just -> nip Just>> ] ::\n\n( Equal (Maybe a) ) [ .eq eqMaybe ] #\n",
         );
         temp.write(
             "src/Data/List/NonEmpty.ply",
-            ".. At least one element.\n\n@ NonEmpty, head\n\n; NonEmpty a = NonEmpty head : a, tail : (List a)\n\n.. The first element.\n: head ( (NonEmpty a) -- a )\n  head>>\n",
+            "// At least one element.\n\n( NonEmpty, head ) @\n\n.NonEmpty ( a. NonEmpty .head a .tail (List a) ) ;\n\n// The first element.\n.head ( (NonEmpty a) -- a ) [ head>> ] ::\n",
         );
         write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
@@ -566,18 +575,18 @@ mod tests {
         temp.write("package.json", &package_json("door"));
         temp.write(
             "src/Lib.ply",
-            "@ answer\n\n.. A number.\n: answer ( -- Num )\n  1\n",
+            "( answer ) @\n\n// A number.\n.answer ( -- Num ) [ 1 ] ::\n",
         );
         temp.write(
             "src/Door.ply",
-            ".. The door.\n\n@ answer\n\n~ \"Lib\" answer\n",
+            "// The door.\n\n( answer ) @\n\n\"Lib\" ( answer ) ~\n",
         );
         write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
         assert!(page.contains("## door/Door\n"), "{page}");
         assert!(page.contains("The door."), "{page}");
         assert!(page.contains("#### answer\n"), "{page}");
-        assert!(page.contains(": answer ( -- Num )"), "{page}");
+        assert!(page.contains(".answer ( -- Num ) ::"), "{page}");
         assert!(page.contains("A number."), "{page}");
     }
 
@@ -586,11 +595,11 @@ mod tests {
         let temp = Temp::new("noname");
         temp.write(
             "package.json",
-            r#"{ "ply": { "source": "src", "out": "dist", "language": 1 } }"#,
+            r#"{ "ply": { "source": "src", "out": "dist", "language": 2 } }"#,
         );
         temp.write(
             "src/Data/Maybe.ply",
-            "@ Maybe, Nothing, Just\n\n; Maybe a = Nothing | Just a\n",
+            "( Maybe, Nothing, Just ) @\n\n.Maybe ( a. Nothing | Just a ) ;\n",
         );
         let out = temp.0.join("out").join("API.md");
         write_docs(&temp.0, Some(&out)).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -607,12 +616,12 @@ mod tests {
         temp.write("package.json", &package_json("head"));
         temp.write(
             "src/Data/Maybe.ply",
-            "@ Maybe, Nothing, Just\n\n; Maybe a = Nothing | Just a\n",
+            "( Maybe, Nothing, Just ) @\n\n.Maybe ( a. Nothing | Just a ) ;\n",
         );
-        temp.write("src/NumShow.ply", "@\n\n# Show Num\n  show = showNum\n");
+        temp.write("src/NumShow.ply", "() @\n\n( Show Num ) [ .show showNum ] #\n");
         temp.write(
             "src/Show.ply",
-            "@ Show, show\n\n~ \"NumShow\"\n\n& Show a\n  show ( a -- Str )\n\n# Show, Print (Maybe a)\n  show = showMaybe\n  print = printMaybe\n",
+            "( Show, show ) @\n\n\"NumShow\" ~\n\n.Show ( a. .show ( a -- Str ) ) &\n\n( Show, Print (Maybe a) ) [ .show showMaybe .print printMaybe ] #\n",
         );
         write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
@@ -638,20 +647,22 @@ mod tests {
         temp.write("package.json", &package_json("divide"));
         temp.write(
             "src/Divisible.ply",
-            ".. Division.\n\n@ Divisible, divide, modulo, degree\n\n& Subtractable a => Divisible a\n  .. The lower value divided by the upper one.\n  ..\n  .. Zero throws.\n  divide ( a a -- a )\n  .. The remainder. Zero throws.\n  modulo ( a a -- a )\n  degree ( a -- Int )\n",
+            "// Division.\n\n( Divisible, divide, modulo, degree ) @\n\n.Divisible (\n  a. Subtractable a =>\n  // The lower value divided by the upper one.\n  //\n  // Zero throws.\n  .divide ( a a -- a )\n  // The remainder. Zero throws.\n  .modulo ( a a -- a )\n  .degree ( a -- Int )\n) &\n",
         );
         write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
         let class = page.find("#### Divisible\n").expect("class heading");
         let body = &page[class..];
         assert!(
-            body.starts_with("#### Divisible\n\n```ply\n& Subtractable a => Divisible a\n```\n\n"),
+            body.starts_with(
+                "#### Divisible\n\n```ply\n.Divisible ( a. Subtractable a => ) &\n```\n\n"
+            ),
             "{body}"
         );
-        assert!(body.contains("#### divide\n\n```ply\ndivide ( Divisible a => a a -- a )\n```\n\nThe lower value divided by the upper one.\n\nZero throws.\n"), "{body}");
-        assert!(body.contains("#### modulo\n\n```ply\nmodulo ( Divisible a => a a -- a )\n```\n\nThe remainder. Zero throws.\n"), "{body}");
+        assert!(body.contains("#### divide\n\n```ply\n.divide ( Divisible a => a a -- a )\n```\n\nThe lower value divided by the upper one.\n\nZero throws.\n"), "{body}");
+        assert!(body.contains("#### modulo\n\n```ply\n.modulo ( Divisible a => a a -- a )\n```\n\nThe remainder. Zero throws.\n"), "{body}");
         assert!(
-            body.contains("#### degree\n\n```ply\ndegree ( Divisible a => a -- Int )\n```\n"),
+            body.contains("#### degree\n\n```ply\n.degree ( Divisible a => a -- Int )\n```\n"),
             "{body}"
         );
         let degree = body.find("#### degree\n").expect("degree");
@@ -681,7 +692,7 @@ An age in years.
 #### Age
 
 ```ply
-; Age == Age Num
+.Age ( Age Num ) ==
 ```
 
 A wrapper.
@@ -691,7 +702,7 @@ A wrapper.
 #### older
 
 ```ply
-: older ( Age -- Age )
+.older ( Age -- Age ) ::
 ```
 
 One year older.
@@ -699,7 +710,7 @@ One year older.
 #### zero
 
 ```ply
-: foreign zero ( Num -- Bool )
+.zero ( Num -- Bool ) **
 ```
 
 True when the number is zero.
@@ -713,13 +724,13 @@ Sameness of two values.
 #### Equal
 
 ```ply
-& Equal a
+.Equal ( a. ) &
 ```
 
 #### eq
 
 ```ply
-eq ( Equal a => a a -- Bool )
+.eq ( Equal a => a a -- Bool )
 ```
 
 ### Instances
@@ -737,7 +748,7 @@ Finite sequences.
 #### List
 
 ```ply
-; List a = Nil | Cons head : a, tail : (List a)
+.List ( a. Nil | Cons .head a .tail (List a) ) ;
 ```
 
 ### Words
@@ -745,13 +756,13 @@ Finite sequences.
 #### nil
 
 ```ply
-: nil ( -- (List a) )
+.nil ( -- (List a) ) ::
 ```
 
 #### length
 
 ```ply
-: foreign length ( (List a) -- Num )
+.length ( (List a) -- Num ) **
 ```
 
 How many elements.
@@ -763,7 +774,7 @@ How many elements.
 #### Maybe
 
 ```ply
-; Maybe a = Nothing | Just a
+.Maybe ( a. Nothing | Just a ) ;
 ```
 
 Nothing is absence. Just carries one field.
@@ -779,7 +790,7 @@ The type name is not a constructor.
 #### fromMaybe
 
 ```ply
-: fromMaybe ( a (Maybe a) -- a )
+.fromMaybe ( a (Maybe a) -- a ) ::
 ```
 
 The spare value stays.
@@ -793,7 +804,7 @@ At least one element.
 #### NonEmpty
 
 ```ply
-; NonEmpty a = NonEmpty head : a, tail : (List a)
+.NonEmpty ( a. NonEmpty .head a .tail (List a) ) ;
 ```
 
 ### Words
@@ -801,7 +812,7 @@ At least one element.
 #### head
 
 ```ply
-: head ( (NonEmpty a) -- a )
+.head ( (NonEmpty a) -- a ) ::
 ```
 
 The first element.

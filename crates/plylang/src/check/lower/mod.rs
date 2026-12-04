@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use crate::anf::{js_ident, AnfCtor, AnfData, AnfDef, AnfModule, AnfPlace, Expr, Let, LocalId, QuoteForm, Value};
+use crate::anf::{AnfCtor, AnfData, AnfDef, AnfModule, AnfVar, Expr, Let, LocalId, QuoteForm, Value};
 use crate::ast::{Item, Lit, Module, Term, TermNode};
 use crate::builtin::{self, Lowering};
 use crate::codes::Error;
@@ -25,7 +25,7 @@ mod patterns;
 #[cfg(test)]
 mod tests;
 
-use super::{Checker, EffectId, StackId, StackNode, TyId, TyNode};
+use super::{Checker, EffectId, StackId, StackNode, SynthDef, TyId, TyNode};
 
 pub(crate) fn to_anf(module: &Module) -> Result<AnfModule, Diagnostic> {
     super::with_checker(|checker| checker.lower_module(module))
@@ -33,6 +33,25 @@ pub(crate) fn to_anf(module: &Module) -> Result<AnfModule, Diagnostic> {
 
 pub fn javascript(module: &Module) -> Result<String, Diagnostic> {
     Ok(to_anf(module)?.javascript())
+}
+
+#[derive(Clone)]
+pub(super) enum LocalEntry {
+    /// Mutable local variable (from `.x :` / `.x =`). Reading snapshots via `Value::Read`.
+    MutVar(LocalId),
+    /// Local word (from `.f ( sig ) [ body ] ::` or `<expr> .f ( sig ) ::`).
+    LocalWord {
+        fun: LocalId,
+        arity_in: usize,
+        arity_out: usize,
+    },
+    /// Local `data` / `newtype` constructor (constructed inline via `Value::LocalCtor`).
+    LocalCtor {
+        tag: String,
+        fields: usize,
+        names: Vec<Option<String>>,
+        newtype: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -47,10 +66,12 @@ pub(super) enum Operand {
 pub(super) struct PendingForm {
     span: Span,
     terms: Vec<Term>,
-    pub(super) env: Vec<HashMap<String, LocalId>>,
+    clauses: Option<Vec<crate::ast::Clause>>,
+    pub(super) env: Vec<HashMap<String, LocalEntry>>,
     /// Schemes in scope when the quotation was built. Realizing restores them
     /// so a name closed over by the body is still a word.
     locals: Vec<HashMap<String, super::SemScheme>>,
+    local_vars: Vec<HashMap<String, TyId>>,
     /// Current polymorphic function type of this quotation (after any `cons`).
     fun_ty: TyId,
     effect: EffectId,
@@ -66,14 +87,16 @@ pub(super) struct Frame {
     pub(super) params: Vec<LocalId>,
     pub(super) flexible: bool,
     pub(super) lets: Vec<Let>,
-    env: Vec<HashMap<String, LocalId>>,
+    env: Vec<HashMap<String, LocalEntry>>,
+    /// True once execution in this frame has unconditionally thrown.
+    pub(super) diverged: bool,
 }
 
 impl Frame {
-    pub(super) fn find_env(&self, name: &str) -> Option<LocalId> {
+    pub(super) fn find_env(&self, name: &str) -> Option<LocalEntry> {
         for map in self.env.iter().rev() {
-            if let Some(id) = map.get(name) {
-                return Some(*id);
+            if let Some(entry) = map.get(name) {
+                return Some(entry.clone());
             }
         }
         None
@@ -140,7 +163,9 @@ impl Frame {
                 if let Some((exp_in, exp_out)) = target_arity {
                     let act_in = quote.params.len();
                     let act_out = quote.body.result.len();
-                    if exp_in > act_in && exp_in - act_in == exp_out - act_out {
+                    if (quote.body.diverges() && exp_in > act_in)
+                        || (exp_in > act_in && exp_in - act_in == exp_out - act_out)
+                    {
                         quote = checker.lift_quote_form(quote, exp_in - act_in);
                     }
                 }
@@ -156,9 +181,16 @@ impl Frame {
         ty: Option<TyId>,
     ) -> Result<LocalId, Diagnostic> {
         let id = checker.fresh_local();
+        let out_arity = if quote.body.diverges() {
+            ty.and_then(|t| checker.fun_arity(t))
+                .map(|(_, out)| out)
+                .unwrap_or(quote.body.result.len())
+        } else {
+            quote.body.result.len()
+        };
         checker
             .fn_arity
-            .insert(id, (quote.params.len(), quote.body.result.len()));
+            .insert(id, (quote.params.len(), out_arity));
         if let Some(ty) = ty {
             checker.local_tys.insert(id, ty);
         }
@@ -183,7 +215,9 @@ impl Checker {
             .items
             .iter()
             .filter_map(|item| match item {
-                Item::Def(def) if !def.body.is_empty() || !def.clauses.is_empty() => {
+                Item::Def(def)
+                    if def.has_body || !def.body.is_empty() || !def.clauses.is_empty() =>
+                {
                     Some(def.clone())
                 }
                 _ => None,
@@ -192,23 +226,40 @@ impl Checker {
         for def in &bodies {
             defs.push(self.lower_def(module, def)?);
         }
-        let mut places = Vec::new();
+        let synths = self.synth_defs.clone();
+        for synth in &synths {
+            defs.push(self.lower_synth_def(synth)?);
+        }
+        let mut vars = Vec::new();
         for item in &module.items {
-            let Item::Place(place) = item else {
+            let Item::Exec(terms) = item else {
                 continue;
             };
-            if place.body.is_empty() {
-                continue;
+            for term in terms {
+                match &term.node {
+                    TermNode::VarDecl { name, .. } => {
+                        vars.push(AnfVar {
+                            name: name.clone(),
+                            export: var_is_exported(module, name),
+                            is_fn: false,
+                        });
+                    }
+                    TermNode::LocalDef(def) => {
+                        vars.push(AnfVar {
+                            name: def.name.clone(),
+                            export: crate::surface::js_exports_def(module, def),
+                            is_fn: true,
+                        });
+                    }
+                    _ => {}
+                }
             }
-            let mut init = self.lower_def(module, &super::place_def(place))?;
-            init.name = format!("ply$init${}", js_ident(&place.name));
-            init.export = false;
-            places.push(AnfPlace {
-                name: place.name.clone(),
-                export: place_is_exported(module, &place.name),
-                init,
-            });
         }
+        let init = if module.has_top_level_code() {
+            Some(self.lower_init(module)?)
+        } else {
+            None
+        };
         let datas = module
             .items
             .iter()
@@ -237,11 +288,170 @@ impl Checker {
             datas,
             dicts: std::mem::take(&mut self.dict_lets),
             defs,
-            places,
+            vars,
+            init,
             checks,
             method_homes: std::mem::take(&mut self.method_homes),
         };
         Ok(anf)
+    }
+
+    fn lower_init(&mut self, module: &Module) -> Result<AnfDef, Diagnostic> {
+        self.lower_kept(|checker| checker.lower_init_pass(module))
+    }
+
+    fn lower_init_pass(&mut self, module: &Module) -> Result<AnfDef, Diagnostic> {
+        self.assumption_locals.clear();
+        self.assumptions.clear();
+        let saved = self.ambient.take();
+        self.deferred.clear();
+        self.deferred_fields.clear();
+        self.enclosing_stacks.clear();
+        let mut frame = Frame {
+            stack: Vec::new(),
+            params: Vec::new(),
+            flexible: false,
+            lets: Vec::new(),
+            env: vec![HashMap::new()],
+            diverged: false,
+        };
+        let scope_mark = self.enter_local_scope(HashMap::new());
+        self.at_module_top = true;
+        let mut stack = self.stack_empty();
+        let mut last_span = module.span;
+        let mut lowered = Ok(stack);
+        for item in &module.items {
+            let Item::Exec(terms) = item else {
+                continue;
+            };
+            if let Some(last) = terms.last() {
+                last_span = last.span;
+            }
+            match self.lower_terms(terms, stack, &mut frame) {
+                Ok(next) => {
+                    stack = next;
+                    lowered = Ok(next);
+                }
+                Err(error) => {
+                    lowered = Err(error);
+                    break;
+                }
+            }
+        }
+        self.at_module_top = false;
+        let scope_ok = self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), last_span);
+        let end = match lowered.and_then(|s| scope_ok.map(|()| s)) {
+            Ok(end) => end,
+            Err(error) => {
+                self.deferred.clear();
+                self.deferred_fields.clear();
+                self.enclosing_stacks.clear();
+                self.ambient = saved;
+                self.assumptions.clear();
+                self.assumption_locals.clear();
+                return Err(error);
+            }
+        };
+        self.finish_deferred_fields()?;
+        let result = drain_results_as(self, &mut frame, end)?;
+        let finished = self.finish_deferred();
+        self.ambient = saved;
+        self.assumptions.clear();
+        self.assumption_locals.clear();
+        finished?;
+        Ok(AnfDef {
+            name: "ply$init".to_string(),
+            export: false,
+            params: Vec::new(),
+            body: Expr {
+                lets: frame.lets,
+                result,
+            },
+        })
+    }
+
+    fn lower_synth_def(&mut self, synth: &SynthDef) -> Result<AnfDef, Diagnostic> {
+        self.lower_kept(|checker| checker.lower_synth_def_pass(synth))
+    }
+
+    fn lower_synth_def_pass(&mut self, synth: &SynthDef) -> Result<AnfDef, Diagnostic> {
+        let (input, output, effect, constraints, bound_vars) =
+            self.instantiate_scheme_with_vars(&synth.scheme, true);
+        let saved = self.ambient.replace(effect);
+        self.assumption_locals.clear();
+        let mut params = Vec::new();
+        for _ in &constraints {
+            let id = self.fresh_local();
+            self.assumption_locals.push(id);
+            params.push(id);
+        }
+        self.assumptions = constraints;
+        self.deferred.clear();
+        self.deferred_fields.clear();
+        self.enclosing_stacks.clear();
+        let mut stack = Vec::new();
+        for ty in self.cons_tys(input) {
+            let id = self.fresh_local();
+            self.note_fn(id, ty);
+            params.push(id);
+            stack.push(Operand::Local(id));
+        }
+        let mut frame = Frame {
+            stack,
+            params: Vec::new(),
+            flexible: false,
+            lets: Vec::new(),
+            env: vec![HashMap::new()],
+            diverged: false,
+        };
+        self.scoped_ty_vars.push(bound_vars);
+        let scope_mark = self.enter_local_scope(HashMap::new());
+        let lowered = if synth.clauses.is_empty() {
+            self.lower_terms(&synth.body, input, &mut frame)
+        } else {
+            self.lower_clauses(&synth.clauses, synth.name_span, input, output, &mut frame)
+        };
+        let scope_ok =
+            self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), synth.name_span);
+        self.scoped_ty_vars.pop();
+        let end = match lowered.and_then(|s| scope_ok.map(|()| s)) {
+            Ok(end) => end,
+            Err(error) => {
+                self.deferred.clear();
+                self.deferred_fields.clear();
+                self.enclosing_stacks.clear();
+                self.ambient = saved;
+                self.assumptions.clear();
+                self.assumption_locals.clear();
+                return Err(error);
+            }
+        };
+        if let Err(message) = self.unify_stack(end, output) {
+            self.deferred.clear();
+            self.deferred_fields.clear();
+            self.enclosing_stacks.clear();
+            self.ambient = saved;
+            self.assumptions.clear();
+            self.assumption_locals.clear();
+            return Err(self.error(synth.name_span, message));
+        }
+        self.finish_deferred_fields()?;
+        let result = drain_results_as(self, &mut frame, output)?;
+        let finished = self.finish_deferred();
+        self.ambient = saved;
+        self.assumptions.clear();
+        self.assumption_locals.clear();
+        finished?;
+        self.escaped_effect(synth.name_span)?;
+        Ok(AnfDef {
+            name: synth.name.clone(),
+            export: true,
+            params,
+            body: Expr {
+                lets: frame.lets,
+                result,
+            },
+        })
     }
 
     /// Picture and program, each a function of no arguments. Source order.
@@ -258,7 +468,10 @@ impl Checker {
         for (index, probe) in probes.iter().enumerate() {
             let want = self.lower_check_def(&format!("ply_want_{index}"), &probe.picture)?;
             let body = self.lower_check_def(&format!("ply_check_{index}"), &probe.body)?;
-            if want.body.result.len() != body.body.result.len() {
+            if !want.body.diverges()
+                && !body.body.diverges()
+                && want.body.result.len() != body.body.result.len()
+            {
                 return Err(self.error(
                     probe.name_span,
                     Error::TypeMismatch {
@@ -297,12 +510,14 @@ impl Checker {
             flexible: false,
             lets: Vec::new(),
             env: vec![HashMap::new()],
+            diverged: false,
         };
-        self.locals.push(HashMap::new());
+        let scope_mark = self.enter_local_scope(HashMap::new());
         let input = self.stack_empty();
         let lowered = self.lower_terms(terms, input, &mut frame);
-        self.locals.pop();
-        let end = match lowered {
+        let span = terms.last().map(|t| t.span).unwrap_or(Span::new(0, 0));
+        let scope_ok = self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), span);
+        let end = match lowered.and_then(|s| scope_ok.map(|()| s)) {
             Ok(end) => end,
             Err(error) => {
                 self.deferred.clear();
@@ -380,7 +595,8 @@ impl Checker {
         def: &crate::ast::Def,
     ) -> Result<AnfDef, Diagnostic> {
         let scheme = self.lookup(&def.name).expect("def was registered");
-        let (input, output, effect, constraints) = self.instantiate_scheme(&scheme, true);
+        let (input, output, effect, constraints, bound_vars) =
+            self.instantiate_scheme_with_vars(&scheme, true);
         let saved = self.ambient.replace(effect);
         self.assumption_locals.clear();
         let mut params = Vec::new();
@@ -406,15 +622,19 @@ impl Checker {
             flexible: false,
             lets: Vec::new(),
             env: vec![HashMap::new()],
+            diverged: false,
         };
-        self.locals.push(HashMap::new());
+        self.scoped_ty_vars.push(bound_vars);
+        let scope_mark = self.enter_local_scope(HashMap::new());
         let lowered = if def.clauses.is_empty() {
             self.lower_terms(&def.body, input, &mut frame)
         } else {
-            self.lower_clauses(def, input, output, &mut frame)
+            self.lower_clauses(&def.clauses, def.name_span, input, output, &mut frame)
         };
-        self.locals.pop();
-        let end = match lowered {
+        let scope_ok =
+            self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), def.name_span);
+        self.scoped_ty_vars.pop();
+        let end = match lowered.and_then(|s| scope_ok.map(|()| s)) {
             Ok(end) => end,
             Err(error) => {
                 self.deferred.clear();
@@ -444,7 +664,7 @@ impl Checker {
         finished?;
         self.escaped_effect(def.name_span)?;
         let concrete = self.cons_len(output);
-        if result.len() != concrete {
+        if !frame.diverged && result.len() != concrete {
             panic!(
                 "{}: anf produced {} values, signature output has {concrete}",
                 def.name,
@@ -469,6 +689,10 @@ impl Checker {
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
         for term in terms {
+            if frame.diverged {
+                stack = self.check_term(term, stack)?;
+                continue;
+            }
             stack = self.lower_term(term, stack, frame)?;
         }
         Ok(stack)
@@ -493,8 +717,30 @@ impl Checker {
                 frame.stack.push(Operand::Pending(PendingForm {
                     span: term.span,
                     terms: terms.clone(),
+                    clauses: None,
                     env: frame.env.clone(),
                     locals: self.locals.clone(),
+                    local_vars: self.local_vars.clone(),
+                    fun_ty,
+                    effect,
+                    captures: Vec::new(),
+                }));
+                self.stack_cons(stack, fun_ty)
+            }
+            TermNode::Match(clauses) => {
+                let fun_ty = self.infer_match_quote_ty(term.span, clauses, stack)?;
+                let exposed = self.expose(fun_ty);
+                let effect = match self.tys[exposed.0 as usize] {
+                    TyNode::Fun { effect, .. } => effect,
+                    _ => self.effect_var(),
+                };
+                frame.stack.push(Operand::Pending(PendingForm {
+                    span: term.span,
+                    terms: Vec::new(),
+                    clauses: Some(clauses.clone()),
+                    env: frame.env.clone(),
+                    locals: self.locals.clone(),
+                    local_vars: self.local_vars.clone(),
                     fun_ty,
                     effect,
                     captures: Vec::new(),
@@ -531,13 +777,23 @@ impl Checker {
             }
             TermNode::Unpack(name) => self.lower_unpack(term.span, name, stack, frame)?,
             TermNode::FieldSet(name) => self.lower_set_field(term.span, name, stack, frame)?,
-            TermNode::PlaceSet(name) => self.lower_place_set(term.span, name, stack, frame)?,
-            TermNode::PlaceBind(name) => self.lower_place_bind(term.span, name, stack, frame)?,
+            TermNode::VarDecl {
+                name,
+                name_span,
+                ty,
+                ..
+            } => self.lower_var_decl(*name_span, name, ty.as_ref(), stack, frame)?,
+            TermNode::VarSet { name, .. } => self.lower_var_set(term.span, name, stack, frame)?,
+            TermNode::LocalDef(def) => self.lower_local_def(def, stack, frame)?,
+            TermNode::LocalData(data) => self.lower_local_data(data, stack, frame)?,
+            TermNode::LocalSynonym(syn) => {
+                self.check_local_synonym(syn)?;
+                stack
+            }
             TermNode::Array(elements) => self.lower_array(elements, stack, frame)?,
-            TermNode::Bind(names) => self.lower_bind(term.span, names, stack, frame)?,
         };
         let concrete = self.cons_len(output);
-        if concrete != frame.stack.len() {
+        if !frame.diverged && concrete != frame.stack.len() {
             panic!(
                 "concrete stack {concrete}, operands {} after {:?}",
                 frame.stack.len(),
@@ -564,109 +820,233 @@ impl Checker {
         self.stack_cons(stack, ty)
     }
 
-    fn lower_place_set(
+    fn lower_var_decl(
         &mut self,
         span: Span,
         name: &str,
+        ann: Option<&crate::ast::Type>,
         stack: StackId,
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
-        let output = self.check_place_set(span, name, stack)?;
-        let value = frame.pop_one(self);
-        let value = frame.force(self, value)?;
+        let (_, slot_ty) = self.pop_slot(stack, span)?;
+        let output = self.check_var_decl(span, name, ann, stack)?;
+        let operand = frame.pop_one(self);
+        let init_id = frame.force_as(self, operand, Some(slot_ty))?;
+        if self.at_module_top && self.locals.len() == 1 {
+            frame.lets.push(Let {
+                binds: Vec::new(),
+                value: Value::Call {
+                    word: format!("ply_set_{name}"),
+                    args: vec![init_id],
+                },
+            });
+            return Ok(output);
+        }
+        let var_id = self.fresh_local();
+        let var_ty = self
+            .local_vars
+            .last()
+            .and_then(|m| m.get(name).copied())
+            .unwrap_or(slot_ty);
+        self.note_fn(var_id, var_ty);
+        if !self.fn_arity.contains_key(&var_id) {
+            if let Some(arity) = self.local_arity(init_id) {
+                self.fn_arity.insert(var_id, arity);
+            } else if let Some(arity) = self.bind_arity.get(&(span, name.to_string())) {
+                self.fn_arity.insert(var_id, *arity);
+            }
+        }
         frame.lets.push(Let {
-            binds: Vec::new(),
-            value: Value::Call {
-                word: format!("ply_set_{name}"),
-                args: vec![value],
-            },
+            binds: vec![var_id],
+            value: Value::Var(init_id),
         });
+        frame
+            .env
+            .last_mut()
+            .expect("locals frame")
+            .insert(name.to_string(), LocalEntry::MutVar(var_id));
         Ok(output)
     }
 
-    /// The quotation runs under a new frame. Its body stays inside the thunk,
-    /// so the helper restores the previous frame when that body throws.
-    fn lower_place_bind(
+    fn lower_var_set(
         &mut self,
         span: Span,
         name: &str,
         stack: StackId,
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
-        let output = self.check_place_bind(span, name, stack)?;
-        let (below_q, _) = self.top_slot(stack).expect("place bind quote");
-        let (under_val, _) = self.top_slot(below_q).expect("place bind value");
-        let quote = frame.pop_one(self);
-        let value = frame.pop_one(self);
-        let value = frame.force(self, value)?;
-        let arity_in = match &quote {
-            Operand::Pending(p) => self.fun_arity(p.fun_ty).map(|(i, _)| i),
-            Operand::Quote(q) => Some(q.params.len()),
-            Operand::Local(id) => self.local_arity(*id).map(|(i, _)| i),
-        };
-        let take = arity_in.unwrap_or(frame.stack.len()).min(frame.stack.len());
-        let args = frame.pop_n(self, take);
-        let below_count = frame.stack.len();
-        let all_in_tys = self.cons_tys(under_val);
-        let mut thunk_in_ty = self.stack_var();
-        let start_in = all_in_tys.len().saturating_sub(take);
-        for ty in &all_in_tys[start_in..] {
-            thunk_in_ty = self.stack_cons(thunk_in_ty, *ty);
+        let expected = self
+            .local_vars
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(name).copied())
+            .or_else(|| self.module_vars.get(name).copied());
+        let output = self.check_var_set(span, name, stack)?;
+        let operand = frame.pop_one(self);
+        let value = frame.force_as(self, operand, expected)?;
+        if let Some(LocalEntry::MutVar(target)) = frame.find_env(name) {
+            frame.lets.push(Let {
+                binds: Vec::new(),
+                value: Value::Assign { target, value },
+            });
+        } else {
+            frame.lets.push(Let {
+                binds: Vec::new(),
+                value: Value::Call {
+                    word: format!("ply_set_{name}"),
+                    args: vec![value],
+                },
+            });
         }
-        let mut thunk_frame = Frame {
-            stack: args,
+        Ok(output)
+    }
+
+    fn lower_local_def(
+        &mut self,
+        def: &crate::ast::Def,
+        stack: StackId,
+        frame: &mut Frame,
+    ) -> Result<StackId, Diagnostic> {
+        let is_top = self.at_module_top && self.locals.len() == 1;
+        let scheme = if is_top {
+            self.words
+                .get(&def.name)
+                .cloned()
+                .ok_or_else(|| self.error(def.name_span, Error::UndefinedWord(def.name.clone())))?
+        } else {
+            let mut scope = self.current_type_scope();
+            if def.from_stack && def.scheme.effect.effects.is_none() && self.ambient.is_some() {
+                scope.implicit_effect = self.ambient;
+            }
+            self.elaborate_with(&def.scheme, def.name_span, scope, 0)?
+        };
+        if def.from_stack {
+            let (rest, slot_ty) = self.pop_slot(stack, def.span)?;
+            let (input, output, effect, _) = self.instantiate_scheme(&scheme, true);
+            let expected_fun = self.ty_fun(input, output, effect);
+            let arity_in = self.own_len(input);
+            let arity_out = self.own_len(output);
+            self.unify_ty(slot_ty, expected_fun)
+                .map_err(|message| self.error(def.name_span, message))?;
+            let operand = frame.pop_one(self);
+            let fun_id = frame.force_as(self, operand, Some(expected_fun))?;
+            if is_top {
+                frame.lets.push(Let {
+                    binds: Vec::new(),
+                    value: Value::Call {
+                        word: format!("ply_set_{}", def.name),
+                        args: vec![fun_id],
+                    },
+                });
+            } else {
+                let slot = self.locals.len() - 1;
+                self.locals[slot].insert(def.name.clone(), scheme);
+                frame.env.last_mut().expect("locals frame").insert(
+                    def.name.clone(),
+                    LocalEntry::LocalWord {
+                        fun: fun_id,
+                        arity_in,
+                        arity_out,
+                    },
+                );
+            }
+            return Ok(rest);
+        }
+        let slot = self.locals.len() - 1;
+        self.locals[slot].insert(def.name.clone(), scheme.clone());
+        let (input, output, effect, constraints, bound_vars) =
+            self.instantiate_scheme_with_vars(&scheme, true);
+        let arity_in = self.cons_len(input);
+        let arity_out = self.cons_len(output);
+        let fun_id = self.fresh_local();
+        frame.env.last_mut().expect("locals frame").insert(
+            def.name.clone(),
+            LocalEntry::LocalWord {
+                fun: fun_id,
+                arity_in,
+                arity_out,
+            },
+        );
+        let saved_ambient = self.ambient.replace(effect);
+        let saved_assumptions = self.assumptions.clone();
+        let saved_assumption_locals = self.assumption_locals.clone();
+        let saved_top = self.at_module_top;
+        self.at_module_top = false;
+        let mut fn_params = Vec::new();
+        for constraint in constraints {
+            let id = self.fresh_local();
+            self.assumptions.push(constraint);
+            self.assumption_locals.push(id);
+            fn_params.push(id);
+        }
+        let mut sub_stack = Vec::new();
+        for ty in self.cons_tys(input) {
+            let id = self.fresh_local();
+            self.note_fn(id, ty);
+            fn_params.push(id);
+            sub_stack.push(Operand::Local(id));
+        }
+        let mut sub_env = frame.env.clone();
+        sub_env.push(HashMap::new());
+        let mut sub_frame = Frame {
+            stack: sub_stack,
             params: Vec::new(),
             flexible: false,
             lets: Vec::new(),
-            env: frame.env.clone(),
+            env: sub_env,
+            diverged: false,
         };
-        let thunk_out_ty = self.eval_in_place(quote, thunk_in_ty, &mut thunk_frame, span)?;
-        let mut rebuilt = self.stack_var();
-        for ty in &all_in_tys[..start_in] {
-            rebuilt = self.stack_cons(rebuilt, *ty);
-        }
-        for ty in self.cons_tys(thunk_out_ty) {
-            rebuilt = self.stack_cons(rebuilt, ty);
-        }
-        let _ = self.unify_stack(rebuilt, output);
-        let out_tys = self.cons_tys(output);
-        let expected_inner: Vec<TyId> = if out_tys.len() >= below_count {
-            out_tys[below_count..].to_vec()
+        self.scoped_ty_vars.push(bound_vars);
+        let scope_mark = self.enter_local_scope(HashMap::new());
+        let lowered = if def.clauses.is_empty() {
+            self.lower_terms(&def.body, input, &mut sub_frame)
         } else {
-            self.cons_tys(thunk_out_ty)
+            self.lower_clauses(&def.clauses, def.name_span, input, output, &mut sub_frame)
         };
-        let inner = drain_results_as_tys(self, &mut thunk_frame, &expected_inner)?;
-        let thunk = self.fresh_local();
+        let scope_ok =
+            self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), def.name_span);
+        self.scoped_ty_vars.pop();
+        self.at_module_top = saved_top;
+        self.ambient = saved_ambient;
+        self.assumptions = saved_assumptions;
+        self.assumption_locals = saved_assumption_locals;
+        let end = lowered.and_then(|s| scope_ok.map(|()| s))?;
+        self.unify_stack(end, output)
+            .map_err(|message| self.error(def.name_span, message))?;
+        let result = drain_results_as(self, &mut sub_frame, output)?;
         frame.lets.push(Let {
-            binds: vec![thunk],
-            value: Value::Quote(QuoteForm {
-                params: Vec::new(),
+            binds: vec![fun_id],
+            value: Value::LocalFn {
+                params: fn_params,
                 body: Expr {
-                    lets: thunk_frame.lets,
-                    result: inner.clone(),
+                    lets: sub_frame.lets,
+                    result,
                 },
-            }),
-        });
-        let outer = self.fresh_vec(inner.len());
-        for (from, to) in inner.iter().zip(&outer) {
-            if let Some(ty) = self.local_tys.get(from).copied() {
-                self.note_fn(*to, ty);
-            }
-            if let Some(arity) = self.fn_arity.get(from).copied() {
-                self.fn_arity.insert(*to, arity);
-            }
-        }
-        frame.lets.push(Let {
-            binds: outer.clone(),
-            value: Value::Call {
-                word: format!("ply_bind_{name}"),
-                args: vec![value, thunk],
             },
         });
-        let produced = outer.len();
-        frame.stack.extend(outer.into_iter().map(Operand::Local));
-        self.note_produced(output, produced, frame);
-        Ok(output)
+        Ok(stack)
+    }
+
+    fn lower_local_data(
+        &mut self,
+        data: &crate::ast::Data,
+        stack: StackId,
+        frame: &mut Frame,
+    ) -> Result<StackId, Diagnostic> {
+        self.check_local_data(data)?;
+        let env = frame.env.last_mut().expect("locals frame");
+        for ctor in &data.ctors {
+            env.insert(
+                ctor.name.clone(),
+                LocalEntry::LocalCtor {
+                    tag: ctor.name.clone(),
+                    fields: ctor.fields.len(),
+                    names: ctor.fields.iter().map(|f| f.name.clone()).collect(),
+                    newtype: data.newtype,
+                },
+            );
+        }
+        Ok(stack)
     }
 
     fn lower_unpack(
@@ -677,7 +1057,8 @@ impl Checker {
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
         let narrowed = self.refinement_of(stack);
-        let (_, data, ctor) = self.resolve_unpack(span, name, narrowed.as_deref())?;
+        let (_, data, ctor) =
+            self.resolve_unpack(span, name, narrowed.as_ref().map(|r| r.tag.as_str()))?;
         let output = self.unpack_ctor(span, name, stack)?;
         let operand = frame.pop_one(self);
         let base = frame.force(self, operand)?;
@@ -748,16 +1129,29 @@ impl Checker {
             flexible: false,
             lets: Vec::new(),
             env: frame.env.clone(),
+            diverged: false,
         };
         let mut acc = self.stack_empty();
         let mut spans = Vec::new();
         for term in terms {
+            if inner.diverged {
+                acc = self.check_term(term, acc)?;
+                continue;
+            }
             let before = self.stack_spine(acc);
             acc = self.lower_term(term, acc, &mut inner)?;
             let after = self.stack_spine(acc);
             let shared = Self::shared_spine(&before, &after);
             spans.truncate(shared);
             spans.extend(std::iter::repeat(term.span).take(after.len() - shared));
+        }
+        if inner.diverged {
+            frame.lets.extend(inner.lets);
+            frame.stack.clear();
+            frame.diverged = true;
+            let elem = self.ty_var();
+            let ty = self.ty_ctor("Array", vec![elem]);
+            return Ok(self.stack_cons(stack, ty));
         }
         let tys = self.cons_tys(acc);
         if tys.len() != inner.stack.len() || tys.len() != spans.len() {
@@ -818,7 +1212,8 @@ impl Checker {
         let Some((_, param_tys, _, expected_out_tys)) = chosen else {
             return Err(self.error(pending.span, Error::QuotationArityUnknown));
         };
-        let mut stack_ty = self.stack_var();
+        let tail = self.stack_var();
+        let mut stack_ty = tail;
         let mut params = Vec::with_capacity(param_tys.len());
         let mut stack = Vec::with_capacity(param_tys.len() + pending.captures.len());
         for ty in param_tys {
@@ -832,8 +1227,13 @@ impl Checker {
             stack.push(cap_op);
             stack_ty = self.stack_cons(stack_ty, cap_ty);
         }
+        let mut expected_stack = tail;
+        for ty in &expected_out_tys {
+            expected_stack = self.stack_cons(expected_stack, *ty);
+        }
         let saved_ambient = self.ambient.replace(pending.effect);
         let saved_locals = std::mem::replace(&mut self.locals, pending.locals);
+        let saved_local_vars = std::mem::replace(&mut self.local_vars, pending.local_vars);
         let mut env = pending.env;
         env.push(HashMap::new());
         let mut frame = Frame {
@@ -842,17 +1242,20 @@ impl Checker {
             flexible: false,
             lets: Vec::new(),
             env,
+            diverged: false,
         };
-        self.locals.push(HashMap::new());
-        let lowered = self.lower_terms(&pending.terms, stack_ty, &mut frame);
-        self.locals.pop();
+        let scope_mark = self.enter_local_scope(HashMap::new());
+        let lowered = if let Some(clauses) = &pending.clauses {
+            self.lower_clauses(clauses, pending.span, stack_ty, expected_stack, &mut frame)
+        } else {
+            self.lower_terms(&pending.terms, stack_ty, &mut frame)
+        };
+        let scope_ok =
+            self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), pending.span);
         self.locals = saved_locals;
+        self.local_vars = saved_local_vars;
         self.ambient = saved_ambient;
-        let end_stack = lowered?;
-        let mut expected_stack = self.stack_var();
-        for ty in &expected_out_tys {
-            expected_stack = self.stack_cons(expected_stack, *ty);
-        }
+        let end_stack = lowered.and_then(|s| scope_ok.map(|()| s))?;
         let _ = self.unify_stack(end_stack, expected_stack);
         let result = drain_results_as_tys(self, &mut frame, &expected_out_tys)?;
         let body = Expr {
@@ -878,21 +1281,29 @@ impl Checker {
             Operand::Pending(pending) => {
                 let saved_ambient = self.ambient.replace(pending.effect);
                 let saved_locals = std::mem::replace(&mut self.locals, pending.locals);
+                let saved_local_vars = std::mem::replace(&mut self.local_vars, pending.local_vars);
                 let saved_env = std::mem::replace(&mut frame.env, pending.env);
                 frame.env.push(HashMap::new());
-                self.locals.push(HashMap::new());
+                let scope_mark = self.enter_local_scope(HashMap::new());
                 let mut run_stack = stack_before;
                 for (cap_op, cap_ty) in pending.captures.into_iter().rev() {
                     frame.stack.push(cap_op);
                     run_stack = self.stack_cons(run_stack, cap_ty);
                 }
-                let lowered = self.lower_terms(&pending.terms, run_stack, frame);
-                self.locals.pop();
+                let lowered = if let Some(clauses) = &pending.clauses {
+                    let out_stack = self.stack_var();
+                    self.lower_clauses(clauses, pending.span, run_stack, out_stack, frame)
+                } else {
+                    self.lower_terms(&pending.terms, run_stack, frame)
+                };
+                let scope_ok =
+                    self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), pending.span);
                 frame.env.pop();
                 self.locals = saved_locals;
+                self.local_vars = saved_local_vars;
                 self.ambient = saved_ambient;
                 frame.env = saved_env;
-                lowered
+                lowered.and_then(|s| scope_ok.map(|()| s))
             }
             Operand::Quote(quote) => {
                 let arity = quote.params.len();
@@ -903,7 +1314,13 @@ impl Checker {
                     map.insert(*param, arg);
                 }
                 let body = self.freshen_expr(&quote.body, &mut map);
+                let diverges = body.diverges();
                 frame.lets.extend(body.lets);
+                if diverges {
+                    frame.stack.clear();
+                    frame.diverged = true;
+                    return Ok(self.stack_var());
+                }
                 frame
                     .stack
                     .extend(body.result.into_iter().map(Operand::Local));
@@ -957,49 +1374,6 @@ impl Checker {
     }
 
 
-    /// Quotation header `x y ->` binds the deepest value to `x` and the top to `y`.
-    fn lower_bind(
-        &mut self,
-        span: Span,
-        names: &[String],
-        stack: StackId,
-        frame: &mut Frame,
-    ) -> Result<StackId, Diagnostic> {
-        let slot = self.locals.len() - 1;
-        for name in names {
-            if self.locals[slot].contains_key(name) {
-                return Err(self.error(span, Error::DuplicateDefinition(name.to_string())));
-            }
-        }
-        let mut current = stack;
-        let mut bound = Vec::with_capacity(names.len());
-        for name in names.iter().rev() {
-            let (rest, ty) = self.pop_slot(current, span)?;
-            current = rest;
-            let operand = frame.pop_one(self);
-            let id = frame.force(self, operand)?;
-            self.note_fn(id, ty);
-            if !self.fn_arity.contains_key(&id) {
-                if let Some(arity) = self.bind_arity.get(&(span, name.clone())) {
-                    self.fn_arity.insert(id, *arity);
-                }
-            }
-            let scheme = self.binding_scheme(ty);
-            bound.push((name.clone(), id, scheme));
-        }
-        bound.reverse();
-        {
-            let env = frame.env.last_mut().expect("locals frame");
-            for (name, id, _) in &bound {
-                env.insert(name.clone(), *id);
-            }
-        }
-        for (name, _, scheme) in bound {
-            self.locals[slot].insert(name, scheme);
-        }
-        Ok(current)
-    }
-
     fn lower_word(
         &mut self,
         span: Span,
@@ -1007,10 +1381,80 @@ impl Checker {
         stack: StackId,
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
-        if let Some(id) = frame.find_env(name) {
-            let output = self.instantiate_word(span, name, stack)?.1;
-            frame.stack.push(Operand::Local(id));
-            return Ok(output);
+        if let Some(entry) = frame.find_env(name) {
+            match entry {
+                LocalEntry::MutVar(var_id) => {
+                    let output = self.instantiate_word(span, name, stack)?.1;
+                    let snap = self.fresh_local();
+                    if let Some(ty) = self.local_tys.get(&var_id).copied() {
+                        self.note_fn(snap, ty);
+                    }
+                    if let Some(arity) = self.fn_arity.get(&var_id).copied() {
+                        self.fn_arity.insert(snap, arity);
+                    }
+                    frame.lets.push(Let {
+                        binds: vec![snap],
+                        value: Value::Read(var_id),
+                    });
+                    frame.stack.push(Operand::Local(snap));
+                    self.note_returned(output, frame);
+                    return Ok(output);
+                }
+                LocalEntry::LocalWord {
+                    fun,
+                    arity_in,
+                    arity_out,
+                } => {
+                    let (input, output, constraints) = self.instantiate_use(span, name, stack)?;
+                    let expected_args = self.own_tys(input);
+                    let args = frame.pop_n(self, arity_in);
+                    let args = force_all_as(self, frame, args, &expected_args)?;
+                    let mut call_args = if let Some(dicts) = self.dicts_for_use(&constraints, span)? {
+                        self.materialize_dicts(&dicts, frame)
+                    } else {
+                        Vec::new()
+                    };
+                    call_args.extend(args);
+                    let binds = self.fresh_vec(arity_out);
+                    frame.lets.push(Let {
+                        binds: binds.clone(),
+                        value: Value::Apply {
+                            fun,
+                            args: call_args,
+                        },
+                    });
+                    frame.stack.extend(binds.into_iter().map(Operand::Local));
+                    self.note_returned(output, frame);
+                    return Ok(output);
+                }
+                LocalEntry::LocalCtor {
+                    tag,
+                    fields,
+                    names,
+                    newtype,
+                } => {
+                    let (input, output, _) = self.instantiate_use(span, name, stack)?;
+                    let expected_args = self.own_tys(input);
+                    let args = frame.pop_n(self, fields);
+                    let args = force_all_as(self, frame, args, &expected_args)?;
+                    if newtype {
+                        frame.stack.push(Operand::Local(args[0]));
+                    } else {
+                        let id = self.fresh_local();
+                        frame.lets.push(Let {
+                            binds: vec![id],
+                            value: Value::LocalCtor {
+                                tag,
+                                fields: args,
+                                names,
+                                newtype,
+                            },
+                        });
+                        frame.stack.push(Operand::Local(id));
+                    }
+                    return Ok(output);
+                }
+            }
         }
         let (input, output, constraints) = self.instantiate_use(span, name, stack)?;
         let lowering = builtin::word(name).map(|word| word.lowering);
@@ -1064,6 +1508,17 @@ impl Checker {
                 self.lower_shuffle(frame, take, put);
                 return Ok(output);
             }
+            Some(Lowering::Throw) => {
+                let message = frame.pop_one(self);
+                let message = frame.force(self, message)?;
+                frame.lets.push(Let {
+                    binds: Vec::new(),
+                    value: Value::Throw(message),
+                });
+                frame.stack.clear();
+                frame.diverged = true;
+                return Ok(output);
+            }
             None => {}
         }
         let expected_args = self.own_tys(input);
@@ -1115,9 +1570,13 @@ impl Checker {
         };
         let (input, output, effect, constraints) = self.instantiate_scheme(&scheme, false);
         let own_out = self.own_len(output);
+        let aligned = self.align_refine(input, stack);
+        self.paint_refine_in_funs(input, &aligned);
         self.unify_stack_ltr(stack, input)
             .map_err(|message| self.error(span, message))?;
+        self.carry_refinements(stack, input);
         self.generalize_output_funs(output, own_out, self.pending_arity.len());
+        self.paint_refine(output, &aligned);
         self.join_effect(effect, span)?;
         Ok((input, output, constraints))
     }
@@ -1333,7 +1792,7 @@ pub(super) fn force_all_as(
     Ok(ids)
 }
 
-fn place_is_exported(module: &crate::ast::Module, name: &str) -> bool {
+fn var_is_exported(module: &crate::ast::Module, name: &str) -> bool {
     match &module.exports {
         crate::ast::Exports::List(list) => list.has(name),
         crate::ast::Exports::Closed => true,

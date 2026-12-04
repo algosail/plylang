@@ -236,6 +236,10 @@ pub enum Error {
     NotNewtypeInstance(String),
     /// `# ... ==` forwards through a newtype whose constructor is not visible or exported.
     NewtypeInstancePrivateCtor { head: String, ctor: String },
+    /// A locally declared type appears in the output or outer scope.
+    LocalTypeEscapes(String),
+    /// A polymorphic/constrained word requires a literal quotation `[ ... ]`.
+    PolyWordNeedsQuote(String),
 }
 
 impl Error {
@@ -491,7 +495,7 @@ impl Error {
             PublicNotHere => static_text("PL0128", "@ is the module's name list"),
             BrowserEntry => static_text(
                 "PL0129",
-                "plylang compile needs ply.entry and a main of scheme ( -- Unit ) or a place",
+                "plylang compile needs ply.entry with top-level code",
             ),
             PathLeavesPackage(path) => (
                 "PL0138",
@@ -501,8 +505,8 @@ impl Error {
             PrivateInScheme(name) => ("PL0131", format!("public scheme mentions private {name}")),
             FieldsPrivate(name) => ("PL0132", format!("fields of {name} are private")),
             ImportClosed => static_text("PL0133", "import is already complete"),
-            PlaceNotReady(name) => ("PL0134", format!("place {name} is not ready")),
-            UndefinedPlace(name) => ("PL0135", format!("no place {name}")),
+            PlaceNotReady(name) => ("PL0134", format!("variable {name} is not ready")),
+            UndefinedPlace(name) => ("PL0135", format!("no variable {name}")),
             PatternForm(name) => ("PL0136", format!("pattern {name} needs a field name or ..")),
             PatternCannotTest(ty) => ("PL0137", format!("pattern cannot test {ty}")),
             ExpectedProbeName => static_text("PL0139", "check name must be a string"),
@@ -522,6 +526,11 @@ impl Error {
             NewtypeInstancePrivateCtor { head, ctor } => (
                 "PL0148",
                 format!("newtype instance {head} needs constructor {ctor}"),
+            ),
+            LocalTypeEscapes(name) => ("PL0149", format!("local type {name} escapes its scope")),
+            PolyWordNeedsQuote(name) => (
+                "PL0150",
+                format!("polymorphic word {name} needs a literal quotation"),
             ),
         }
     }
@@ -1058,7 +1067,7 @@ mod tests {
             ),
             (
                 Error::BrowserEntry,
-                "plylang compile needs ply.entry and a main of scheme ( -- Unit ) or a place",
+                "plylang compile needs ply.entry with top-level code",
                 "PL0129",
             ),
             (
@@ -1084,12 +1093,12 @@ mod tests {
             (Error::ImportClosed, "import is already complete", "PL0133"),
             (
                 Error::PlaceNotReady("base".into()),
-                "place base is not ready",
+                "variable base is not ready",
                 "PL0134",
             ),
             (
                 Error::UndefinedPlace("base".into()),
-                "no place base",
+                "no variable base",
                 "PL0135",
             ),
             (
@@ -1155,8 +1164,18 @@ mod tests {
                 "newtype instance Eq UserId needs constructor MkUserId",
                 "PL0148",
             ),
+            (
+                Error::LocalTypeEscapes("Store".into()),
+                "local type Store escapes its scope",
+                "PL0149",
+            ),
+            (
+                Error::PolyWordNeedsQuote("addOne".into()),
+                "polymorphic word addOne needs a literal quotation",
+                "PL0150",
+            ),
         ];
-        assert_eq!(samples.len(), 142);
+        assert_eq!(samples.len(), 144);
         for (error, message, code) in samples {
             assert_eq!(error.code(), code, "{message}");
             assert_eq!(error.message(), message);

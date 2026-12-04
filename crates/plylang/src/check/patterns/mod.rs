@@ -1,6 +1,5 @@
-//! Pattern matching for equation clauses on a word. Patterns line up with the
-//! signature: the leftmost pattern is the deepest of the matched slots, the
-//! rightmost is the top. A name is a local; `_` matches any slot and leaves the value.
+//! Pattern matching for equation clauses. Patterns inspect and narrow stack
+//! slots without mutating the stack: every matched slot stays in place.
 
 mod exhaust;
 mod shape;
@@ -8,29 +7,19 @@ mod shape;
 use std::collections::HashMap;
 
 use crate::anf::ShapeTest;
-use crate::ast::{Clause, Def, Pattern};
+use crate::ast::{Clause, Pattern};
 use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
 
-use super::{Checker, StackId, Subst, TyId, TyNode};
+use super::{Checker, Refinement, StackId, Subst, TyId, TyNode};
 
 pub(in crate::check) struct ClauseInfo {
-    pub binds: Vec<(String, TyId)>,
-    /// Values the pattern puts back, and the constructor a kept value is narrowed to.
-    /// A shape test has no constructor. The types here are the signature's types.
-    /// [`ClauseInfo::subst`] rewrites them for this arm only.
-    pub pushes: Vec<(TyId, Option<String>)>,
+    /// One entry per matched stack slot, bottom to top: the slot type and its
+    /// optional recursive constructor refinement.
+    pub slots: Vec<(TyId, Option<Refinement>)>,
     /// Signature variables this arm learned. Not applied to the live skolems.
     pub subst: HashMap<TyId, TyId>,
-}
-
-/// How `(Name …)` lines up with the constructor's fields.
-pub(in crate::check) enum FieldMatch {
-    /// Zip patterns with fields in declaration order. A nullary `(None)` is this.
-    Positional,
-    /// Each pattern is a bind. The index is that pattern's field.
-    Named(Vec<usize>),
 }
 
 pub(in crate::check) struct PreparedClauses {
@@ -47,40 +36,38 @@ pub(in crate::check) struct CtorShape {
     pub tag: String,
 }
 
-/// One field of a grouped constructor pattern.
-pub(in crate::check) enum SlotPat<'a> {
-    Plain(&'a Pattern),
-    /// A parenthesized type, then a name, `_`, or `..`.
-    Test {
-        ty: &'a Pattern,
-        bind: &'a Pattern,
-    },
-}
-
-/// The type the binder has, and the witness to emit. `test` is absent when the
-/// field is already that type.
-pub(in crate::check) struct TypeWitness {
-    pub ty: TyId,
-    pub test: Option<ShapeTest>,
-}
-
 /// A pattern is a service-class test, or it is some other pattern.
 pub(in crate::check) enum CheckDecision {
     Use(ShapeTest),
     NotCheck,
 }
 
-
 impl Checker {
-    pub(in crate::check) fn check_clauses(
+    pub(in crate::check) fn check_match_clauses(
         &mut self,
-        def: &Def,
+        clauses: &[Clause],
         input: StackId,
         output: StackId,
+        report: Span,
     ) -> Result<StackId, Diagnostic> {
-        let prepared = self.prepare_clauses(&def.clauses, input, def.name_span)?;
-        for (clause, info) in def.clauses.iter().zip(&prepared.infos) {
-            self.check_clause(clause, info, prepared.rest, output)?;
+        let prepared = self.prepare_clauses(clauses, input, report)?;
+        let collect_all = self.recording_sites && !self.recording;
+        let mut first_error: Option<Diagnostic> = None;
+        for (clause, info) in clauses.iter().zip(&prepared.infos) {
+            if let Err(error) = self.check_clause(clause, info, prepared.rest, output) {
+                if collect_all {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    } else {
+                        self.body_errors.push(error);
+                    }
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(output)
     }
@@ -109,23 +96,25 @@ impl Checker {
             })
             .collect();
         let mut arm = self.copy_stack(rest, &subst, &mut memo);
-        for (ty, ctor) in &info.pushes {
+        for (ty, refine) in &info.slots {
             let ty = self.copy_ty(*ty, &subst, &mut memo);
             arm = self.stack_cons(arm, ty);
-            if let Some(ctor) = ctor {
-                self.note_refine(arm, ctor);
+            if let Some(refine) = refine {
+                self.note_refine(arm, refine.clone());
             }
         }
-        let mut frame = HashMap::new();
-        for (name, ty) in &info.binds {
-            let ty = self.copy_ty(*ty, &subst, &mut memo);
-            frame.insert(name.clone(), self.binding_scheme(ty));
-        }
-        self.locals.push(frame);
+        let type_mark = self.enter_local_scope(HashMap::new());
         let checked = self.check_terms(&clause.body, arm);
-        self.locals.pop();
+        let scope_ok =
+            self.leave_local_scope(type_mark, checked.as_ref().ok().copied(), clause.span);
         let checked = match checked {
-            Ok(checked) => checked,
+            Ok(checked) => {
+                if let Err(error) = scope_ok {
+                    self.assumptions = saved;
+                    return Err(error);
+                }
+                checked
+            }
             Err(error) => {
                 self.assumptions = saved;
                 return Err(error);
@@ -159,26 +148,14 @@ impl Checker {
         let (rest, slots) = self.take_top(input, count, clauses[0].span)?;
         let mut infos = Vec::new();
         for clause in clauses {
-            let mut binds = Vec::new();
-            let mut pushes = Vec::new();
+            let mut slot_infos = Vec::with_capacity(slots.len());
             let mut subst = HashMap::new();
             for (pattern, ty) in clause.patterns.iter().zip(&slots) {
-                if matches!(pattern, Pattern::Wild) {
-                    pushes.push((*ty, None));
-                    continue;
-                }
-                self.pattern_effect(
-                    pattern,
-                    *ty,
-                    clause.span,
-                    &mut binds,
-                    &mut pushes,
-                    &mut subst,
-                )?;
+                let refine = self.check_pattern(pattern, *ty, clause.span, &mut subst)?;
+                slot_infos.push((*ty, refine));
             }
             infos.push(ClauseInfo {
-                binds,
-                pushes,
+                slots: slot_infos,
                 subst,
             });
         }
@@ -203,124 +180,76 @@ impl Checker {
         Ok((current, top_first))
     }
 
-    /// The name is not a word, and the slot is already off the stack. The note is
-    /// the type alone: a hidden tail under it prints as nothing.
-    pub(super) fn note_pattern_bind(&mut self, span: Span, ty: TyId) {
-        let tail = self.stack_rigid("");
-        let stack = self.stack_cons(tail, ty);
-        self.sites.push(super::RawSite {
-            span,
-            before: stack,
-            after: None,
-            here: None,
-        });
-    }
-
-    fn pattern_effect(
+    /// Type-check a pattern against `ty`, recording host type narrowings in `subst`
+    /// and returning any recursive constructor refinement learned for this slot.
+    fn check_pattern(
         &mut self,
         pattern: &Pattern,
         ty: TyId,
         span: Span,
-        binds: &mut Vec<(String, TyId)>,
-        pushes: &mut Vec<(TyId, Option<String>)>,
         subst: &mut HashMap<TyId, TyId>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<Option<Refinement>, Diagnostic> {
         match pattern {
-            // A field `_` is not a stack slot. The slot form is restored in `prepare_clauses`.
-            Pattern::Wild => Ok(()),
-            Pattern::Spill => Err(self.error(span, Error::ExpectedPattern)),
-            Pattern::Bind(name_span, name) => {
-                if binds.iter().any(|(bound, _)| bound == name) {
-                    return Err(self.error(span, Error::DuplicateDefinition(name.to_string())));
-                }
-                binds.push((name.clone(), ty));
-                self.note_pattern_bind(*name_span, ty);
-                Ok(())
-            }
+            Pattern::Wild => Ok(None),
             Pattern::Lit(lit) => {
                 let need = self.lit_ty(lit);
                 self.unify_ty(ty, need)
                     .map_err(|message| self.error(span, message))?;
-                Ok(())
+                Ok(None)
             }
             Pattern::Unpack(name) => match self.ctor_shape(name, ty, span) {
-                Ok(shape) => {
-                    pushes.push((ty, Some(shape.tag)));
-                    Ok(())
-                }
+                Ok(shape) => Ok(Some(Refinement {
+                    tag: shape.tag,
+                    fields: vec![None; shape.fields.len()],
+                })),
                 Err(error) => match self.decide_check(pattern, span)? {
-                    CheckDecision::Use(_) => self.effect_host(pattern, ty, span, pushes, subst),
+                    CheckDecision::Use(shape) => {
+                        self.match_host(ty, &shape, span, subst)?;
+                        Ok(None)
+                    }
                     CheckDecision::NotCheck => Err(error),
                 },
             },
-            Pattern::Open(name) => {
-                let shape = self.ctor_shape(name, ty, span)?;
-                for field in shape.fields {
-                    pushes.push((field, None));
-                }
-                Ok(())
-            }
             Pattern::Ctor(name, patterns) => {
                 let shape = match self.ctor_shape(name, ty, span) {
                     Ok(shape) => shape,
                     Err(error) => match self.decide_check(pattern, span)? {
-                        CheckDecision::Use(_) => {
-                            return self.effect_host(pattern, ty, span, pushes, subst);
+                        CheckDecision::Use(shape) => {
+                            self.match_host(ty, &shape, span, subst)?;
+                            return Ok(None);
                         }
                         CheckDecision::NotCheck => return Err(error),
                     },
                 };
-                if let Some(groups) = group_type_tests(patterns, shape.fields.len()) {
-                    if self.type_test_heads(&groups) {
-                        return self.effect_type_tests(&shape, &groups, span, binds, pushes, subst);
+                if patterns.len() != shape.fields.len() {
+                    if patterns.is_empty() {
+                        return Err(self.error(span, Error::PatternForm(name.to_string())));
                     }
+                    return Err(self.error(
+                        span,
+                        Error::PatternArity {
+                            name: name.to_string(),
+                            count: shape.fields.len(),
+                        },
+                    ));
                 }
-                match self.ctor_match(name, &shape, patterns, span)? {
-                    FieldMatch::Positional => {
-                        for (pattern, field) in patterns.iter().zip(&shape.fields) {
-                            self.pattern_effect(pattern, *field, span, binds, pushes, subst)?;
-                        }
-                    }
-                    FieldMatch::Named(indexes) => {
-                        for (pattern, index) in patterns.iter().zip(&indexes) {
-                            self.pattern_effect(
-                                pattern,
-                                shape.fields[*index],
-                                span,
-                                binds,
-                                pushes,
-                                subst,
-                            )?;
-                        }
-                    }
+                let mut field_refs = Vec::with_capacity(shape.fields.len());
+                for (pat, field) in patterns.iter().zip(&shape.fields) {
+                    field_refs.push(self.check_pattern(pat, *field, span, subst)?);
                 }
-                Ok(())
+                Ok(Some(Refinement {
+                    tag: shape.tag,
+                    fields: field_refs,
+                }))
             }
             Pattern::Array(patterns) => {
                 let elem = self.array_elem(ty, span)?;
-                for pattern in patterns {
-                    self.pattern_effect(pattern, elem, span, binds, pushes, subst)?;
+                for pat in patterns {
+                    self.check_pattern(pat, elem, span, subst)?;
                 }
-                Ok(())
+                Ok(None)
             }
         }
-    }
-
-    /// A shape test leaves the value. The signature variables are recorded in `subst`.
-    fn effect_host(
-        &mut self,
-        pattern: &Pattern,
-        ty: TyId,
-        span: Span,
-        pushes: &mut Vec<(TyId, Option<String>)>,
-        subst: &mut HashMap<TyId, TyId>,
-    ) -> Result<(), Diagnostic> {
-        let CheckDecision::Use(shape) = self.decide_check(pattern, span)? else {
-            return Err(self.error(span, Error::ExpectedPattern));
-        };
-        self.match_host(ty, &shape, span, subst)?;
-        pushes.push((ty, None));
-        Ok(())
     }
 
     /// Element type of an array pattern. A flexible slot becomes `(Array _)`.
@@ -348,6 +277,20 @@ impl Checker {
         let ty = self.expose(ty);
         let (data_name, args) = match self.tys[ty.0 as usize].clone() {
             TyNode::Ctor(data_name, args) => (data_name, args),
+            TyNode::Var => {
+                let Some(cw) = self.ctor_words.get(name) else {
+                    return Err(self.error(span, Error::ExpectedDataType(self.show_ty(ty))));
+                };
+                let data_name = cw.type_name.clone();
+                let Some(data) = self.datas.get(&data_name).cloned() else {
+                    return Err(self.error(span, Error::ExpectedDataType(self.show_ty(ty))));
+                };
+                let args: Vec<TyId> = data.params.iter().map(|_| self.ty_var()).collect();
+                let expected = self.ty_ctor(&data_name, args.clone());
+                self.unify_ty(ty, expected)
+                    .map_err(|message| self.error(span, message))?;
+                (data_name, args)
+            }
             _ => {
                 return Err(self.error(span, Error::ExpectedDataType(self.show_ty(ty))));
             }
@@ -380,157 +323,7 @@ impl Checker {
             tag: name,
         })
     }
-
-    /// `(Name)` with fields is an error. A full list of patterns is positional,
-    /// such as `(Person l0 l1)` and `(Sent _ headers _ _ _)`.
-    /// A full list of distinct field names, and any shorter list of names, binds
-    /// those fields. Order does not matter. An unknown name is `no field`.
-    pub(in crate::check) fn ctor_match(
-        &self,
-        name: &str,
-        shape: &CtorShape,
-        patterns: &[Pattern],
-        span: Span,
-    ) -> Result<FieldMatch, Diagnostic> {
-        if patterns.is_empty() {
-            if shape.fields.is_empty() {
-                return Ok(FieldMatch::Positional);
-            }
-            return Err(self.error(span, Error::PatternForm(name.to_string())));
-        }
-        // `..` here was not the binder of a type test. `(Pair (Num) ..)` is this.
-        if patterns
-            .iter()
-            .any(|pattern| matches!(pattern, Pattern::Spill))
-        {
-            return Err(self.error(span, Error::PatternForm(name.to_string())));
-        }
-        let all_binds = patterns
-            .iter()
-            .all(|pattern| matches!(pattern, Pattern::Bind(..)));
-        let all_named = shape.names.iter().all(|field| field.is_some());
-        let by_name = all_binds
-            && all_named
-            && (patterns.len() != shape.fields.len() || binds_name_fields(patterns, &shape.names));
-        if by_name {
-            let mut indexes = Vec::with_capacity(patterns.len());
-            for pattern in patterns {
-                let Pattern::Bind(_, field) = pattern else {
-                    return Err(self.error(span, Error::PatternForm(name.to_string())));
-                };
-                let Some(index) = shape
-                    .names
-                    .iter()
-                    .position(|have| have.as_deref() == Some(field.as_str()))
-                else {
-                    return Err(self.error(
-                        span,
-                        Error::NoSuchField {
-                            type_name: name.to_string(),
-                            name: field.clone(),
-                        },
-                    ));
-                };
-                indexes.push(index);
-            }
-            return Ok(FieldMatch::Named(indexes));
-        }
-        if patterns.len() == shape.fields.len() {
-            return Ok(FieldMatch::Positional);
-        }
-        if all_binds {
-            let count = shape.fields.len();
-            return Err(self.error(
-                span,
-                Error::PatternArity {
-                    name: name.to_string(),
-                    count,
-                },
-            ));
-        }
-        Err(self.error(span, Error::PatternForm(name.to_string())))
-    }
-
 }
-
-/// `(Some (Array Num) items)` is two patterns for one field: a parenthesized
-/// type, then a name, `_`, or `..`. Grouping runs only when the counts differ, so
-/// `(Person (Some name) age)` stays two positional fields.
-pub(in crate::check) fn group_type_tests<'a>(
-    patterns: &'a [Pattern],
-    slots: usize,
-) -> Option<Vec<SlotPat<'a>>> {
-    if patterns.len() == slots {
-        return None;
-    }
-    let grouped = partition_slots(patterns, slots)?;
-    if grouped
-        .iter()
-        .any(|slot| matches!(slot, SlotPat::Test { .. }))
-    {
-        Some(grouped)
-    } else {
-        None
-    }
-}
-
-fn partition_slots<'a>(patterns: &'a [Pattern], slots: usize) -> Option<Vec<SlotPat<'a>>> {
-    if slots == 0 {
-        return if patterns.is_empty() {
-            Some(Vec::new())
-        } else {
-            None
-        };
-    }
-    if patterns.len() < slots {
-        return None;
-    }
-    if patterns.len() > slots {
-        if let Some(head) = type_test_at(patterns) {
-            if let Some(mut rest) = partition_slots(&patterns[2..], slots - 1) {
-                rest.insert(0, head);
-                return Some(rest);
-            }
-        }
-    }
-    let mut rest = partition_slots(&patterns[1..], slots - 1)?;
-    rest.insert(0, SlotPat::Plain(&patterns[0]));
-    Some(rest)
-}
-
-fn type_test_at<'a>(patterns: &'a [Pattern]) -> Option<SlotPat<'a>> {
-    let (head, tail) = patterns.split_first()?;
-    let Pattern::Ctor(_, _) = head else {
-        return None;
-    };
-    let (bind, _) = tail.split_first()?;
-    if matches!(bind, Pattern::Bind(..) | Pattern::Wild | Pattern::Spill) {
-        Some(SlotPat::Test { ty: head, bind })
-    } else {
-        None
-    }
-}
-
-/// Every bind is a different field of this constructor.
-fn binds_name_fields(patterns: &[Pattern], names: &[Option<String>]) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    for pattern in patterns {
-        let Pattern::Bind(_, name) = pattern else {
-            return false;
-        };
-        if !names
-            .iter()
-            .any(|field| field.as_deref() == Some(name.as_str()))
-        {
-            return false;
-        }
-        if !seen.insert(name.as_str()) {
-            return false;
-        }
-    }
-    true
-}
-
 
 pub(in crate::check) fn arm_subst(map: &HashMap<TyId, TyId>) -> Subst {
     Subst {

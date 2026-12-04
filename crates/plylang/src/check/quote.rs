@@ -46,9 +46,10 @@ impl Checker {
         let arity_start = self.pending_arity.len();
         self.enclosing_stacks.push(outer_stack);
         self.enclosing_stacks.push(start);
-        self.locals.push(HashMap::new());
+        let scope_mark = self.enter_local_scope(HashMap::new());
         let checked = self.check_terms(terms, start);
-        self.locals.pop();
+        let scope_ok = self.leave_local_scope(scope_mark, checked.as_ref().ok().copied(), span);
+        let checked = checked.and_then(|end| scope_ok.map(|()| end));
         self.enclosing_stacks.pop();
         self.enclosing_stacks.pop();
         self.ambient = saved_ambient;
@@ -60,7 +61,12 @@ impl Checker {
 
         let should_defer = match &checked {
             Ok(_) => has_unsettled_inner,
-            Err(diag) => diag.code == Error::OccursCheck.code() || saw_skolem,
+            Err(diag) => {
+                diag.code == Error::OccursCheck.code()
+                    || diag.code == Error::UnpackOfSeveralConstructors(String::new()).code()
+                    || diag.code == Error::FieldOfSeveralConstructors(String::new()).code()
+                    || saw_skolem
+            }
         };
 
         if should_defer {
@@ -88,10 +94,129 @@ impl Checker {
                 self.deferred_quotes.push(DeferredQuote {
                     span,
                     terms: terms.to_vec(),
+                    clauses: None,
                     input,
                     output,
                     effect,
                     locals: self.locals.clone(),
+                    local_vars: self.local_vars.clone(),
+                    checked: false,
+                });
+            }
+            return Ok(fun);
+        }
+
+        if !saved_recording {
+            self.trail.truncate(trail_mark);
+        }
+        self.recording = saved_recording;
+        self.saw_quote_skolem_fail = saved_skolem_fail || saw_skolem;
+
+        let end = checked?;
+        let quant = self.free_quote_tails(start, end, outer_stack);
+        let fun = self.ty_fun_quant(quant.clone(), start, end, effect);
+        if self.recording_sites && !quant.is_empty() && self.pending_arity.len() > arity_start {
+            let mut owned = Vec::new();
+            for index in arity_start..self.pending_arity.len() {
+                if self.pending_arity[index].owner.is_none() {
+                    let entry_fun = self.pending_arity[index].fun;
+                    let entry_span = self.pending_arity[index].span;
+                    if self.ty_mentions_any_stack(entry_fun, &quant) {
+                        self.pending_arity[index].owner = Some(fun);
+                        owned.push((entry_fun, entry_span));
+                    }
+                }
+            }
+            if !owned.is_empty() {
+                self.quote_arities.insert(fun, owned);
+            }
+        }
+        Ok(fun)
+    }
+
+    /// Infer a first-class match quotation `[ pat -> body, ... ]`.
+    pub(super) fn check_match_quote(
+        &mut self,
+        span: Span,
+        clauses: &[crate::ast::Clause],
+        outer_stack: StackId,
+    ) -> Result<TyId, Diagnostic> {
+        let trail_mark = self.trail.len();
+        let saved_recording = self.recording;
+        let saved_skolem_fail = self.saw_quote_skolem_fail;
+        let saved_sites_len = self.sites.len();
+        let saved_deferred_len = self.deferred.len();
+        let saved_deferred_fields = self.deferred_fields.clone();
+        let saved_dq_len = self.deferred_quotes.len();
+        let saved_dq_checked: Vec<bool> = self.deferred_quotes.iter().map(|q| q.checked).collect();
+        let saved_pending_arity = self.pending_arity.clone();
+        let saved_bind_tys_len = self.bind_tys.len();
+        let saved_quote_arities = self.quote_arities.clone();
+        let saved_instantiated_quotes = self.instantiated_quotes.clone();
+        let saved_stacks_len = self.stacks.len();
+
+        self.recording = true;
+        self.saw_quote_skolem_fail = false;
+
+        let start = self.stack_var();
+        let output = self.stack_var();
+        let effect = self.effect_var();
+        let saved_ambient = self.ambient.replace(effect);
+        let arity_start = self.pending_arity.len();
+        self.enclosing_stacks.push(outer_stack);
+        self.enclosing_stacks.push(start);
+        let checked = self.check_match_clauses(clauses, start, output, span);
+        self.enclosing_stacks.pop();
+        self.enclosing_stacks.pop();
+        self.ambient = saved_ambient;
+
+        let saw_skolem = self.saw_quote_skolem_fail;
+        let has_unsettled_inner = self.deferred_quotes[saved_dq_len..]
+            .iter()
+            .any(|q| !q.checked);
+
+        let should_defer = match &checked {
+            Ok(_) => has_unsettled_inner,
+            Err(diag) => {
+                diag.code == Error::OccursCheck.code()
+                    || diag.code == Error::UnpackOfSeveralConstructors(String::new()).code()
+                    || diag.code == Error::FieldOfSeveralConstructors(String::new()).code()
+                    || saw_skolem
+            }
+        };
+
+        if should_defer {
+            self.undo(trail_mark);
+            self.recording = saved_recording;
+            self.saw_quote_skolem_fail = saved_skolem_fail;
+            self.sites.truncate(saved_sites_len);
+            self.deferred.truncate(saved_deferred_len);
+            self.deferred_fields = saved_deferred_fields;
+            self.deferred_quotes.truncate(saved_dq_len);
+            for (i, flag) in saved_dq_checked.into_iter().enumerate() {
+                self.deferred_quotes[i].checked = flag;
+            }
+            self.pending_arity = saved_pending_arity;
+            self.bind_tys.truncate(saved_bind_tys_len);
+            self.quote_arities = saved_quote_arities;
+            self.instantiated_quotes = saved_instantiated_quotes;
+            self.refinements
+                .retain(|k, _| (*k as usize) < saved_stacks_len);
+
+            let input = self.stack_var();
+            let output = self.stack_var();
+            let effect = self.effect_var();
+            let fun = self.ty_fun(input, output, effect);
+            if self.recording_sites {
+                self.deferred_quotes.push(DeferredQuote {
+                    span,
+                    terms: Vec::new(),
+                    clauses: Some(clauses.to_vec()),
+                    input,
+                    output,
+                    effect,
+                    locals: self.locals.clone(),
+                    local_vars: self.local_vars.clone(),
                     checked: false,
                 });
             }
@@ -147,17 +272,26 @@ impl Checker {
         let saved_stacks_len = self.stacks.len();
         let saved_ambient = self.ambient.replace(dq.effect);
         let saved_locals = std::mem::replace(&mut self.locals, dq.locals);
+        let saved_local_vars = std::mem::replace(&mut self.local_vars, dq.local_vars);
 
         self.recording = true;
         self.saw_quote_skolem_fail = false;
         self.deferred_quotes[index].checked = true;
-        self.locals.push(HashMap::new());
-        let checked = self.check_terms(&dq.terms, dq.input).and_then(|got| {
-            self.unify_stack(got, dq.output)
-                .map_err(|message| self.error(dq.span, message))
-        });
-        self.locals.pop();
+        let checked = if let Some(clauses) = &dq.clauses {
+            self.check_match_clauses(clauses, dq.input, dq.output, dq.span)
+                .map(|_| ())
+        } else {
+            let scope_mark = self.enter_local_scope(HashMap::new());
+            let inner = self.check_terms(&dq.terms, dq.input);
+            let scope_ok = self.leave_local_scope(scope_mark, inner.as_ref().ok().copied(), dq.span);
+            inner.and_then(|got| {
+                scope_ok?;
+                self.unify_stack(got, dq.output)
+                    .map_err(|message| self.error(dq.span, message))
+            })
+        };
         self.locals = saved_locals;
+        self.local_vars = saved_local_vars;
         self.ambient = saved_ambient;
 
         let saw_skolem = self.saw_quote_skolem_fail;
@@ -168,7 +302,11 @@ impl Checker {
         let should_rollback = match &checked {
             Ok(()) => allow_redefer && has_unsettled_inner,
             Err(diag) => {
-                allow_redefer && (diag.code == Error::OccursCheck.code() || saw_skolem)
+                allow_redefer
+                    && (diag.code == Error::OccursCheck.code()
+                        || diag.code == Error::UnpackOfSeveralConstructors(String::new()).code()
+                        || diag.code == Error::FieldOfSeveralConstructors(String::new()).code()
+                        || saw_skolem)
             }
         };
 
@@ -249,6 +387,23 @@ impl Checker {
         let saved_dq_len = self.deferred_quotes.len();
         self.recording_sites = false;
         let result = self.check_quote(span, terms, outer_stack);
+        self.deferred.truncate(saved_deferred_len);
+        self.deferred_quotes.truncate(saved_dq_len);
+        self.recording_sites = saved_sites;
+        result
+    }
+
+    pub(super) fn infer_match_quote_ty(
+        &mut self,
+        span: Span,
+        clauses: &[crate::ast::Clause],
+        outer_stack: StackId,
+    ) -> Result<TyId, Diagnostic> {
+        let saved_sites = self.recording_sites;
+        let saved_deferred_len = self.deferred.len();
+        let saved_dq_len = self.deferred_quotes.len();
+        self.recording_sites = false;
+        let result = self.check_match_quote(span, clauses, outer_stack);
         self.deferred.truncate(saved_deferred_len);
         self.deferred_quotes.truncate(saved_dq_len);
         self.recording_sites = saved_sites;
@@ -622,7 +777,8 @@ impl Checker {
         stack: StackId,
     ) -> Result<StackId, Diagnostic> {
         let narrowed = self.refinement_of(stack);
-        let (data_name, data, ctor) = self.resolve_unpack(span, name, narrowed.as_deref())?;
+        let (data_name, data, ctor) =
+            self.resolve_unpack(span, name, narrowed.as_ref().map(|r| r.tag.as_str()))?;
         let (rest, base_ty) = self.pop_slot(stack, span)?;
         let args: Vec<TyId> = data.params.iter().map(|_| self.ty_var()).collect();
         let expected_ty = self.ty_ctor(&data_name, args.clone());
@@ -633,8 +789,15 @@ impl Checker {
         self.settle_ready_fields()?;
         let fields = self.instantiate_fields(&data.params, &args, &ctor.fields);
         let mut output = rest;
-        for field_ty in fields {
+        for (index, field_ty) in fields.into_iter().enumerate() {
             output = self.stack_cons(output, field_ty);
+            if let Some(child_ref) = narrowed
+                .as_ref()
+                .and_then(|r| r.fields.get(index))
+                .and_then(|opt| opt.as_ref())
+            {
+                self.note_refine(output, child_ref.clone());
+            }
         }
         let effect = match self.ambient {
             Some(effect) => effect,
@@ -688,23 +851,44 @@ impl Checker {
         let ctor = self.refinement_of(stack);
         let (rest, base_ty) = self.pop_slot(stack, span)?;
         let exposed = self.expose(base_ty);
-        let field_ty = if matches!(self.tys[exposed.0 as usize], TyNode::Var | TyNode::Template) {
-            let field_ty = self.ty_var();
-            self.deferred_fields.push(DeferredField {
-                span,
-                base: base_ty,
-                name: name.to_string(),
-                field: field_ty,
-                ctor,
-            });
-            field_ty
-        } else {
-            let Some(field_ty) = self.product_field(base_ty, name, span, ctor.as_deref())? else {
-                return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
+        let (field_ty, field_ref, defer_idx) =
+            if matches!(self.tys[exposed.0 as usize], TyNode::Var | TyNode::Template) {
+                let field_ty = self.ty_var();
+                let idx = self.deferred_fields.len();
+                self.deferred_fields.push(DeferredField {
+                    span,
+                    stack,
+                    output: None,
+                    base: base_ty,
+                    name: name.to_string(),
+                    field: field_ty,
+                    ctor,
+                });
+                (field_ty, None, Some(idx))
+            } else {
+                let Some((field_ty, field_idx)) = self.product_field(
+                    base_ty,
+                    name,
+                    span,
+                    ctor.as_ref().map(|r| r.tag.as_str()),
+                )?
+                else {
+                    return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
+                };
+                let child_ref = field_idx.and_then(|idx| {
+                    ctor.as_ref()
+                        .and_then(|r| r.fields.get(idx))
+                        .and_then(|opt| opt.clone())
+                });
+                (field_ty, child_ref, None)
             };
-            field_ty
-        };
         let output = self.stack_cons(rest, field_ty);
+        if let Some(idx) = defer_idx {
+            self.deferred_fields[idx].output = Some(output);
+        }
+        if let Some(child_ref) = field_ref {
+            self.note_refine(output, child_ref);
+        }
         let effect = match self.ambient {
             Some(effect) => effect,
             None => self.effect_var(),
@@ -726,11 +910,12 @@ impl Checker {
                     rest.push(item);
                     continue;
                 }
-                let Some(field_ty) = self.product_field(
+                let narrowed = item.ctor.clone().or_else(|| self.refinement_of(item.stack));
+                let Some((field_ty, field_idx)) = self.product_field(
                     item.base,
                     &item.name,
                     item.span,
-                    item.ctor.as_deref(),
+                    narrowed.as_ref().map(|r| r.tag.as_str()),
                 )?
                 else {
                     return Err(self.error(
@@ -740,6 +925,15 @@ impl Checker {
                 };
                 self.unify_ty(item.field, field_ty)
                     .map_err(|message| self.error(item.span, message))?;
+                if let (Some(out), Some(idx)) = (item.output, field_idx) {
+                    if let Some(child_ref) = narrowed
+                        .as_ref()
+                        .and_then(|r| r.fields.get(idx))
+                        .and_then(|opt| opt.as_ref())
+                    {
+                        self.note_refine(out, child_ref.clone());
+                    }
+                }
                 progressed = true;
             }
             self.deferred_fields = rest;
@@ -770,7 +964,7 @@ impl Checker {
         name: &str,
         span: Span,
         ctor: Option<&str>,
-    ) -> Result<Option<TyId>, Diagnostic> {
+    ) -> Result<Option<(TyId, Option<usize>)>, Diagnostic> {
         let ty = self.expose(ty);
         let TyNode::Ctor(data_name, args) = self.tys[ty.0 as usize].clone() else {
             return Ok(None);
@@ -800,7 +994,7 @@ impl Checker {
                     ));
                 };
                 let fields = self.instantiate_fields(&data.params, &args, &ctor.fields);
-                return Ok(Some(fields[index]));
+                return Ok(Some((fields[index], Some(index))));
             }
         }
         if data.ctors.len() == 1 {
@@ -822,7 +1016,7 @@ impl Checker {
                 ));
             };
             let fields = self.instantiate_fields(&data.params, &args, &ctor.fields);
-            return Ok(Some(fields[index]));
+            return Ok(Some((fields[index], Some(index))));
         }
         if data.ctors.is_empty() {
             return Err(self.error(span, Error::FieldOfSeveralConstructors(name.to_string())));
@@ -851,33 +1045,47 @@ impl Checker {
                 shared = Some(field);
             }
         }
-        Ok(shared)
+        Ok(shared.map(|ty| (ty, None)))
     }
 
     /// `>>name` replaces one field. The value is above the base. The result is a new value.
     pub(super) fn set_field(&mut self, span: Span, name: &str, stack: StackId) -> Result<StackId, Diagnostic> {
+        let value_ref = self.refinement_of(stack);
         let (under, value_ty) = self.pop_slot(stack, span)?;
-        let ctor = self.refinement_of(under);
+        let mut ctor = self.refinement_of(under);
         let (rest, base_ty) = self.pop_slot(under, span)?;
         let exposed = self.expose(base_ty);
         if matches!(self.tys[exposed.0 as usize], TyNode::Var | TyNode::Template) {
             self.deferred_fields.push(DeferredField {
                 span,
+                stack: under,
+                output: None,
                 base: base_ty,
                 name: name.to_string(),
                 field: value_ty,
                 ctor: ctor.clone(),
             });
         } else {
-            let Some(field_ty) = self.product_field(base_ty, name, span, ctor.as_deref())? else {
+            let Some((field_ty, field_idx)) = self.product_field(
+                base_ty,
+                name,
+                span,
+                ctor.as_ref().map(|r| r.tag.as_str()),
+            )?
+            else {
                 return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
             };
             self.unify_ty(value_ty, field_ty)
                 .map_err(|message| self.error(span, message))?;
+            if let (Some(ref mut r), Some(idx)) = (&mut ctor, field_idx) {
+                if idx < r.fields.len() {
+                    r.fields[idx] = value_ref;
+                }
+            }
         }
         let output = self.stack_cons(rest, base_ty);
         if let Some(ctor) = ctor {
-            self.note_refine(output, &ctor);
+            self.note_refine(output, ctor);
         }
         let effect = match self.ambient {
             Some(effect) => effect,

@@ -7,62 +7,31 @@ pub(super) struct Walk {
     pub(super) path: String,
     pub(super) seen: Vec<String>,
     pub(super) closed: bool,
-    /// The next identifier is a local spelling, not a name from the provider.
-    pub(super) rename: bool,
     pub(super) vars: Vec<String>,
     pub(super) params: Vec<String>,
-    pub(super) binders: bool,
-    pub(super) depth: i32,
-    pub(super) saw_foreign: bool,
     /// Class names already written on this instance, including `Alias:Name`.
     pub(super) classes: Vec<String>,
     /// Method names already bound on this instance.
     pub(super) bound: Vec<String>,
-    /// The method name before `=`.
-    method: Option<String>,
-    /// The alias of a glued `Alias:name` that has not taken its name yet.
-    qualifier: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Place {
     Top,
-    Vis,
-    Import,
-    ImportString,
     ImportList,
-    DefName,
-    DefParen,
     Signature,
     Body,
-    /// After `?`, before `<`.
-    ProbeHead,
-    /// Inside the picture, including a nested array.
-    ProbePicture,
-    /// After `>`, before the program quotation.
-    ProbeBetween,
-    /// Inside the program, including a nested quotation.
-    ProbeProgram,
-    DataName,
-    DataParams,
     DataCtor,
     DataFields,
-    DataGap,
-    /// After `#`, on a class name. A comma returns here for the next class.
     InstanceClass,
-    /// Types of the instance head, on the same line as the last class.
     InstanceHead,
-    /// An indented `method = word` line, on the method name.
     InstanceBody,
-    /// After the method name, before `=`.
-    InstanceEq,
-    /// After `=`, on the implementation word.
     InstanceWord,
-    /// After `@`, on a name this module publishes. A column-0 declaration ends it.
     Export,
+    ProbePicture,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NameSpace {
     Type,
     Value,
@@ -71,39 +40,113 @@ pub(crate) enum NameSpace {
     Class,
 }
 
-/// The place of the tokens before `index`. A type name and a constructor can share a name.
-pub(crate) fn name_space_at(tokens: &[Token], index: usize) -> NameSpace {
-    match walk(&prefix(tokens, index)).state {
-        Place::Signature
-        | Place::DataFields
-        | Place::DataName
-        | Place::DataParams
-        | Place::InstanceHead => NameSpace::Type,
-        Place::InstanceClass => NameSpace::Class,
-        Place::Body
-        | Place::DefName
-        | Place::DataCtor
-        | Place::Vis
-        | Place::DefParen
-        | Place::ProbePicture
-        | Place::ProbeProgram
-        | Place::InstanceBody
-        | Place::InstanceEq
-        | Place::InstanceWord => NameSpace::Value,
-        Place::Top
-        | Place::Import
-        | Place::ImportString
-        | Place::ImportList
-        | Place::DataGap
-        | Place::ProbeHead
-        | Place::ProbeBetween
-        | Place::Export => NameSpace::Either,
+/// The cursor is on the string of `"Path" ... ~`.
+pub(crate) fn is_import_path(tokens: &[Token], index: usize) -> bool {
+    if !matches!(tokens.get(index).map(|t| &t.kind), Some(TokenKind::String(_))) {
+        return false;
+    }
+    match tokens.get(index + 1).map(|t| &t.kind) {
+        Some(TokenKind::Import) => true,
+        Some(TokenKind::Sym(_)) => matches!(
+            tokens.get(index + 2).map(|t| &t.kind),
+            Some(TokenKind::Import)
+        ),
+        Some(TokenKind::LParen) => skip_balanced(tokens, index + 1, &TokenKind::LParen, &TokenKind::RParen)
+            .is_some_and(|after| matches!(tokens.get(after).map(|t| &t.kind), Some(TokenKind::Import))),
+        _ => false,
     }
 }
 
-/// The cursor is on the string of `~ "..."`.
-pub(crate) fn is_import_path(tokens: &[Token], index: usize) -> bool {
-    walk(&prefix(tokens, index)).state == Place::Import
+/// The namespace of the token at `index` in a Ply v2 token stream.
+pub(crate) fn name_space_at(tokens: &[Token], index: usize) -> NameSpace {
+    let tok = match tokens.get(index) {
+        Some(tok) => tok,
+        None => return NameSpace::Either,
+    };
+    // `.Name` symbol directly:
+    if let TokenKind::Sym(name) = &tok.kind {
+        // Inside an instance method block `[ .method word ] #`:
+        if is_inside_instance_methods(tokens, index) {
+            return NameSpace::Value;
+        }
+        // `.Upper ( ... ) ; / == / - / * / &`:
+        if is_upper(name) {
+            if matches!(tokens.get(index + 1).map(|t| &t.kind), Some(TokenKind::LParen)) {
+                return NameSpace::Type;
+            }
+            return NameSpace::Either;
+        }
+        return NameSpace::Value;
+    }
+
+    // Find the innermost enclosing `(` ... `)` or `[` ... `]` containing `index`.
+    let before = prefix(tokens, index);
+    let walked = walk_full(tokens, index);
+    match walked.state {
+        Place::Signature | Place::DataFields | Place::InstanceHead => NameSpace::Type,
+        Place::InstanceClass => NameSpace::Class,
+        Place::Body
+        | Place::DataCtor
+        | Place::InstanceBody
+        | Place::InstanceWord
+        | Place::ProbePicture => NameSpace::Value,
+        Place::ImportList | Place::Export | Place::Top => {
+            let _ = before;
+            NameSpace::Either
+        }
+    }
+}
+
+fn is_inside_instance_methods(tokens: &[Token], index: usize) -> bool {
+    let mut depth = 0i32;
+    let mut i = index;
+    while i > 0 {
+        i -= 1;
+        match tokens[i].kind {
+            TokenKind::RBrack => depth += 1,
+            TokenKind::LBrack => {
+                if depth == 0 {
+                    // Check if `[` is directly after `)` of an instance head and closed by `] #`.
+                    if i > 0 && matches!(tokens[i - 1].kind, TokenKind::RParen) {
+                        if let Some(after) =
+                            skip_balanced(tokens, i, &TokenKind::LBrack, &TokenKind::RBrack)
+                        {
+                            return matches!(
+                                tokens.get(after).map(|t| &t.kind),
+                                Some(TokenKind::Instance)
+                            );
+                        }
+                    }
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn skip_balanced(
+    tokens: &[Token],
+    start: usize,
+    open: &TokenKind,
+    close: &TokenKind,
+) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < tokens.len() {
+        if &tokens[i].kind == open {
+            depth += 1;
+        } else if &tokens[i].kind == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn prefix(tokens: &[Token], index: usize) -> Vec<&Token> {
@@ -114,417 +157,424 @@ fn prefix(tokens: &[Token], index: usize) -> Vec<&Token> {
 }
 
 pub(super) fn walk(tokens: &[&Token]) -> Walk {
+    let owned: Vec<Token> = tokens.iter().map(|t| (*t).clone()).collect();
+    walk_full(&owned, owned.len())
+}
+
+pub(super) fn walk_full(tokens: &[Token], cursor_idx: usize) -> Walk {
     let mut walked = Walk {
         state: Place::Top,
         path: String::new(),
         seen: Vec::new(),
         closed: false,
-        rename: false,
         vars: Vec::new(),
         params: Vec::new(),
-        binders: true,
-        depth: 0,
-        saw_foreign: false,
         classes: Vec::new(),
         bound: Vec::new(),
-        method: None,
-        qualifier: None,
     };
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        let next = tokens.get(index + 1);
-        // A word body already completes. Leave it, so a place after the check
-        // keeps the body state it had. Anywhere else, `< >` and `[ ]` are words.
-        if is_probe_start(token) && walked.state != Place::Body {
-            walked.state = Place::ProbeHead;
-            walked.depth = 0;
-            walked.saw_foreign = false;
-            walked.rename = false;
-            index += 1;
-            continue;
+
+    // Find the innermost open delimiter before `cursor_idx`: `(`, `[`, or `<`.
+    let mut paren_stack: Vec<usize> = Vec::new();
+    let mut brack_stack: Vec<usize> = Vec::new();
+    let mut angle_stack: Vec<usize> = Vec::new();
+    for (i, tok) in tokens.iter().enumerate().take(cursor_idx) {
+        match tok.kind {
+            TokenKind::LParen => paren_stack.push(i),
+            TokenKind::RParen => {
+                paren_stack.pop();
+            }
+            TokenKind::LBrack => brack_stack.push(i),
+            TokenKind::RBrack => {
+                brack_stack.pop();
+            }
+            TokenKind::LAngle => angle_stack.push(i),
+            TokenKind::RAngle => {
+                angle_stack.pop();
+            }
+            _ => {}
         }
-        if resets(walked.state, token) {
-            walked.state = Place::Top;
-            walked.depth = 0;
-            walked.saw_foreign = false;
-            walked.rename = false;
-            walked.classes.clear();
-            walked.bound.clear();
-            walked.method = None;
-            walked.qualifier = None;
+    }
+
+    let last_paren = paren_stack.last().copied();
+    let last_brack = brack_stack.last().copied();
+    let last_angle = angle_stack.last().copied();
+
+    // Innermost delimiter wins.
+    let innermost = [
+        last_paren.map(|p| (p, '(')),
+        last_brack.map(|p| (p, '[')),
+        last_angle.map(|p| (p, '<')),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|(pos, _)| *pos);
+
+    match innermost {
+        Some((open, '<')) => {
+            walked.state = Place::ProbePicture;
+            let _ = open;
+            return walked;
         }
-        step(&mut walked, token, next);
-        index += 1;
-    }
-    walked
-}
+        Some((open, '[')) => {
+            // Check if this `[` is an instance method block: `( ... ) [ ... ] #`
+            // (and not a nested `[ ... ]` inside an inline method body).
+            if open > 0 && matches!(tokens[open - 1].kind, TokenKind::RParen) {
+                if let Some(head_open) = find_matching_open(tokens, open - 1, &TokenKind::LParen, &TokenKind::RParen) {
+                    let is_inst_head = head_open == 0
+                        || !matches!(
+                            tokens[head_open - 1].kind,
+                            TokenKind::Sym(_) | TokenKind::String(_)
+                        );
+                    if is_inst_head {
+                        let classes = extract_instance_classes(&tokens[head_open + 1..open - 1]);
+                        if !classes.is_empty() {
+                            walked.classes = classes;
+                            classify_instance_body(&tokens[open + 1..cursor_idx], &mut walked);
+                            return walked;
+                        }
+                    }
+                }
+            }
+            walked.state = Place::Body;
+            return walked;
+        }
+        Some((_open, '(')) => {
+            // Find the outermost `(` of the current declaration if nested (e.g. `(Maybe a)` inside a signature).
+            let outer_paren = paren_stack[0];
+            let prev = outer_paren.checked_sub(1).and_then(|p| tokens.get(p));
+            let after_outer = skip_balanced(tokens, outer_paren, &TokenKind::LParen, &TokenKind::RParen);
+            let after_kind = after_outer.and_then(|pos| tokens.get(pos)).map(|t| &t.kind);
 
-fn followed_by_colon(next: Option<&&Token>) -> bool {
-    next.is_some_and(|token| matches!(token.kind, TokenKind::Colon))
-}
-
-fn resets(state: Place, token: &Token) -> bool {
-    let declaration = is_item(token);
-    if !declaration {
-        return false;
-    }
-    matches!(
-        state,
-        Place::Body
-            | Place::Signature
-            | Place::ImportList
-            | Place::ImportString
-            | Place::DataName
-            | Place::DataParams
-            | Place::DataCtor
-            | Place::DataFields
-            | Place::DataGap
-            | Place::ProbeHead
-            | Place::ProbePicture
-            | Place::ProbeBetween
-            | Place::ProbeProgram
-            | Place::InstanceClass
-            | Place::InstanceHead
-            | Place::InstanceBody
-            | Place::InstanceEq
-            | Place::InstanceWord
-            | Place::Export
-    )
-}
-
-fn is_probe_start(token: &Token) -> bool {
-    token.col == 0 && token.line_start && matches!(token.kind, TokenKind::Probe)
-}
-
-fn step(walked: &mut Walk, token: &Token, next: Option<&&Token>) {
-    match walked.state {
-        Place::Top => match &token.kind {
-            TokenKind::Import => {
-                walked.path.clear();
-                walked.seen.clear();
-                walked.closed = false;
-                walked.rename = false;
-                walked.state = Place::Import;
-            }
-            TokenKind::Instance => {
-                walked.classes.clear();
-                walked.bound.clear();
-                walked.method = None;
-                walked.qualifier = None;
-                walked.vars.clear();
-                walked.depth = 0;
-                walked.state = Place::InstanceClass;
-            }
-            TokenKind::Colon => {
-                walked.saw_foreign = false;
-                walked.state = Place::DefName;
-            }
-            TokenKind::Data => walked.state = Place::DataName,
-            TokenKind::Export => {
-                walked.seen.clear();
-                walked.state = Place::Export;
-            }
-            _ => {}
-        },
-        Place::Export => match &token.kind {
-            TokenKind::Ident(name) => walked.seen.push(name.clone()),
-            TokenKind::Comma | TokenKind::Newline => {}
-            TokenKind::Eq if token.col == 0 && token.line_start => {
-                walked.seen.clear();
-                walked.state = Place::Top;
-            }
-            TokenKind::Doc(_) => {
-                walked.seen.clear();
-                walked.state = Place::Top;
-            }
-            _ => {}
-        },
-        Place::Vis => match &token.kind {
-            TokenKind::Ident(_) => walked.state = Place::DefParen,
-            TokenKind::Foreign => walked.saw_foreign = true,
-            TokenKind::Newline => {
-                walked.saw_foreign = false;
-                walked.state = Place::Top;
-            }
-            _ => {}
-        },
-        Place::Import => match &token.kind {
-            TokenKind::String(path) => {
+            // 1. `"Path" ( ... ) ~` -> import list
+            if let Some(Token {
+                kind: TokenKind::String(path),
+                ..
+            }) = prev
+            {
                 walked.path = path.clone();
-                walked.state = Place::ImportString;
-            }
-            TokenKind::Newline => walked.state = Place::Top,
-            _ => {}
-        },
-        Place::ImportString => match &token.kind {
-            TokenKind::Ident(name) => {
-                walked.seen.clear();
-                walked.closed = false;
-                walked.seen.push(name.clone());
                 walked.state = Place::ImportList;
+                let mut rename = false;
+                for tok in &tokens[outer_paren + 1..cursor_idx] {
+                    match &tok.kind {
+                        TokenKind::Ident(name) => {
+                            if !rename {
+                                walked.seen.push(name.clone());
+                            }
+                            rename = false;
+                        }
+                        TokenKind::Sym(_) => rename = false,
+                        TokenKind::Comma => rename = false,
+                        _ => {}
+                    }
+                }
+                return walked;
             }
-            TokenKind::Colon => {
-                walked.seen.clear();
-                walked.closed = true;
-                walked.rename = true;
-                walked.state = Place::ImportList;
+
+            // 2. `( ... ) @` -> export list
+            if matches!(after_kind, Some(TokenKind::Export)) {
+                walked.state = Place::Export;
+                for tok in &tokens[outer_paren + 1..cursor_idx] {
+                    if let TokenKind::Ident(name) = &tok.kind {
+                        walked.seen.push(name.clone());
+                    }
+                }
+                return walked;
             }
-            TokenKind::LParen | TokenKind::Newline => {}
-            _ => {}
-        },
-        Place::ImportList => match &token.kind {
-            TokenKind::RParen => walked.state = Place::Top,
-            TokenKind::Ident(name) => {
-                if walked.rename {
-                    walked.rename = false;
+
+            // 3. `.Sym ( ... )` -> data / newtype / synonym / class / word / var
+            if let Some(Token {
+                kind: TokenKind::Sym(sym_name),
+                ..
+            }) = prev
+            {
+                if is_upper(sym_name) {
+                    // Check if we're inside a class method signature `.method ( ... )`
+                    if paren_stack.len() >= 2 {
+                        let inner_open = *paren_stack.last().unwrap();
+                        if inner_open > 0 && matches!(tokens[inner_open - 1].kind, TokenKind::Sym(_)) {
+                            walked.state = Place::Signature;
+                            collect_type_vars(&tokens[outer_paren + 1..cursor_idx], &mut walked.vars);
+                            return walked;
+                        }
+                    }
+                    // Data/newtype/synonym/class body:
+                    let inner = &tokens[outer_paren + 1..cursor_idx];
+                    collect_quant_params(inner, &mut walked.params);
+                    // Determine if we're at a constructor name or field type in a data decl:
+                    if matches!(after_kind, Some(TokenKind::Type | TokenKind::Class | TokenKind::Star)) {
+                        walked.state = Place::Signature;
+                        walked.vars = walked.params.clone();
+                        return walked;
+                    }
+                    // Inside `.Maybe ( a. Nothing | Just a ) ;`:
+                    // Check if we are right after `(`, `a.`, or `|` at depth 0 inside outer_paren.
+                    if is_at_ctor_position(tokens, outer_paren, cursor_idx) {
+                        walked.state = Place::DataCtor;
+                    } else {
+                        walked.state = Place::DataFields;
+                    }
+                    return walked;
                 } else {
+                    // `.word ( ... )` -> word signature or var type
+                    walked.state = Place::Signature;
+                    collect_type_vars(&tokens[outer_paren + 1..cursor_idx], &mut walked.vars);
+                    return walked;
+                }
+            }
+
+            // 4. Bare `( ... )`: could be instance head `( Eq Int ) [ ... ] #` or unfinished export list.
+            let is_instance = matches!(
+                after_kind,
+                Some(TokenKind::Instance | TokenKind::LBrack | TokenKind::EqEq)
+            );
+            if is_instance || has_instance_hint(&tokens[outer_paren + 1..cursor_idx]) {
+                classify_instance_head(&tokens[outer_paren + 1..cursor_idx], &mut walked);
+                return walked;
+            }
+            // Fallback: inside an unclosed `(` at top level (e.g. typing `( a, ` before `@`)
+            walked.state = Place::Export;
+            for tok in &tokens[outer_paren + 1..cursor_idx] {
+                if let TokenKind::Ident(name) = &tok.kind {
                     walked.seen.push(name.clone());
                 }
             }
-            TokenKind::Colon => walked.rename = true,
-            TokenKind::Comma => walked.rename = false,
-            _ => {}
-        },
-        Place::DefName => match &token.kind {
-            TokenKind::Ident(_) => walked.state = Place::DefParen,
-            TokenKind::Foreign => {
-                walked.saw_foreign = true;
-                walked.state = Place::Vis;
-            }
-            TokenKind::Newline => {
-                walked.saw_foreign = false;
-                walked.state = Place::Top;
-            }
-            _ => {}
-        },
-        Place::DefParen => match &token.kind {
-            TokenKind::LParen => {
-                walked.vars.clear();
-                walked.binders = true;
-                walked.depth = 0;
-                walked.state = Place::Signature;
-            }
-            TokenKind::Newline => walked.state = Place::Top,
-            _ => {}
-        },
-        Place::Signature => match &token.kind {
-            TokenKind::LParen => {
-                walked.depth += 1;
-                walked.binders = false;
-            }
-            TokenKind::RParen if walked.depth == 0 => walked.state = Place::Body,
-            TokenKind::RParen => {
-                walked.depth = walked.depth.saturating_sub(1);
-            }
-            TokenKind::Dot | TokenKind::StackArrow if walked.depth == 0 => walked.binders = false,
-            TokenKind::Ident(name) if is_lower(name) => {
-                let field = followed_by_colon(next);
-                if !field && !walked.vars.iter().any(|var| var == name) {
-                    walked.vars.push(name.clone());
-                }
-                if !(walked.binders && walked.depth == 0 && !field) {
-                    walked.binders = false;
-                }
-            }
-            TokenKind::Ident(_) => walked.binders = false,
-            _ => {}
-        },
-        Place::Body => {}
-        Place::ProbeHead => {
-            if matches!(token.kind, TokenKind::LAngle) {
-                walked.depth = 1;
-                walked.state = Place::ProbePicture;
+            return walked;
+        }
+        _ => {}
+    }
+
+    // At top level (outside any delimiter):
+    // Check if cursor is right on a string before `~` or inside a string at top level.
+    if let Some(prev) = cursor_idx.checked_sub(1).and_then(|i| tokens.get(i)) {
+        if matches!(prev.kind, TokenKind::String(_)) {
+            if let TokenKind::String(path) = &prev.kind {
+                walked.path = path.clone();
             }
         }
-        Place::ProbePicture => match &token.kind {
-            TokenKind::LParen | TokenKind::LBrack | TokenKind::LAngle => {
-                walked.depth += 1;
-            }
-            TokenKind::RParen | TokenKind::RBrack => {
-                walked.depth = walked.depth.saturating_sub(1);
-            }
-            TokenKind::RAngle => {
-                walked.depth = walked.depth.saturating_sub(1);
-                if walked.depth == 0 {
-                    walked.state = Place::ProbeBetween;
-                }
-            }
-            _ => {}
-        },
-        Place::ProbeBetween => {
-            if matches!(token.kind, TokenKind::LBrack) {
-                walked.depth = 1;
-                walked.state = Place::ProbeProgram;
+    }
+    walked.state = Place::Top;
+    walked
+}
+
+fn find_matching_open(
+    tokens: &[Token],
+    close: usize,
+    open_kind: &TokenKind,
+    close_kind: &TokenKind,
+) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = close + 1;
+    while i > 0 {
+        i -= 1;
+        if &tokens[i].kind == close_kind {
+            depth += 1;
+        } else if &tokens[i].kind == open_kind {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
         }
-        Place::ProbeProgram => match &token.kind {
-            TokenKind::LParen | TokenKind::LBrack | TokenKind::LAngle => {
-                walked.depth += 1;
-            }
-            TokenKind::RParen | TokenKind::RAngle => {
-                walked.depth = walked.depth.saturating_sub(1);
-            }
-            TokenKind::RBrack => {
-                walked.depth = walked.depth.saturating_sub(1);
-                if walked.depth == 0 {
-                    walked.state = Place::Top;
+    }
+    None
+}
+
+fn collect_quant_params(tokens: &[Token], out: &mut Vec<String>) {
+    let mut i = 0;
+    let mut candidate = Vec::new();
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokenKind::Ident(name) if is_lower(name) => candidate.push(name.clone()),
+            TokenKind::Dot => {
+                for name in candidate {
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
                 }
+                return;
             }
-            _ => {}
-        },
-        Place::DataName => match &token.kind {
-            TokenKind::Ident(_) => walked.state = Place::DataParams,
-            TokenKind::Newline => walked.state = Place::Top,
-            _ => {}
-        },
-        Place::DataParams => match &token.kind {
-            TokenKind::Ident(name) if is_lower(name) && !token.line_start => {
-                if !walked.params.iter().any(|param| param == name) {
-                    walked.params.push(name.clone());
-                }
-            }
-            TokenKind::Eq | TokenKind::EqEq => walked.state = Place::DataCtor,
-            _ => {}
-        },
-        Place::DataCtor => match &token.kind {
-            TokenKind::Ident(name) if is_upper(name) => {
-                walked.depth = 0;
-                walked.state = Place::DataFields;
-            }
-            TokenKind::Newline => walked.state = Place::DataGap,
-            _ => {}
-        },
-        Place::DataFields => match &token.kind {
-            TokenKind::LParen => walked.depth += 1,
-            TokenKind::RParen => {
-                walked.depth = walked.depth.saturating_sub(1);
-            }
-            TokenKind::Pipe if walked.depth == 0 => walked.state = Place::DataCtor,
-            TokenKind::Newline if walked.depth == 0 => walked.state = Place::DataGap,
-            _ => {}
-        },
-        Place::DataGap => match &token.kind {
-            TokenKind::Pipe => walked.state = Place::DataCtor,
-            _ => {}
-        },
-        Place::InstanceClass => match &token.kind {
-            TokenKind::Ident(name) if glued_colon(token, next) => {
-                walked.qualifier = Some(name.clone());
-            }
-            TokenKind::Colon => {}
-            TokenKind::Ident(name) => {
-                let full = match walked.qualifier.take() {
-                    Some(alias) => format!("{alias}:{name}"),
-                    None => name.clone(),
-                };
-                walked.classes.push(full);
-                walked.vars.clear();
-                walked.depth = 0;
-                walked.state = Place::InstanceHead;
-            }
-            TokenKind::Newline => {}
-            _ => {}
-        },
-        Place::InstanceHead => match &token.kind {
-            TokenKind::LParen => walked.depth += 1,
-            TokenKind::RParen => {
-                walked.depth = walked.depth.saturating_sub(1);
-            }
-            TokenKind::Comma if walked.depth == 0 => {
-                walked.vars.clear();
-                walked.state = Place::InstanceClass;
-            }
-            TokenKind::FatArrow if walked.depth == 0 => {
-                walked.classes.clear();
-                walked.vars.clear();
-                walked.state = Place::InstanceClass;
-            }
-            TokenKind::EqEq if walked.depth == 0 => {
-                walked.classes.clear();
-                walked.vars.clear();
-                walked.state = Place::Top;
-            }
-            TokenKind::Newline if walked.depth == 0 => {
-                walked.method = None;
-                walked.qualifier = None;
-                walked.state = Place::InstanceBody;
-            }
-            TokenKind::Ident(name) if is_lower(name) && !followed_by_colon(next) => {
-                if !walked.vars.iter().any(|var| var == name) {
-                    walked.vars.push(name.clone());
-                }
-            }
-            _ => {}
-        },
-        Place::InstanceBody => match &token.kind {
-            TokenKind::Ident(name) => {
-                walked.method = Some(name.clone());
-                walked.qualifier = None;
-                walked.state = Place::InstanceEq;
-            }
-            TokenKind::Eq if token.col == 0 && token.line_start => {
-                walked.classes.clear();
-                walked.bound.clear();
-                walked.method = None;
-                walked.qualifier = None;
-                walked.state = Place::Top;
-            }
-            TokenKind::Newline => {}
-            _ => {}
-        },
-        Place::InstanceEq => match &token.kind {
-            TokenKind::Eq => walked.state = Place::InstanceWord,
-            TokenKind::Newline => {
-                walked.method = None;
-                walked.state = Place::InstanceBody;
-            }
-            _ => {}
-        },
-        Place::InstanceWord => match &token.kind {
-            TokenKind::Ident(name) if glued_colon(token, next) => {
-                walked.qualifier = Some(name.clone());
-            }
-            TokenKind::Colon => {}
-            TokenKind::Ident(_) => {
-                walked.qualifier = None;
-                if let Some(name) = walked.method.take() {
-                    walked.bound.push(name);
-                }
-                walked.state = Place::InstanceBody;
-            }
-            TokenKind::Newline => {
-                walked.qualifier = None;
-                walked.method = None;
-                walked.state = Place::InstanceBody;
-            }
-            _ => {}
-        },
+            _ => return,
+        }
+        i += 1;
     }
 }
 
-/// `Alias:` with no space, and not a colon that starts a word.
-pub(super) fn glued_colon(token: &Token, next: Option<&&Token>) -> bool {
-    next.is_some_and(|next| {
-        matches!(next.kind, TokenKind::Colon)
-            && token.span.end == next.span.start
-            && !(next.line_start && next.col == 0)
-    })
+fn collect_type_vars(tokens: &[Token], out: &mut Vec<String>) {
+    for tok in tokens {
+        if let TokenKind::Ident(name) = &tok.kind {
+            if is_lower(name) && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+    }
 }
 
-fn is_item(token: &Token) -> bool {
-    token.col == 0
-        && token.line_start
-        && matches!(
-            token.kind,
-            TokenKind::Import
-                | TokenKind::Data
-                | TokenKind::Type
-                | TokenKind::Class
-                | TokenKind::Instance
-                | TokenKind::Colon
-                | TokenKind::Export
-        )
+fn is_at_ctor_position(tokens: &[Token], outer_paren: usize, cursor_idx: usize) -> bool {
+    let slice = &tokens[outer_paren + 1..cursor_idx];
+    let mut depth = 0i32;
+    let mut last_top: Option<&TokenKind> = None;
+    for tok in slice {
+        match &tok.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth = depth.saturating_sub(1),
+            other if depth == 0 => last_top = Some(other),
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        return false;
+    }
+    matches!(last_top, None | Some(TokenKind::Dot) | Some(TokenKind::Pipe))
+}
+
+fn has_instance_hint(tokens: &[Token]) -> bool {
+    tokens
+        .iter()
+        .any(|t| matches!(t.kind, TokenKind::FatArrow | TokenKind::LParen))
+}
+
+fn extract_instance_classes(tokens: &[Token]) -> Vec<String> {
+    let mut classes = Vec::new();
+    let mut depth = 0i32;
+    let mut expect_class = true;
+    let mut qualifier: Option<String> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        let next = tokens.get(i + 1);
+        match &tok.kind {
+            TokenKind::LParen => {
+                depth += 1;
+                expect_class = false;
+            }
+            TokenKind::RParen => depth = depth.saturating_sub(1),
+            TokenKind::FatArrow if depth == 0 => {
+                classes.clear();
+                expect_class = true;
+                qualifier = None;
+            }
+            TokenKind::Comma if depth == 0 => {
+                expect_class = true;
+                qualifier = None;
+            }
+            TokenKind::Ident(name) if depth == 0 && expect_class => {
+                if glued_colon(tok, next.as_ref()) {
+                    qualifier = Some(name.clone());
+                } else {
+                    let full = match qualifier.take() {
+                        Some(alias) => format!("{alias}:{name}"),
+                        None => name.clone(),
+                    };
+                    if is_upper(name) {
+                        classes.push(full);
+                        expect_class = false;
+                    }
+                }
+            }
+            TokenKind::Colon if depth == 0 => {}
+            _ if depth == 0 => {
+                expect_class = false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    classes
+}
+
+fn classify_instance_head(tokens: &[Token], walked: &mut Walk) {
+    let mut depth = 0i32;
+    let mut state = Place::InstanceClass;
+    let mut qualifier: Option<String> = None;
+    for (i, tok) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1);
+        match state {
+            Place::InstanceClass => match &tok.kind {
+                TokenKind::Ident(name) if glued_colon(tok, next.as_ref()) => {
+                    qualifier = Some(name.clone());
+                }
+                TokenKind::Colon => {}
+                TokenKind::Ident(name) => {
+                    let full = match qualifier.take() {
+                        Some(alias) => format!("{alias}:{name}"),
+                        None => name.clone(),
+                    };
+                    walked.classes.push(full);
+                    walked.vars.clear();
+                    depth = 0;
+                    state = Place::InstanceHead;
+                }
+                _ => {}
+            },
+            Place::InstanceHead => match &tok.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth = depth.saturating_sub(1),
+                TokenKind::Comma if depth == 0 => {
+                    walked.vars.clear();
+                    state = Place::InstanceClass;
+                }
+                TokenKind::FatArrow if depth == 0 => {
+                    walked.classes.clear();
+                    walked.vars.clear();
+                    state = Place::InstanceClass;
+                }
+                TokenKind::Ident(name) if is_lower(name) => {
+                    if !walked.vars.contains(name) {
+                        walked.vars.push(name.clone());
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    walked.state = state;
+}
+
+fn classify_instance_body(tokens: &[Token], walked: &mut Walk) {
+    let mut state = Place::InstanceBody;
+    let mut i = 0;
+    while i < tokens.len() {
+        match state {
+            Place::InstanceBody => {
+                if let TokenKind::Sym(method) = &tokens[i].kind {
+                    walked.bound.push(method.clone());
+                    state = Place::InstanceWord;
+                }
+            }
+            Place::InstanceWord => match &tokens[i].kind {
+                TokenKind::Ident(name) if glued_colon(&tokens[i], tokens.get(i + 1).as_ref()) => {
+                    let _ = name;
+                }
+                TokenKind::Colon => {}
+                TokenKind::Ident(_) => {
+                    state = Place::InstanceBody;
+                }
+                TokenKind::LBrack => {
+                    if let Some(after) =
+                        skip_balanced(tokens, i, &TokenKind::LBrack, &TokenKind::RBrack)
+                    {
+                        i = after;
+                        state = Place::InstanceBody;
+                        continue;
+                    } else {
+                        state = Place::Body;
+                        break;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    walked.state = state;
+}
+
+/// `Alias:` with no space.
+pub(super) fn glued_colon(token: &Token, next: Option<&&Token>) -> bool {
+    next.is_some_and(|next| {
+        matches!(next.kind, TokenKind::Colon) && token.span.end == next.span.start
+    })
 }
 
 pub(super) fn is_partial(token: &Token, offset: usize) -> bool {
@@ -534,7 +584,9 @@ pub(super) fn is_partial(token: &Token, offset: usize) -> bool {
         return false;
     }
     match &token.kind {
-        TokenKind::Ident(_) | TokenKind::Field(_) => start <= offset && offset <= end,
+        TokenKind::Ident(_) | TokenKind::Sym(_) | TokenKind::Field(_) | TokenKind::Dot => {
+            start <= offset && offset <= end
+        }
         TokenKind::String(_) => start < offset && offset < end,
         _ => false,
     }
@@ -561,23 +613,14 @@ pub(super) fn tokens_before<'a>(
     before
 }
 
-pub(super) fn at_decl_column(source: &str, offset: usize, partial: Option<&Token>) -> bool {
-    if let Some(token) = partial {
-        return token.col == 0 && token.line_start;
-    }
-    let line_start = source[..offset]
-        .rfind('\n')
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    offset == line_start
-}
-
 pub(super) fn replace_span(source: &str, offset: usize, partial: Option<&Token>) -> Span {
     let Some(token) = partial else {
         return Span::new(offset, offset);
     };
     match &token.kind {
-        TokenKind::Ident(_) | TokenKind::Field(_) => token.span,
+        TokenKind::Ident(_) | TokenKind::Sym(_) | TokenKind::Field(_) | TokenKind::Dot => {
+            token.span
+        }
         TokenKind::String(_) => string_interior(source, token),
         _ => Span::new(offset, offset),
     }
@@ -592,7 +635,7 @@ pub(super) fn string_interior(source: &str, token: &Token) -> Span {
     Span::new(start.min(end), end)
 }
 
-/// A `.` comment outside parentheses, before the cursor.
+/// A `/` comment before the cursor.
 pub(super) fn in_comment(source: &str, offset: usize) -> bool {
     scan_line(source, offset).0
 }
@@ -603,18 +646,14 @@ pub(super) fn in_string(source: &str, offset: usize) -> bool {
 }
 
 /// `(in_comment, in_string)` for the source prefix ending at `offset`.
-/// A `.` outside parentheses comments out the rest of its line. A dot between
-/// digits is a decimal, and a dot inside `()` is scheme syntax.
+/// `/` outside strings comments out the rest of its line.
 fn scan_line(source: &str, offset: usize) -> (bool, bool) {
-    let mut chars = source[..offset].chars().peekable();
+    let mut chars = source[..offset].chars();
     let mut in_string = false;
     let mut in_comment = false;
-    let mut depth = 0u32;
-    let mut prev_digit = false;
     while let Some(ch) = chars.next() {
         if ch == '\n' || ch == '\r' {
             in_comment = false;
-            prev_digit = false;
             continue;
         }
         if in_comment {
@@ -626,33 +665,16 @@ fn scan_line(source: &str, offset: usize) -> (bool, bool) {
             } else if ch == '"' {
                 in_string = false;
             }
-            prev_digit = false;
             continue;
         }
         if ch == '"' {
             in_string = true;
-            prev_digit = false;
             continue;
         }
-        if ch == '(' {
-            depth += 1;
-            prev_digit = false;
+        if ch == '/' {
+            in_comment = true;
             continue;
         }
-        if ch == ')' {
-            depth = depth.saturating_sub(1);
-            prev_digit = false;
-            continue;
-        }
-        if ch == '.' && depth == 0 {
-            let decimal = prev_digit && chars.peek().is_some_and(|next| next.is_ascii_digit());
-            if !decimal {
-                in_comment = true;
-                prev_digit = false;
-                continue;
-            }
-        }
-        prev_digit = ch.is_ascii_digit();
     }
     (in_comment, in_string)
 }

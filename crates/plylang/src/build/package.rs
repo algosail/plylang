@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::ast::{Item, Module};
+use crate::ast::Module;
 use crate::codes::Error;
 use crate::parser::parse;
 use crate::paths::{module_name_from_path, ParseMode};
@@ -604,11 +604,8 @@ pub(super) fn clean_rel(path: &str) -> String {
     path.trim_matches('/').to_string()
 }
 
-pub(super) fn has_place(module: &Module) -> bool {
-    module
-        .items
-        .iter()
-        .any(|item| matches!(item, Item::Place(_)))
+pub(super) fn has_top_level_code(module: &Module) -> bool {
+    module.has_top_level_code()
 }
 
 /// Apply one run's `--entry`, `--out`, and `--foreign`. The package file stays as it was.

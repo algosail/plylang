@@ -28,13 +28,12 @@ pub(crate) fn write_page(
     modules_dir: &Path,
     entry: &str,
     script: &Path,
-    call_main: bool,
 ) -> Result<(), BuildError> {
     let entry_path = modules_dir.join(entry).with_extension("js");
     if !entry_path.is_file() {
         return Err(fail(&entry_path, "", "missing script"));
     }
-    let text = link(&entry_path, call_main)?;
+    let text = link(&entry_path)?;
     if let Some(parent) = script.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|error| os_error(parent, error))?;
@@ -43,21 +42,16 @@ pub(crate) fn write_page(
     fs::write(script, text).map_err(|error| os_error(script, error))
 }
 
-fn link(entry: &Path, call_main: bool) -> Result<String, BuildError> {
+fn link(entry: &Path) -> Result<String, BuildError> {
     let mut graph = Graph {
         mods: Vec::new(),
         index: HashMap::new(),
     };
     let mut stack = Vec::new();
     let entry_id = graph.load(entry.to_path_buf(), &mut stack)?;
-    if call_main && !publishes_main(&graph.mods[entry_id]) {
-        graph.mods[entry_id]
-            .exports
-            .push(("main".to_string(), "main".to_string()));
-    }
     prepare_items(&mut graph);
-    let reach = reachable(&graph, entry_id, call_main)?;
-    Ok(emit(&graph, &reach, entry_id, call_main))
+    let reach = reachable(&graph, entry_id)?;
+    Ok(emit(&graph, &reach, entry_id))
 }
 
 struct Graph {
@@ -166,14 +160,6 @@ impl Graph {
     }
 }
 
-fn publishes_main(module: &Mod) -> bool {
-    module.exports.iter().any(|(public, _)| public == "main")
-        || module
-            .reexports
-            .iter()
-            .any(|item| item.names.iter().any(|(_, public)| public == "main"))
-}
-
 fn prepare_items(graph: &mut Graph) {
     for module in &mut graph.mods {
         let mut known = HashSet::new();
@@ -220,20 +206,14 @@ struct Reach {
     imports: Vec<HashSet<String>>,
 }
 
-fn reachable(graph: &Graph, entry: usize, call_main: bool) -> Result<Reach, BuildError> {
+fn reachable(graph: &Graph, entry: usize) -> Result<Reach, BuildError> {
     let mut reach = Reach {
         bindings: vec![HashSet::new(); graph.mods.len()],
         imports: vec![HashSet::new(); graph.mods.len()],
     };
     let mut loose = vec![false; graph.mods.len()];
     let mut work = Vec::new();
-    if call_main {
-        let slot = find_slot(graph, entry, "main")
-            .ok_or_else(|| fail(&graph.mods[entry].path, &graph.mods[entry].source, "main"))?;
-        work.push(slot);
-    } else {
-        follow_loose(graph, entry, &mut reach, &mut loose, &mut work)?;
-    }
+    follow_loose(graph, entry, &mut reach, &mut loose, &mut work)?;
     while let Some(slot) = work.pop() {
         if !reach.bindings[slot.module].insert(slot.name.clone()) {
             continue;
@@ -423,8 +403,8 @@ fn live_order(graph: &Graph, reach: &Reach, entry: usize, force_entry: bool) -> 
     order
 }
 
-fn emit(graph: &Graph, reach: &Reach, entry: usize, call_main: bool) -> String {
-    let order = live_order(graph, reach, entry, !call_main);
+fn emit(graph: &Graph, reach: &Reach, entry: usize) -> String {
+    let order = live_order(graph, reach, entry, true);
     let prefix = fresh_prefix(graph);
     let mut vars = HashMap::new();
     for (index, id) in order.iter().enumerate() {
@@ -495,10 +475,6 @@ fn emit(graph: &Graph, reach: &Reach, entry: usize, call_main: bool) -> String {
             }
         }
         out.push_str("  };\n})();\n");
-    }
-    if call_main {
-        let entry_var = &vars[&entry];
-        out.push_str(&format!("{entry_var}.main();\n"));
     }
     hide_script_close(&out)
 }

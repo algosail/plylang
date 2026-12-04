@@ -8,7 +8,6 @@ use crate::span::Span;
 
 use super::super::{Checker, TyId, TyNode};
 use super::shape::{check_shape, covers, OpenHead, SeenCheck};
-use super::{group_type_tests, SlotPat};
 
 /// What a slot can still be. `Open` is an infinite scalar with some literals removed.
 /// `Array` is every length when `open`, except lengths listed in `apart`.
@@ -149,7 +148,7 @@ impl Checker {
 
     fn canonical_pattern(&self, pattern: &mut Pattern) {
         match pattern {
-            Pattern::Unpack(name) | Pattern::Open(name) => {
+            Pattern::Unpack(name) => {
                 *name = self.canonical(name).to_string();
             }
             Pattern::Ctor(name, fields) => {
@@ -163,7 +162,7 @@ impl Checker {
                     self.canonical_pattern(item);
                 }
             }
-            Pattern::Wild | Pattern::Spill | Pattern::Bind(_, _) | Pattern::Lit(_) => {}
+            Pattern::Wild | Pattern::Lit(_) => {}
         }
     }
 
@@ -293,11 +292,10 @@ fn overlaps(pattern: &Pattern, need: &Need, heads: &[OpenHead]) -> bool {
         return rel != Rel::Miss;
     }
     if matches!(need, Need::Screened { .. }) {
-        return !matches!(pattern, Pattern::Spill);
+        return true;
     }
     match pattern {
-        Pattern::Wild | Pattern::Bind(..) => true,
-        Pattern::Spill => false,
+        Pattern::Wild => true,
         Pattern::Lit(Lit::Unit) => matches!(need, Need::Unit),
         Pattern::Lit(Lit::Bool(true)) => match need {
             Need::Bool { yes, .. } => *yes,
@@ -316,20 +314,13 @@ fn overlaps(pattern: &Pattern, need: &Need, heads: &[OpenHead]) -> bool {
             Need::Exact(other) => other == lit,
             _ => false,
         },
-        Pattern::Unpack(name) | Pattern::Open(name) => live_ctor(need, name).is_some(),
+        Pattern::Unpack(name) => live_ctor(need, name).is_some(),
         Pattern::Ctor(name, patterns) => {
             let Some(fields) = live_ctor(need, name) else {
                 return false;
             };
-            if let Some(groups) = group_type_tests(patterns, fields.len()) {
-                return groups
-                    .iter()
-                    .zip(fields)
-                    .all(|(group, field)| group_overlaps(group, field, heads));
-            }
-            // A named subset covers the constructor. Its binds are irrefutable.
             if patterns.len() != fields.len() {
-                return true;
+                return false;
             }
             patterns
                 .iter()
@@ -401,8 +392,7 @@ fn subtract_slot(need: &Need, pattern: &Pattern, heads: &[OpenHead]) -> Vec<Need
         };
     }
     match pattern {
-        Pattern::Wild | Pattern::Bind(..) => Vec::new(),
-        Pattern::Spill => vec![need.clone()],
+        Pattern::Wild => Vec::new(),
         _ if matches!(need, Need::Any) => vec![Need::Any],
         Pattern::Lit(Lit::Unit) => match need {
             Need::Unit => Vec::new(),
@@ -434,7 +424,7 @@ fn subtract_slot(need: &Need, pattern: &Pattern, heads: &[OpenHead]) -> Vec<Need
             Need::Exact(_) => Vec::new(),
             _ => vec![need.clone()],
         },
-        Pattern::Unpack(name) | Pattern::Open(name) => without_ctor(need, name),
+        Pattern::Unpack(name) => without_ctor(need, name),
         Pattern::Ctor(name, patterns) => match need {
             Need::Data { ctors } => {
                 let mut others = Vec::new();
@@ -452,11 +442,8 @@ fn subtract_slot(need: &Need, pattern: &Pattern, heads: &[OpenHead]) -> Vec<Need
                 let Some(fields) = target.fields else {
                     return vec![need.clone()];
                 };
-                if let Some(groups) = group_type_tests(patterns, fields.len()) {
-                    return subtract_grouped(need, name, &fields, &groups, others, heads);
-                }
                 if patterns.len() != fields.len() {
-                    return without_ctor(need, name);
+                    return vec![need.clone()];
                 }
                 assemble(name, others, subtract_fields(&fields, patterns, heads))
             }
@@ -479,7 +466,7 @@ enum Rel {
 fn host_coverage(pattern: &Pattern, need: &Need, heads: &[OpenHead]) -> Option<Rel> {
     let shape = check_shape(pattern, heads)?;
     let name = match pattern {
-        Pattern::Unpack(name) | Pattern::Open(name) | Pattern::Ctor(name, _) => name.as_str(),
+        Pattern::Unpack(name) | Pattern::Ctor(name, _) => name.as_str(),
         _ => return None,
     };
     if live_ctor(need, name).is_some() {
@@ -505,17 +492,6 @@ fn screen_check(need: &Need, pattern: &Pattern, heads: &[OpenHead]) -> Need {
     }
 }
 
-
-fn type_rel(pattern: &Pattern, need: &Need, heads: &[OpenHead]) -> Rel {
-    if let Some(rel) = host_coverage(pattern, need, heads) {
-        return rel;
-    }
-    // A data type is accepted only when the field is already that type.
-    match need {
-        Need::Any | Need::Deep | Need::Screened { .. } => Rel::Partial,
-        _ => Rel::Hit,
-    }
-}
 
 fn shape_rel(shape: &SeenCheck, need: &Need) -> Rel {
     let open = shape.params.is_empty();
@@ -548,54 +524,6 @@ fn shape_rel(shape: &SeenCheck, need: &Need) -> Rel {
         }
         _ => Rel::Miss,
     }
-}
-
-fn group_overlaps(group: &SlotPat, field: &Need, heads: &[OpenHead]) -> bool {
-    match group {
-        SlotPat::Plain(pattern) => overlaps(pattern, field, heads),
-        SlotPat::Test { ty, .. } => type_rel(ty, field, heads) != Rel::Miss,
-    }
-}
-
-/// The test can fail, so the constructor stays in the uncovered set.
-fn group_partial_test(group: &SlotPat, field: &Need, heads: &[OpenHead]) -> bool {
-    match group {
-        SlotPat::Test { ty, .. } => type_rel(ty, field, heads) == Rel::Partial,
-        SlotPat::Plain(_) => false,
-    }
-}
-
-fn slot_as_cover(group: &SlotPat) -> Pattern {
-    match group {
-        SlotPat::Plain(pattern) => (*pattern).clone(),
-        SlotPat::Test { .. } => Pattern::Wild,
-    }
-}
-
-fn subtract_grouped(
-    need: &Need,
-    name: &str,
-    fields: &[Rc<Need>],
-    groups: &[SlotPat],
-    others: Vec<CtorNeed>,
-    heads: &[OpenHead],
-) -> Vec<Need> {
-    if groups
-        .iter()
-        .zip(fields)
-        .any(|(group, field)| !group_overlaps(group, field, heads))
-    {
-        return vec![need.clone()];
-    }
-    if groups
-        .iter()
-        .zip(fields)
-        .any(|(group, field)| group_partial_test(group, field, heads))
-    {
-        return vec![need.clone()];
-    }
-    let flat: Vec<Pattern> = groups.iter().map(slot_as_cover).collect();
-    assemble(name, others, subtract_fields(fields, &flat, heads))
 }
 
 fn subtract_fields(
@@ -724,8 +652,7 @@ fn covered_slot(pattern: &Pattern, need: &Need, heads: &[OpenHead]) -> Option<Ne
         };
     }
     match pattern {
-        Pattern::Wild | Pattern::Bind(..) => Some(need.clone()),
-        Pattern::Spill => None,
+        Pattern::Wild => Some(need.clone()),
         _ if matches!(need, Need::Any) => None,
         Pattern::Lit(Lit::Unit) => match need {
             Need::Unit => Some(Need::Unit),
@@ -757,7 +684,7 @@ fn covered_slot(pattern: &Pattern, need: &Need, heads: &[OpenHead]) -> Option<Ne
             Need::Exact(other) if other == lit => Some(Need::Exact(lit.clone())),
             _ => None,
         },
-        Pattern::Unpack(name) | Pattern::Open(name) => covered_ctor(need, name),
+        Pattern::Unpack(name) => covered_ctor(need, name),
         Pattern::Ctor(name, patterns) => {
             let Need::Data { ctors } = need else {
                 return None;
@@ -766,26 +693,8 @@ fn covered_slot(pattern: &Pattern, need: &Need, heads: &[OpenHead]) -> Option<Ne
                 .iter()
                 .find(|ctor| ctor.name == *name && ctor.fields.is_some())?;
             let fields = ctor.fields.as_ref()?;
-            if let Some(groups) = group_type_tests(patterns, fields.len()) {
-                if groups
-                    .iter()
-                    .zip(fields.iter())
-                    .any(|(group, field)| group_partial_test(group, field, heads))
-                {
-                    return None;
-                }
-                if !groups
-                    .iter()
-                    .zip(fields.iter())
-                    .all(|(group, field)| group_overlaps(group, field, heads))
-                {
-                    return None;
-                }
-                let flat: Vec<Pattern> = groups.iter().map(slot_as_cover).collect();
-                return covered_fields(name, fields, &flat, heads);
-            }
             if patterns.len() != fields.len() {
-                return covered_ctor(need, name);
+                return None;
             }
             covered_fields(name, fields, patterns, heads)
         }

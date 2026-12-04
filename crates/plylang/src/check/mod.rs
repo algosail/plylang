@@ -24,7 +24,7 @@ mod unify;
 mod tests;
 
 use elab::collect_ty_vars;
-use imports::{find_def, instance_key, known_at, place_def, place_graph, subst_type};
+use imports::{find_def, instance_key, known_at, subst_type, unready_mention, var_graph};
 use types::*;
 
 use std::cell::Cell;
@@ -78,6 +78,10 @@ pub struct ResolvedImport<'a> {
 pub(crate) struct CheckedModule {
     pub anf: crate::anf::AnfModule,
     pub foreign_arity: Vec<(String, usize)>,
+    /// Inferred AST type text for module variables without an explicit annotation.
+    pub var_types: Vec<(String, String)>,
+    /// Synthesized private word signatures for inline `#` method quotations.
+    pub synth_sigs: Vec<(String, String)>,
 }
 
 /// Stack at one term, rendered after the whole definition has been checked.
@@ -144,7 +148,14 @@ pub(crate) fn check_with_imports_key(
             }
         }
         let anf = checker.lower_prepared(module)?;
-        Ok(CheckedModule { anf, foreign_arity })
+        let var_types = checker.render_module_var_types(module);
+        let synth_sigs = checker.render_synth_sigs();
+        Ok(CheckedModule {
+            anf,
+            foreign_arity,
+            var_types,
+            synth_sigs,
+        })
     })
 }
 
@@ -193,18 +204,13 @@ pub(crate) fn check_and_note(
                 return bare_error(error);
             }
         }
-        if let Err(error) = checker.prepare(module) {
-            import_errors.push(error);
-            return ImportNotes {
-                errors: import_errors,
-                sites: checker.render_sites(),
-                surface_ready: false,
-            };
-        }
+        let prepare_errors = checker.prepare_recovering(module);
+        let surface_ready = prepare_errors.is_empty();
+        import_errors.extend(prepare_errors);
         let failed = checker.check_bodies(module).err();
         let mut errors = checker.take_errors(failed);
         let sites = checker.render_sites();
-        if errors.is_empty() {
+        if import_errors.is_empty() && errors.is_empty() {
             if let Some(error) = checker.lower_prepared(module).err() {
                 errors.push(error);
             }
@@ -213,7 +219,7 @@ pub(crate) fn check_and_note(
         ImportNotes {
             errors: import_errors,
             sites,
-            surface_ready: true,
+            surface_ready,
         }
     })
 }
@@ -249,12 +255,11 @@ pub(crate) fn collect_sites(module: &Module) -> Vec<StackAt> {
 pub(crate) fn module_notes(module: &Module) -> (Vec<Diagnostic>, Vec<StackAt>, bool) {
     with_checker(|checker| {
         checker.check_probes = true;
-        if let Err(error) = checker.prepare(module) {
-            return (vec![error], checker.render_sites(), false);
-        }
+        let mut errors = checker.prepare_recovering(module);
+        let ready = errors.is_empty();
         let failed = checker.check_bodies(module).err();
-        let errors = checker.take_errors(failed);
-        (errors, checker.render_sites(), true)
+        errors.extend(checker.take_errors(failed));
+        (errors, checker.render_sites(), ready)
     })
 }
 
@@ -387,16 +392,31 @@ struct Checker {
     ctor_words: HashMap<String, CtorWord>,
     /// Local spelling of an import to the name the provider published.
     renamed: HashMap<String, String>,
-    /// Place names in this check. The reader scheme lives in `words`.
-    places: HashSet<String>,
+    /// Module-level and imported mutable variables (`name -> type`).
+    module_vars: HashMap<String, TyId>,
+    /// Mutable variables declared with `:` in each lexical frame (parallel to `locals`).
+    local_vars: Vec<HashMap<String, TyId>>,
+    /// Enclosing rigid type variables in scope inside word bodies (for local types/defs/vars).
+    scoped_ty_vars: Vec<HashMap<String, TyId>>,
+    /// Counter for unique nominal names of locally declared types (`Store$1`).
+    next_local_type: u32,
+    /// Local nominal type names mapped to their unique mangled names (`Store` -> `Store$0`).
+    /// Kept separate from `renamed` so constructor lookup (`Store` / `Store>>`) never collides.
+    local_type_names: HashMap<String, String>,
+    /// Display name for mangled local nominal types (`Store$1` -> `Store`).
+    local_type_display: HashMap<String, String>,
+    /// Synthetic private defs generated for inline `#` method quotations.
+    synth_defs: Vec<SynthDef>,
+    /// True while checking top-level `Item::Exec` statements.
+    at_module_top: bool,
     /// Modules whose instances are already in `instances`. The import graph
     /// reaches one prelude module by many paths. Entering it again elaborates
     /// the same instances onto the type buffer, and one editor check then
     /// grows past a gigabyte.
     seen_instances: HashSet<String>,
-    /// Constructor a cons cell is narrowed to. The key is the cons id.
-    /// A scheme does not carry this. `dup` copies it. A quotation does not.
-    refinements: HashMap<u32, String>,
+    /// Constructor a cons cell is narrowed to, recursively tracking narrowed fields.
+    /// Shuffles and combinators propagate this into outputs and inline quotations.
+    refinements: HashMap<u32, Refinement>,
 }
 
 impl Checker {
@@ -463,7 +483,14 @@ impl Checker {
             check_probes: false,
             ctor_words: HashMap::new(),
             renamed: HashMap::new(),
-            places: HashSet::new(),
+            module_vars: HashMap::new(),
+            local_vars: Vec::new(),
+            scoped_ty_vars: Vec::new(),
+            next_local_type: 0,
+            local_type_names: HashMap::new(),
+            local_type_display: HashMap::new(),
+            synth_defs: Vec::new(),
+            at_module_top: false,
             seen_instances: HashSet::new(),
             refinements: HashMap::new(),
         };
@@ -533,7 +560,14 @@ impl Checker {
         self.check_probes = false;
         self.ctor_words.clear();
         self.renamed.clear();
-        self.places.clear();
+        self.module_vars.clear();
+        self.local_vars.clear();
+        self.scoped_ty_vars.clear();
+        self.next_local_type = 0;
+        self.local_type_names.clear();
+        self.local_type_display.clear();
+        self.synth_defs.clear();
+        self.at_module_top = false;
         self.seen_instances.clear();
         self.refinements.clear();
         self.preload();
@@ -562,7 +596,8 @@ impl Checker {
                 Item::Def(_)
                 | Item::Class(_)
                 | Item::Instance(_)
-                | Item::Place(_)
+                | Item::Var(_)
+                | Item::Exec(_)
                 | Item::Probe(_) => {}
             }
         }
@@ -579,17 +614,151 @@ impl Checker {
                     }
                 }
                 Item::Def(def) => self.register_def(def)?,
-                Item::Place(place) => self.register_place(place)?,
+                Item::Var(var) => self.register_var_ast(&var.name, var.name_span, &var.ty)?,
+                Item::Exec(terms) => {
+                    for term in terms {
+                        match &term.node {
+                            TermNode::LocalDef(def) => self.register_def(def)?,
+                            TermNode::VarDecl {
+                                name,
+                                name_span,
+                                ty: Some(ty),
+                                ..
+                            } => self.register_var_ast(name, *name_span, ty)?,
+                            TermNode::VarDecl {
+                                name,
+                                name_span,
+                                ty: None,
+                                ..
+                            } => {
+                                let fresh = self.ty_var();
+                                self.register_module_var(name, *name_span, fresh)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Item::Synonym(_) | Item::Instance(_) | Item::Probe(_) => {}
             }
         }
         let origin = self.module_key.clone();
-        for item in &module.items {
+        for (item_index, item) in module.items.iter().enumerate() {
             if let Item::Instance(instance) = item {
-                self.declare_instance(instance, module, true, &origin, &[], "")?;
+                self.declare_instance(instance, item_index, module, true, &origin, &[], "")?;
             }
         }
         self.check_closed_surface(module)
+    }
+
+    /// Editor-oriented `prepare`: collects every declaration error instead of
+    /// stopping at the first broken signature, data type, class, or instance,
+    /// so all remaining valid declarations still get body-checked and hovered.
+    fn prepare_recovering(&mut self, module: &Module) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.check_export_list(module) {
+            errors.push(error);
+        }
+        for item in &module.items {
+            match item {
+                Item::Data(data) => {
+                    if !self.builtin_types.contains(&data.name) {
+                        self.type_arity.insert(data.name.clone(), data.params.len());
+                    }
+                }
+                Item::Synonym(synonym) => {
+                    if !self.synonyms.contains_key(&synonym.name) {
+                        if let Err(error) = self.register_synonym(synonym) {
+                            errors.push(error);
+                        }
+                    }
+                }
+                Item::Def(_)
+                | Item::Class(_)
+                | Item::Instance(_)
+                | Item::Var(_)
+                | Item::Exec(_)
+                | Item::Probe(_) => {}
+            }
+        }
+        if let Err(error) = self.check_synonym_bodies(module) {
+            errors.push(error);
+        }
+        for item in &module.items {
+            match item {
+                Item::Data(data) => {
+                    self.defined_data.insert(data.name.clone());
+                    if let Err(error) = self.install_data(data) {
+                        errors.push(error);
+                    }
+                }
+                Item::Class(class) => {
+                    if !self.defined_classes.contains(&class.name) {
+                        if let Err(error) = self.register_class(class) {
+                            errors.push(error);
+                        }
+                    }
+                }
+                Item::Def(def) => {
+                    if let Err(error) = self.register_def(def) {
+                        errors.push(error);
+                    }
+                }
+                Item::Var(var) => {
+                    if let Err(error) = self.register_var_ast(&var.name, var.name_span, &var.ty) {
+                        errors.push(error);
+                    }
+                }
+                Item::Exec(terms) => {
+                    for term in terms {
+                        match &term.node {
+                            TermNode::LocalDef(def) => {
+                                if let Err(error) = self.register_def(def) {
+                                    errors.push(error);
+                                }
+                            }
+                            TermNode::VarDecl {
+                                name,
+                                name_span,
+                                ty: Some(ty),
+                                ..
+                            } => {
+                                if let Err(error) = self.register_var_ast(name, *name_span, ty) {
+                                    errors.push(error);
+                                }
+                            }
+                            TermNode::VarDecl {
+                                name,
+                                name_span,
+                                ty: None,
+                                ..
+                            } => {
+                                let fresh = self.ty_var();
+                                if let Err(error) = self.register_module_var(name, *name_span, fresh)
+                                {
+                                    errors.push(error);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Item::Synonym(_) | Item::Instance(_) | Item::Probe(_) => {}
+            }
+        }
+        let origin = self.module_key.clone();
+        for (item_index, item) in module.items.iter().enumerate() {
+            if let Item::Instance(instance) = item {
+                if let Err(error) =
+                    self.declare_instance(instance, item_index, module, true, &origin, &[], "")
+                {
+                    errors.push(error);
+                }
+            }
+        }
+        if let Err(error) = self.check_closed_surface(module) {
+            errors.push(error);
+        }
+        errors
     }
 
     /// Drop the scratch of one definition so the next one starts clean.
@@ -612,6 +781,9 @@ impl Checker {
         self.recording = false;
         self.trail.clear();
         self.locals.clear();
+        self.local_vars.clear();
+        self.scoped_ty_vars.clear();
+        self.at_module_top = false;
         self.pending_here = None;
         self.frozen_ty.clear();
         self.frozen_stack.clear();
@@ -634,38 +806,28 @@ impl Checker {
         self.abandon_word();
     }
 
-    /// Check every place, word, and `?` line. A failure is kept and the next
-    /// definition still runs: its signature was registered on its own.
+    /// Check top-level executable code (including module variables), every word,
+    /// every synthesized inline `#` method, and every `?` probe.
     fn check_bodies(&mut self, module: &Module) -> Result<(), Diagnostic> {
         self.body_errors.clear();
-        let mut unready: HashSet<String> = module
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Place(place) => Some(place.name.clone()),
-                _ => None,
-            })
-            .collect();
-        let graph = place_graph(module);
-        for item in &module.items {
-            if let Item::Place(place) = item {
-                if let Err(error) = self.reject_unready_place(place, &unready, &graph) {
-                    self.note_body(error);
-                } else if !place.body.is_empty() {
-                    if let Err(error) = self.check_body(&place_def(place)) {
-                        self.note_body(error);
-                    }
-                }
-                unready.remove(&place.name);
+        if module.has_top_level_code() {
+            if let Err(error) = self.check_top_level_exec(module) {
+                self.note_body(error);
             }
         }
         for item in &module.items {
             if let Item::Def(def) = item {
-                if !def.body.is_empty() || !def.clauses.is_empty() {
+                if def.has_body || !def.body.is_empty() || !def.clauses.is_empty() {
                     if let Err(error) = self.check_body(def) {
                         self.note_body(error);
                     }
                 }
+            }
+        }
+        let synths = self.synth_defs.clone();
+        for synth in &synths {
+            if let Err(error) = self.check_synth_body(synth) {
+                self.note_body(error);
             }
         }
         if self.check_probes {
@@ -681,6 +843,88 @@ impl Checker {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }
+    }
+
+    /// Execute top-level `Item::Exec` chunks in source order as one continuous program
+    /// starting and ending with an empty stack.
+    fn check_top_level_exec(&mut self, module: &Module) -> Result<(), Diagnostic> {
+        let mut unready: HashSet<String> = module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Exec(terms) => Some(terms),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|term| match &term.node {
+                TermNode::VarDecl { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let graph = var_graph(module);
+        let saved_ambient = self.ambient.take();
+        self.assumptions.clear();
+        self.deferred.clear();
+        self.deferred_fields.clear();
+        self.deferred_quotes.clear();
+        self.saw_quote_skolem_fail = false;
+        self.pending_arity.clear();
+        self.quote_arities.clear();
+        self.instantiated_quotes.clear();
+        self.enclosing_stacks.clear();
+        self.bind_tys.clear();
+        self.use_dicts.clear();
+        let scope_mark = self.enter_local_scope(HashMap::new());
+        self.at_module_top = true;
+        let empty = self.stack_empty();
+        let mut stack = empty;
+        let mut last_span = module.span;
+        let result: Result<StackId, Diagnostic> = (|| {
+            for item in &module.items {
+                let Item::Exec(terms) = item else {
+                    continue;
+                };
+                for term in terms {
+                    last_span = term.span;
+                    if let TermNode::VarDecl { name, .. } = &term.node {
+                        stack = self.check_term(term, stack)?;
+                        unready.remove(name);
+                    } else {
+                        if let Some((span, name)) =
+                            unready_mention(std::slice::from_ref(term), &unready, &graph)
+                        {
+                            return Err(self.error(span, Error::PlaceNotReady(name)));
+                        }
+                        stack = self.check_term(term, stack)?;
+                    }
+                }
+            }
+            Ok(stack)
+        })();
+        self.at_module_top = false;
+        let scope_ok = self.leave_local_scope(scope_mark, result.as_ref().ok().copied(), last_span);
+        let final_stack = match result.and_then(|s| scope_ok.map(|()| s)) {
+            Ok(s) => s,
+            Err(error) => {
+                self.abandon_word();
+                self.ambient = saved_ambient;
+                return Err(error);
+            }
+        };
+        if let Err(message) = self.unify_stack(final_stack, empty) {
+            self.abandon_word();
+            self.ambient = saved_ambient;
+            return Err(self.error(last_span, message));
+        }
+        let finished = self
+            .finish_deferred_quotes()
+            .and_then(|()| self.finish_deferred());
+        self.ambient = saved_ambient;
+        self.assumptions.clear();
+        finished?;
+        self.finish_arity()?;
+        self.harvest_bind_arity();
+        Ok(())
     }
 
     /// The picture and the program both start empty. Their stacks must agree.
@@ -706,22 +950,20 @@ impl Checker {
         self.enclosing_stacks.clear();
         self.bind_tys.clear();
         self.use_dicts.clear();
-        self.locals.push(HashMap::new());
+        let scope_mark = self.enter_local_scope(HashMap::new());
         let empty = self.stack_empty();
         let checked = self.check_terms(terms, empty);
-        self.locals.pop();
+        let scope_ok = self.leave_local_scope(
+            scope_mark,
+            checked.as_ref().ok().copied(),
+            terms.last().map(|t| t.span).unwrap_or(Span::new(0, 0)),
+        );
+        let checked = checked.and_then(|s| scope_ok.map(|()| s));
         let stack = match checked {
             Ok(stack) => stack,
             Err(error) => {
-                self.deferred.clear();
-                self.deferred_fields.clear();
-                self.pending_arity.clear();
-                self.quote_arities.clear();
-                self.instantiated_quotes.clear();
-                self.enclosing_stacks.clear();
-                self.bind_tys.clear();
+                self.abandon_word();
                 self.ambient = saved;
-                self.assumptions.clear();
                 return Err(error);
             }
         };
@@ -761,8 +1003,25 @@ impl Checker {
 
 
     fn check_body(&mut self, def: &crate::ast::Def) -> Result<(), Diagnostic> {
-        let scheme = self.lookup(&def.name).expect("def was registered");
-        let (input, output, effect, constraints) = self.instantiate_scheme(&scheme, true);
+        let Some(scheme) = self.lookup(&def.name) else {
+            return Ok(());
+        };
+        self.check_body_with_scheme(def.name_span, &scheme, &def.body, &def.clauses)
+    }
+
+    fn check_synth_body(&mut self, synth: &SynthDef) -> Result<(), Diagnostic> {
+        self.check_body_with_scheme(synth.name_span, &synth.scheme, &synth.body, &synth.clauses)
+    }
+
+    fn check_body_with_scheme(
+        &mut self,
+        name_span: Span,
+        scheme: &SemScheme,
+        body: &[Term],
+        clauses: &[crate::ast::Clause],
+    ) -> Result<(), Diagnostic> {
+        let (input, output, effect, constraints, bound_vars) =
+            self.instantiate_scheme_with_vars(scheme, true);
         let saved = self.ambient.replace(effect);
         self.assumptions = constraints;
         self.deferred.clear();
@@ -774,39 +1033,27 @@ impl Checker {
         self.instantiated_quotes.clear();
         self.enclosing_stacks.clear();
         self.bind_tys.clear();
-        self.locals.push(HashMap::new());
-        let checked = if def.clauses.is_empty() {
-            self.check_terms(&def.body, input)
+        self.scoped_ty_vars.push(bound_vars);
+        let scope_mark = self.enter_local_scope(HashMap::new());
+        let checked = if clauses.is_empty() {
+            self.check_terms(body, input)
         } else {
-            self.check_clauses(def, input, output)
+            self.check_match_clauses(clauses, input, output, name_span)
         };
-        self.locals.pop();
-        let stack = match checked {
+        let scope_ok = self.leave_local_scope(scope_mark, checked.as_ref().ok().copied(), name_span);
+        self.scoped_ty_vars.pop();
+        let stack = match checked.and_then(|s| scope_ok.map(|()| s)) {
             Ok(stack) => stack,
             Err(error) => {
-                self.deferred.clear();
-                self.deferred_fields.clear();
-                self.pending_arity.clear();
-                self.quote_arities.clear();
-                self.instantiated_quotes.clear();
-                self.enclosing_stacks.clear();
-                self.bind_tys.clear();
+                self.abandon_word();
                 self.ambient = saved;
-                self.assumptions.clear();
                 return Err(error);
             }
         };
         if let Err(message) = self.unify_stack(stack, output) {
-            self.deferred.clear();
-            self.deferred_fields.clear();
-            self.pending_arity.clear();
-            self.quote_arities.clear();
-            self.instantiated_quotes.clear();
-            self.enclosing_stacks.clear();
-            self.bind_tys.clear();
+            self.abandon_word();
             self.ambient = saved;
-            self.assumptions.clear();
-            return Err(self.error(def.name_span, message));
+            return Err(self.error(name_span, message));
         }
         let finished = self
             .finish_deferred_quotes()
@@ -816,7 +1063,7 @@ impl Checker {
         finished?;
         self.finish_arity()?;
         self.harvest_bind_arity();
-        self.escaped_effect(def.name_span)
+        self.escaped_effect(name_span)
     }
 
     fn check_terms(&mut self, terms: &[Term], mut stack: StackId) -> Result<StackId, Diagnostic> {
@@ -838,6 +1085,10 @@ impl Checker {
                 let fun = self.check_quote(term.span, terms, stack)?;
                 Ok(self.stack_cons(stack, fun))
             }
+            TermNode::Match(clauses) => {
+                let fun = self.check_match_quote(term.span, clauses, stack)?;
+                Ok(self.stack_cons(stack, fun))
+            }
             TermNode::Field(name) => self.project_field(term.span, name, stack),
             TermNode::Unpack(name) => self.unpack_ctor(term.span, name, stack),
             TermNode::FieldSet(name) => self.set_field(term.span, name, stack),
@@ -845,9 +1096,22 @@ impl Checker {
                 let ty = self.check_array(elements)?;
                 Ok(self.stack_cons(stack, ty))
             }
-            TermNode::Bind(names) => self.check_bind(term.span, names, stack),
-            TermNode::PlaceSet(name) => self.check_place_set(term.span, name, stack),
-            TermNode::PlaceBind(name) => self.check_place_bind(term.span, name, stack),
+            TermNode::VarDecl {
+                name,
+                name_span,
+                ty,
+                ..
+            } => self.check_var_decl(*name_span, name, ty.as_ref(), stack),
+            TermNode::VarSet { name, name_span } => self.check_var_set(*name_span, name, stack),
+            TermNode::LocalDef(def) => self.check_local_def(def, stack),
+            TermNode::LocalData(data) => {
+                self.check_local_data(data)?;
+                Ok(stack)
+            }
+            TermNode::LocalSynonym(syn) => {
+                self.check_local_synonym(syn)?;
+                Ok(stack)
+            }
         };
         let (after, here) = match &result {
             Ok(after) => (Some(*after), self.pending_here.take()),
@@ -898,32 +1162,428 @@ impl Checker {
         }
     }
 
-    /// Quotation header `x y ->` names the deepest value `x` and the top `y`.
-    fn check_bind(
-        &mut self,
-        span: Span,
-        names: &[String],
-        stack: StackId,
-    ) -> Result<StackId, Diagnostic> {
-        let frame = self.locals.len() - 1;
-        for name in names {
-            if self.locals[frame].contains_key(name) {
-                return Err(self.error(span, Error::DuplicateDefinition(name.to_string())));
+    /// Current enclosing rigid type variables as a `Scope` seed.
+    fn current_type_scope(&self) -> Scope {
+        let mut scope = Scope::new();
+        for frame in &self.scoped_ty_vars {
+            for (name, id) in frame {
+                scope.tys.insert(name.clone(), *id);
             }
         }
-        let mut current = stack;
-        let mut bound = Vec::with_capacity(names.len());
-        for name in names.iter().rev() {
-            let (rest, ty) = self.pop_slot(current, span)?;
-            bound.push((name.clone(), ty, self.binding_scheme(ty)));
-            current = rest;
+        scope
+    }
+
+    pub(super) fn canonical_type<'a>(&'a self, name: &'a str) -> &'a str {
+        self.local_type_names
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or_else(|| self.canonical(name))
+    }
+
+    pub(super) fn display_ctor_name(&self, name: &str) -> String {
+        self.local_type_display
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    pub(super) fn enter_local_scope(
+        &mut self,
+        initial_locals: HashMap<String, SemScheme>,
+    ) -> LocalScopeMark {
+        self.locals.push(initial_locals);
+        self.local_vars.push(HashMap::new());
+        LocalScopeMark {
+            saved_type_arity: self.type_arity.clone(),
+            saved_datas: self.datas.clone(),
+            saved_synonyms: self.synonyms.clone(),
+            saved_local_type_names: self.local_type_names.clone(),
+            saved_ctor_words: self.ctor_words.clone(),
+            saved_installed: self.installed.clone(),
+            local_type_start: self.next_local_type,
         }
-        bound.reverse();
-        for (name, ty, scheme) in bound {
-            self.bind_tys.push((span, name.clone(), ty));
-            self.locals[frame].insert(name, scheme);
+    }
+
+    pub(super) fn leave_local_scope(
+        &mut self,
+        mark: LocalScopeMark,
+        out_stack: Option<StackId>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        self.locals.pop();
+        self.local_vars.pop();
+        let introduced_local_types = self.next_local_type > mark.local_type_start;
+        let escaped = if introduced_local_types {
+            out_stack.and_then(|stack| {
+                self.stack_escapes_local_type(stack, mark.local_type_start)
+            })
+        } else {
+            None
+        };
+        if introduced_local_types {
+            self.type_arity = mark.saved_type_arity;
+            self.datas = mark.saved_datas;
+            self.synonyms = mark.saved_synonyms;
+            self.local_type_names = mark.saved_local_type_names;
+            self.ctor_words = mark.saved_ctor_words;
+            self.installed = mark.saved_installed;
         }
-        Ok(current)
+        if let Some(name) = escaped {
+            return Err(self.error(span, Error::LocalTypeEscapes(name)));
+        }
+        Ok(())
+    }
+
+    fn stack_escapes_local_type(&self, stack: StackId, start: u32) -> Option<String> {
+        let mut cur = self.find_stack(stack);
+        let mut seen = HashSet::new();
+        while seen.insert(cur) {
+            match self.stacks[cur.0 as usize].clone() {
+                StackNode::Cons(rest, ty) => {
+                    if let Some(name) = self.ty_escapes_local_type(ty, start, &mut HashSet::new()) {
+                        return Some(name);
+                    }
+                    cur = self.find_stack(rest);
+                }
+                _ => break,
+            }
+        }
+        None
+    }
+
+    fn ty_escapes_local_type(
+        &self,
+        ty: TyId,
+        start: u32,
+        seen: &mut HashSet<TyId>,
+    ) -> Option<String> {
+        let id = self.find_ty(ty);
+        if !seen.insert(id) {
+            return None;
+        }
+        match self.tys[id.0 as usize].clone() {
+            TyNode::Ctor(name, args) => {
+                if let Some((base, num)) = name.rsplit_once('$') {
+                    if num.parse::<u32>().is_ok_and(|n| n >= start) {
+                        return Some(base.to_string());
+                    }
+                }
+                for arg in args {
+                    if let Some(found) = self.ty_escapes_local_type(arg, start, seen) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            TyNode::App(head, args) => self
+                .ty_escapes_local_type(head, start, seen)
+                .or_else(|| args.into_iter().find_map(|a| self.ty_escapes_local_type(a, start, seen))),
+            TyNode::Alias { body, .. } => self.ty_escapes_local_type(body, start, seen),
+            TyNode::Fun { input, output, .. } => self
+                .stack_escapes_local_type(input, start)
+                .or_else(|| self.stack_escapes_local_type(output, start)),
+            _ => None,
+        }
+    }
+
+    /// `.name [ ( Type ) ] :` pops top of stack and declares a variable in current scope.
+    fn check_var_decl(
+        &mut self,
+        span: Span,
+        name: &str,
+        ann: Option<&crate::ast::Type>,
+        stack: StackId,
+    ) -> Result<StackId, Diagnostic> {
+        let (rest, slot_ty) = self.pop_slot(stack, span)?;
+        let var_ty = if let Some(ann) = ann {
+            let mut scope = self.current_type_scope();
+            let expected = self.elab_type(ann, &mut scope, span)?;
+            self.unify_ty(slot_ty, expected)
+                .map_err(|message| self.error(span, message))?;
+            expected
+        } else {
+            slot_ty
+        };
+        if self.at_module_top && self.locals.len() == 1 {
+            // Module-level variable was pre-registered in `prepare`; unify its slot type.
+            if let Some(existing) = self.module_vars.get(name).copied() {
+                self.unify_ty(existing, var_ty)
+                    .map_err(|message| self.error(span, message))?;
+            } else {
+                self.register_module_var(name, span, var_ty)?;
+            }
+            self.bind_tys.push((span, name.to_string(), var_ty));
+            return Ok(rest);
+        }
+        let frame = self.locals.len() - 1;
+        if self.locals[frame].contains_key(name) {
+            return Err(self.error(span, Error::DuplicateDefinition(name.to_string())));
+        }
+        let scheme = self.binding_scheme(var_ty);
+        self.bind_tys.push((span, name.to_string(), var_ty));
+        self.locals[frame].insert(name.to_string(), scheme);
+        self.local_vars[frame].insert(name.to_string(), var_ty);
+        Ok(rest)
+    }
+
+    /// Local word `.name ( sig ) [ body ] ::` or stack-computed `<expr> .name ( sig ) ::`.
+    fn check_local_def(
+        &mut self,
+        def: &crate::ast::Def,
+        stack: StackId,
+    ) -> Result<StackId, Diagnostic> {
+        let is_top = self.at_module_top && self.locals.len() == 1;
+        let scheme = if is_top {
+            self.words
+                .get(&def.name)
+                .cloned()
+                .ok_or_else(|| self.error(def.name_span, Error::UndefinedWord(def.name.clone())))?
+        } else {
+            let frame = self.locals.len() - 1;
+            if self.locals[frame].contains_key(&def.name) {
+                return Err(self.error(
+                    def.name_span,
+                    Error::DuplicateDefinition(def.name.clone()),
+                ));
+            }
+            let mut scope = self.current_type_scope();
+            if def.from_stack && def.scheme.effect.effects.is_none() && self.ambient.is_some() {
+                scope.implicit_effect = self.ambient;
+            }
+            self.elaborate_with(&def.scheme, def.name_span, scope, 0)?
+        };
+        if def.from_stack {
+            if !scheme.constraints.is_empty() {
+                return Err(self.error(
+                    def.name_span,
+                    Error::PolyWordNeedsQuote(def.name.clone()),
+                ));
+            }
+            let (rest, slot_ty) = self.pop_slot(stack, def.span)?;
+            let (input, output, effect, _) = self.instantiate_scheme(&scheme, true);
+            let expected = self.ty_fun(input, output, effect);
+            self.unify_ty(slot_ty, expected)
+                .map_err(|message| self.error(def.name_span, message))?;
+            self.settle_ready_fields()?;
+            self.settle_deferred_quotes()?;
+            self.settle_ready_fields()?;
+            self.bind_tys.push((def.name_span, def.name.clone(), slot_ty));
+            if !is_top {
+                let frame = self.locals.len() - 1;
+                self.locals[frame].insert(def.name.clone(), scheme);
+            }
+            return Ok(rest);
+        }
+        let frame = self.locals.len() - 1;
+        self.locals[frame].insert(def.name.clone(), scheme.clone());
+        let (input, output, effect, constraints, bound_vars) =
+            self.instantiate_scheme_with_vars(&scheme, true);
+        let saved_ambient = self.ambient.replace(effect);
+        let saved_assumptions = self.assumptions.clone();
+        self.assumptions.extend(constraints);
+        let saved_top = self.at_module_top;
+        self.at_module_top = false;
+        self.scoped_ty_vars.push(bound_vars);
+        let scope_mark = self.enter_local_scope(HashMap::new());
+        let checked = if def.clauses.is_empty() {
+            self.check_terms(&def.body, input)
+        } else {
+            self.check_match_clauses(&def.clauses, input, output, def.name_span)
+        };
+        let scope_ok =
+            self.leave_local_scope(scope_mark, checked.as_ref().ok().copied(), def.name_span);
+        self.scoped_ty_vars.pop();
+        self.at_module_top = saved_top;
+        let checked = checked.and_then(|end| {
+            scope_ok?;
+            self.unify_stack(end, output)
+                .map_err(|message| self.error(def.name_span, message))
+        });
+        self.ambient = saved_ambient;
+        self.assumptions = saved_assumptions;
+        checked?;
+        Ok(stack)
+    }
+
+    fn check_local_data(&mut self, data: &crate::ast::Data) -> Result<(), Diagnostic> {
+        if self.builtin_types.contains(&data.name) {
+            return Err(self.error(
+                data.name_span,
+                Error::CannotRedefineBuiltin(data.name.clone()),
+            ));
+        }
+        let id = self.next_local_type;
+        self.next_local_type += 1;
+        let nominal = format!("{}${id}", data.name);
+        self.local_type_display
+            .insert(nominal.clone(), data.name.clone());
+        self.type_arity.insert(data.name.clone(), data.params.len());
+        self.type_arity.insert(nominal.clone(), data.params.len());
+        self.local_type_names.insert(data.name.clone(), nominal.clone());
+        let mut param_scope = self.current_type_scope();
+        let mut params = Vec::new();
+        for param in &data.params {
+            let kind = self.kind_type();
+            let pid = self.ty_of_kind(kind);
+            param_scope.tys.insert(param.clone(), pid);
+            param_scope.quantified_tys.push((param.clone(), pid));
+            params.push(pid);
+        }
+        let frame = self.locals.len() - 1;
+        let mut ctors = Vec::new();
+        for ctor in &data.ctors {
+            let mut scope = Scope {
+                tys: param_scope.tys.clone(),
+                tails: HashMap::new(),
+                effects: HashMap::new(),
+                implicit_effect: None,
+                quantified_tys: param_scope.quantified_tys.clone(),
+                quantified_tails: Vec::new(),
+                quantified_effects: Vec::new(),
+                nested: false,
+            };
+            let mut fields = Vec::new();
+            for field in &ctor.fields {
+                fields.push(self.elab_type(&field.ty, &mut scope, ctor.span)?);
+            }
+            let tail = self.fresh_tail(&mut scope, "", false);
+            let effect = self.fresh_effect(&mut scope, "", true);
+            let mut input = tail;
+            for field in &fields {
+                input = self.stack_cons(input, *field);
+            }
+            let result = self.ty_ctor(&nominal, params.clone());
+            let output = self.stack_cons(tail, result);
+            let scheme = SemScheme {
+                tys: scope.quantified_tys,
+                tails: scope.quantified_tails,
+                constraints: Vec::new(),
+                input,
+                output,
+                effect_vars: scope.quantified_effects,
+                effect,
+            };
+            self.locals[frame].insert(ctor.name.clone(), scheme.clone());
+            self.ctor_words.insert(
+                ctor.name.clone(),
+                CtorWord {
+                    type_name: nominal.clone(),
+                    fields: fields.len(),
+                },
+            );
+            ctors.push(CtorInfo {
+                name: ctor.name.clone(),
+                names: ctor.fields.iter().map(|f| f.name.clone()).collect(),
+                fields,
+                word: Some(scheme),
+            });
+        }
+        self.datas.insert(
+            nominal,
+            DataType {
+                params,
+                ctors,
+                newtype: data.newtype,
+                origin: String::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn check_local_synonym(&mut self, syn: &crate::ast::Synonym) -> Result<(), Diagnostic> {
+        if self.builtin_types.contains(&syn.name) {
+            return Err(self.error(
+                syn.name_span,
+                Error::CannotRedefineBuiltin(syn.name.clone()),
+            ));
+        }
+        self.next_local_type += 1;
+        self.type_arity.insert(syn.name.clone(), syn.params.len());
+        self.synonyms
+            .insert(syn.name.clone(), SynBody::from(syn, false));
+        Ok(())
+    }
+
+    fn render_module_var_types(&self, module: &Module) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (name, _, explicit, _) in module.top_var_decls() {
+            if explicit.is_some() {
+                continue;
+            }
+            if let Some(&ty) = self.module_vars.get(name) {
+                out.push((name.to_string(), self.show_ty(ty)));
+            }
+        }
+        out
+    }
+
+    fn render_synth_sigs(&self) -> Vec<(String, String)> {
+        self.synth_defs
+            .iter()
+            .map(|synth| (synth.name.clone(), self.show_sem_scheme(&synth.scheme)))
+            .collect()
+    }
+
+    fn show_sem_scheme(&self, scheme: &SemScheme) -> String {
+        let mut out = String::new();
+        let names = &scheme.tys;
+        if !names.is_empty() {
+            for (index, (name, _)) in names.iter().enumerate() {
+                if index > 0 {
+                    out.push(' ');
+                }
+                out.push_str(name);
+            }
+            out.push_str(". ");
+        }
+        if !scheme.constraints.is_empty() {
+            for (index, c) in scheme.constraints.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&self.show_constraint_named(c, names));
+            }
+            out.push_str(" => ");
+        }
+        let in_str = self.show_stack_named(scheme.input, names);
+        let out_str = self.show_stack_named(scheme.output, names);
+        match (in_str.is_empty(), out_str.is_empty()) {
+            (true, true) => out.push_str("--"),
+            (true, false) => {
+                out.push_str("-- ");
+                out.push_str(&out_str);
+            }
+            (false, true) => {
+                out.push_str(&in_str);
+                out.push_str(" --");
+            }
+            (false, false) => {
+                out.push_str(&in_str);
+                out.push_str(" -- ");
+                out.push_str(&out_str);
+            }
+        }
+        out
+    }
+
+    fn show_stack_named(&self, stack: StackId, names: &[(String, TyId)]) -> String {
+        let mut items = Vec::new();
+        let mut cur = self.find_stack(stack);
+        loop {
+            match self.stacks[cur.0 as usize].clone() {
+                StackNode::Cons(rest, ty) => {
+                    items.push(self.show_ty_named(ty, names));
+                    cur = self.find_stack(rest);
+                }
+                StackNode::Empty => {
+                    items.push(".".to_string());
+                    break;
+                }
+                _ => break,
+            }
+        }
+        items.reverse();
+        items.join(" ")
     }
 
     fn apply_word(
@@ -950,8 +1610,10 @@ impl Checker {
         let own_out = self.own_len(output);
 
         let aligned = self.align_refine(input, stack);
+        self.paint_refine_in_funs(input, &aligned);
         self.unify_stack_ltr(stack, input)
             .map_err(|message| self.error(span, message))?;
+        self.carry_refinements(stack, input);
         self.settle_ready_fields()?;
         self.settle_deferred_quotes()?;
         self.settle_ready_fields()?;
@@ -981,8 +1643,8 @@ impl Checker {
 
     /// Scheme input variables that are one narrowed value. Two slots that share
     /// a variable and disagree are not narrowed on the output.
-    fn align_refine(&self, scheme: StackId, actual: StackId) -> HashMap<u32, Option<String>> {
-        let mut map = HashMap::new();
+    fn align_refine(&self, scheme: StackId, actual: StackId) -> HashMap<u32, Option<Refinement>> {
+        let mut map: HashMap<u32, Option<Refinement>> = HashMap::new();
         let mut scheme = self.find_stack(scheme);
         let mut actual = self.find_stack(actual);
         loop {
@@ -1003,7 +1665,7 @@ impl Checker {
                         map.insert(scheme_ty.0, ctor);
                     }
                     Some(have) => {
-                        if have.as_deref() != ctor.as_deref() || have.is_none() {
+                        if have.as_ref() != ctor.as_ref() || have.is_none() {
                             map.insert(scheme_ty.0, None);
                         }
                     }
@@ -1017,7 +1679,7 @@ impl Checker {
 
     /// Stamp output cons cells whose type variable was narrowed on the input.
     /// A missing entry leaves the cell alone, including a tail linked to the caller.
-    fn paint_refine(&mut self, stack: StackId, aligned: &HashMap<u32, Option<String>>) {
+    fn paint_refine(&mut self, stack: StackId, aligned: &HashMap<u32, Option<Refinement>>) {
         let mut current = self.find_stack(stack);
         for _ in 0..64 {
             match self.stacks[current.0 as usize].clone() {
@@ -1032,14 +1694,35 @@ impl Checker {
         }
     }
 
-    fn note_refine(&mut self, stack: StackId, ctor: &str) {
-        let id = self.find_stack(stack);
-        if matches!(self.stacks[id.0 as usize], StackNode::Cons(_, _)) {
-            self.refinements.insert(id.0, ctor.to_string());
+    /// Propagate narrowed input variables into the input stacks of quotation
+    /// parameters on `scheme` (e.g. `keep`, `keep2`, `bi`, `tri`, `bis`, `bia`).
+    fn paint_refine_in_funs(&mut self, scheme: StackId, aligned: &HashMap<u32, Option<Refinement>>) {
+        if aligned.values().all(Option::is_none) {
+            return;
+        }
+        let mut current = self.find_stack(scheme);
+        for _ in 0..64 {
+            match self.stacks[current.0 as usize].clone() {
+                StackNode::Cons(rest, ty) => {
+                    let exposed = self.expose(ty);
+                    if let TyNode::Fun { input: q_in, .. } = self.tys[exposed.0 as usize].clone() {
+                        self.paint_refine(q_in, aligned);
+                    }
+                    current = self.find_stack(rest);
+                }
+                _ => break,
+            }
         }
     }
 
-    fn refinement_of(&self, stack: StackId) -> Option<String> {
+    fn note_refine(&mut self, stack: StackId, ctor: Refinement) {
+        let id = self.find_stack(stack);
+        if matches!(self.stacks[id.0 as usize], StackNode::Cons(_, _)) {
+            self.refinements.insert(id.0, ctor);
+        }
+    }
+
+    fn refinement_of(&self, stack: StackId) -> Option<Refinement> {
         let id = self.find_stack(stack);
         self.refinements.get(&id.0).cloned()
     }
@@ -1177,7 +1860,7 @@ fn file_key(path: &str) -> String {
 
 
 fn parsed_scheme(signature: &str) -> Scheme {
-    let source = format!(": w ( {signature} )\n  0\n");
+    let source = format!(".w ( {signature} ) [ 0 ] ::");
     let module = parse(&source, ParseMode::Source)
         .unwrap_or_else(|error| panic!("builtin `{signature}`: {}", error.message));
     match &module.items[0] {
@@ -1190,26 +1873,18 @@ fn parsed_scheme(signature: &str) -> Scheme {
 /// The classes are already in scope. A snippet that matches `Num` or `(Array Num)` needs them.
 #[cfg(test)]
 const SERVICE_CHECKS: &str = "\
-: foreign isNum ( b. b -- Bool )
-: foreign isInt ( b. b -- Bool )
-: foreign isStr ( b. b -- Bool )
-: foreign isBool ( b. b -- Bool )
-: foreign isUnit ( b. b -- Bool )
-: foreign isArray ( b. b -- Bool )
-: foreign everyArray ( a. (Array a) (a -- Bool) -- Bool )
-# Nullary Num
-  checkNullary = isNum
-# Nullary Int
-  checkNullary = isInt
-# Nullary Str
-  checkNullary = isStr
-# Nullary Bool
-  checkNullary = isBool
-# Nullary Unit
-  checkNullary = isUnit
-# Unary Array
-  checkUnary = isArray
-  checkUnary_1 = everyArray
-
+.isNum ( b. b -- Bool ) **
+.isInt ( b. b -- Bool ) **
+.isStr ( b. b -- Bool ) **
+.isBool ( b. b -- Bool ) **
+.isUnit ( b. b -- Bool ) **
+.isArray ( b. b -- Bool ) **
+.everyArray ( a. (Array a) (a -- Bool) -- Bool ) **
+( Nullary Num ) [ .checkNullary isNum ] #
+( Nullary Int ) [ .checkNullary isInt ] #
+( Nullary Str ) [ .checkNullary isStr ] #
+( Nullary Bool ) [ .checkNullary isBool ] #
+( Nullary Unit ) [ .checkNullary isUnit ] #
+( Unary Array ) [ .checkUnary isArray .checkUnary_1 everyArray ] #
 ";
 

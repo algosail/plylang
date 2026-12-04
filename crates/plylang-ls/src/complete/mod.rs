@@ -22,7 +22,7 @@ use items::{
     complete_alias, entry, export_names, import_names, import_paths, instance_classes,
     instance_methods, parsed_module, push, type_names, word_names,
 };
-use walk::{at_decl_column, in_comment, is_partial, replace_span, tokens_before, walk, Place, Walk};
+use walk::{in_comment, is_partial, replace_span, tokens_before, walk_full, Place, Walk};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompletionKind {
@@ -68,15 +68,14 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
         return items;
     }
     let partial = tokens.iter().find(|token| is_partial(token, offset));
-    let before = tokens_before(&tokens, offset, partial);
-    let walked = walk(&before);
-    let at_column_0 = at_decl_column(source, offset, partial);
+    let cursor_idx = partial
+        .and_then(|p| tokens.iter().position(|t| std::ptr::eq(t, p)))
+        .unwrap_or_else(|| tokens_before(&tokens, offset, None).len());
+    let walked = walk_full(&tokens, cursor_idx);
     let replace = replace_span(source, offset, partial);
-    let context = context_of(&walked, partial, at_column_0);
+    let context = context_of(&tokens, cursor_idx, &walked, partial);
     let mut items = match context {
         Context::None => Vec::new(),
-        Context::Keyword => keywords(path.to_string_lossy().ends_with(".d.ply"), replace),
-        Context::Modifier { foreign } => modifiers(foreign, replace),
         Context::ImportPath { quoted } => import_paths(path, replace, quoted),
         Context::ImportName {
             path: import,
@@ -102,29 +101,19 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
                 .filter(|item| item.kind != CompletionKind::Class)
                 .collect()
         }
-        Context::InstanceMethod {
-            classes,
-            seen,
-            keywords: with_keywords,
-        } => {
+        Context::InstanceMethod { classes, seen } => {
             let module = parsed_module(source, path, offset);
-            let mut items = if with_keywords {
-                keywords(path.to_string_lossy().ends_with(".d.ply"), replace)
-            } else {
-                Vec::new()
-            };
-            items.extend(instance_methods(
-                path,
-                module.as_ref(),
-                &classes,
-                &seen,
-                replace,
-            ));
-            items
+            instance_methods(path, module.as_ref(), &classes, &seen, replace)
+                .into_iter()
+                .map(|mut item| {
+                    item.insert = format!(".{}", item.label);
+                    item
+                })
+                .collect()
         }
         Context::Word => {
             let module = parsed_module(source, path, offset);
-            let mut items = word_names(path, module.as_ref(), replace);
+            let mut items = word_names(path, module.as_ref(), offset as u32, replace);
             for (name, detail) in reader_fields(path, source, offset) {
                 let label = format!("{name}>>");
                 push(
@@ -149,10 +138,6 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
 
 enum Context {
     None,
-    Keyword,
-    Modifier {
-        foreign: bool,
-    },
     ImportPath {
         quoted: bool,
     },
@@ -161,7 +146,7 @@ enum Context {
         seen: Vec<String>,
         closed: bool,
     },
-    /// Names this module can publish. `seen` is already written on the `@` line.
+    /// Names this module can publish. `seen` is already written on the `@` list.
     Export {
         seen: Vec<String>,
     },
@@ -177,26 +162,26 @@ enum Context {
     InstanceMethod {
         classes: Vec<String>,
         seen: Vec<String>,
-        keywords: bool,
     },
     Word,
 }
 
-fn context_of(walked: &Walk, partial: Option<&Token>, at_column_0: bool) -> Context {
+fn context_of(
+    tokens: &[Token],
+    cursor_idx: usize,
+    walked: &Walk,
+    partial: Option<&Token>,
+) -> Context {
     if matches!(partial.map(|token| &token.kind), Some(TokenKind::String(_)))
-        && matches!(walked.state, Place::Import)
+        && is_import_path(tokens, cursor_idx)
     {
         return Context::ImportPath { quoted: true };
     }
     match walked.state {
-        Place::ImportString | Place::ImportList if !walked.rename => Context::ImportName {
+        Place::ImportList => Context::ImportName {
             path: walked.path.clone(),
             seen: walked.seen.clone(),
             closed: walked.closed,
-        },
-        Place::Import => Context::ImportPath { quoted: false },
-        Place::Vis | Place::DefName => Context::Modifier {
-            foreign: walked.saw_foreign,
         },
         Place::Signature => Context::Type {
             vars: walked.vars.clone(),
@@ -213,54 +198,21 @@ fn context_of(walked: &Walk, partial: Option<&Token>, at_column_0: bool) -> Cont
         Place::InstanceBody => Context::InstanceMethod {
             classes: walked.classes.clone(),
             seen: walked.bound.clone(),
-            keywords: at_column_0,
         },
         Place::InstanceWord => Context::Word,
-        // A blank line at column 0 can start the next declaration.
-        // A name on this line, or after `@` on its line, is an export.
-        Place::Export if at_column_0 && partial.is_none() => Context::Keyword,
         Place::Export => Context::Export {
             seen: walked.seen.clone(),
         },
-        Place::Body if !at_column_0 => Context::Word,
-        // A term at column 0 is still a term. The brackets are not a new declaration.
-        Place::ProbePicture | Place::ProbeProgram => Context::Word,
-        Place::Top | Place::Body | Place::DataGap if at_column_0 => Context::Keyword,
-        _ => Context::None,
+        Place::Body | Place::ProbePicture | Place::Top => Context::Word,
+        Place::DataCtor => Context::None,
     }
-}
-
-fn keywords(interface: bool, replace: Span) -> Vec<Completion> {
-    let names: &[&str] = if interface {
-        &["@", "~", ";", "-", "&", "#", ":", "language"]
-    } else {
-        &["@", "~", ";", "-", "&", "#", ":"]
-    };
-    names
-        .iter()
-        .map(|name| entry(*name, *name, CompletionKind::Keyword, "", "", "0", replace))
-        .collect()
-}
-
-fn modifiers(saw_foreign: bool, replace: Span) -> Vec<Completion> {
-    let mut names = Vec::new();
-    if !saw_foreign {
-        names.push("foreign");
-    }
-    names
-        .into_iter()
-        .map(|name| entry(name, name, CompletionKind::Keyword, "", "", "0", replace))
-        .collect()
 }
 
 fn unclosed_import(source: &str, offset: usize) -> Option<Span> {
     let head = &source[..offset];
-    let start = head.rfind('~')?;
-    let after = &head[start + '~'.len_utf8()..];
-    let trimmed = after.trim_start_matches([' ', '\t']);
-    if !trimmed.starts_with('"') || trimmed[1..].contains('"') {
+    let quote_at = head.rfind('"')?;
+    if head[quote_at + 1..].contains('\n') {
         return None;
     }
-    let quote_at = head.len() - trimmed.len();
     Some(Span::new(quote_at + 1, offset))
 }

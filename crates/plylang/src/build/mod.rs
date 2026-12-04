@@ -63,13 +63,11 @@ pub use package::{
 };
 pub(crate) use package::{find_installed, module_path_of, open_package, walk_ply, Package};
 use package::{
-    apply_over, classify, find_ply_root, has_place, is_ply_source, kept_rel, module_key_of,
-    read_package, Spec,
+    apply_over, classify, find_ply_root, has_top_level_code, is_ply_source, kept_rel,
+    module_key_of, read_package, Spec,
 };
 use session::{Kind, Session, Unit};
 pub use watch::build_watch;
-
-use header::{apply_entry, entry_def};
 
 #[cfg(test)]
 use header::relative_specifier;
@@ -99,9 +97,6 @@ impl BuildError {
     }
 }
 
-
-/// Word that starts its module when Node runs the compiled file. Scheme `( -- Unit )`.
-const ENTRY_WORD: &str = "main";
 
 /// One `?` check the runner calls. The name is known before the program runs.
 #[derive(Clone)]
@@ -276,7 +271,7 @@ fn publishes(module: &Module) -> bool {
 /// `.js` is a program or a module that publishes a JavaScript value.
 /// `ply.entry` is loaded as a program even when `@` is empty.
 fn runtime_js(module: &Module, js: &str, is_entry: bool) -> bool {
-    if is_entry || entry_def(module).is_some() || has_place(module) {
+    if is_entry || has_top_level_code(module) {
         return true;
     }
     publishes(module) && js_has_export(js)
@@ -348,7 +343,7 @@ pub fn compile_with(dir: &Path, flags: &CompileFlags) -> Result<(), BuildError> 
         Some(raw) => session.package.root.join(kept_rel(&session.package, raw)?),
         None => session.package.out.join("script.js"),
     };
-    let call_main = session.prepare_page()?;
+    session.prepare_page()?;
     session.check_all()?;
     session.write_outputs()?;
     let entry = session
@@ -356,7 +351,7 @@ pub fn compile_with(dir: &Path, flags: &CompileFlags) -> Result<(), BuildError> 
         .entry
         .clone()
         .expect("compile package has ply.entry");
-    crate::bundle::write_page(&session.package.out, &entry, &script, call_main)
+    crate::bundle::write_page(&session.package.out, &entry, &script)
 }
 
 /// Package check: the same work as [`build`], without writing `.js` or `.d.ply`.
@@ -515,8 +510,7 @@ fn snippet_javascript(path: &Path) -> Result<String, BuildError> {
     let source = fs::read_to_string(path).map_err(|error| os_error(path, error))?;
     let module = parse(&source, mode_from_path(&path.to_string_lossy()))
         .map_err(|error| located(path, &source, error))?;
-    let js = crate::check::javascript(&module).map_err(|error| located(path, &source, error))?;
-    apply_entry(path, &source, &module, js)
+    crate::check::javascript(&module).map_err(|error| located(path, &source, error))
 }
 
 trait LoadedUnit {

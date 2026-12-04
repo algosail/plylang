@@ -1,16 +1,16 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
-    Class, Def, Exports, Import, ImportedName, Item, Module, Place, Scheme, Stack, StackEffect,
-    StackTail, Synonym, Term, TermNode, Type, Vis,
+    Class, Exports, Import, ImportedName, Item, Module, Scheme, Stack, StackEffect, Synonym, Term,
+    TermNode, Type, Var,
 };
 use crate::codes::Error;
 use crate::diagnostic::{Diagnostic, Related};
 use crate::span::Span;
 
 use super::{
-    file_key, Checker, CtorInfo, CtorWord, DataType, EffectId, KindId, KnownModule, Scope,
-    SemScheme, StackId, SynBody, TyId, TyNode,
+    file_key, Checker, CtorInfo, CtorWord, DataType, KindId, KnownModule, Scope, SemScheme,
+    StackId, SynBody, TyId, TyNode,
 };
 
 impl Checker {
@@ -43,8 +43,37 @@ impl Checker {
                 Item::Synonym(synonym) if list.has(&synonym.name) => {
                     (synonym.name_span, hidden_type(module, &synonym.rhs))
                 }
-                Item::Place(place) if list.has(&place.name) => {
-                    (place.name_span, hidden_type(module, &place.ty))
+                Item::Var(var) if list.has(&var.name) => {
+                    (var.name_span, hidden_type(module, &var.ty))
+                }
+                Item::Exec(terms) => {
+                    let mut hidden = None;
+                    let mut span = module.span;
+                    for term in terms {
+                        match &term.node {
+                            TermNode::VarDecl {
+                                name,
+                                name_span,
+                                ty: Some(ty),
+                                ..
+                            } if list.has(name) => {
+                                if let Some(h) = hidden_type(module, ty) {
+                                    hidden = Some(h);
+                                    span = *name_span;
+                                    break;
+                                }
+                            }
+                            TermNode::LocalDef(def) if list.has(&def.name) => {
+                                if let Some(h) = hidden_in_scheme(module, &def.scheme) {
+                                    hidden = Some(h);
+                                    span = def.name_span;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (span, hidden)
                 }
                 Item::Class(class)
                     if list.has(&class.name)
@@ -368,7 +397,8 @@ impl Checker {
                     Item::Def(_)
                     | Item::Class(_)
                     | Item::Instance(_)
-                    | Item::Place(_)
+                    | Item::Var(_)
+                    | Item::Exec(_)
                     | Item::Probe(_) => {}
                 }
             }
@@ -469,7 +499,8 @@ impl Checker {
                     Item::Def(_)
                     | Item::Class(_)
                     | Item::Instance(_)
-                    | Item::Place(_)
+                    | Item::Var(_)
+                    | Item::Exec(_)
                     | Item::Probe(_) => {}
                 }
             }
@@ -501,7 +532,8 @@ impl Checker {
                 Item::Def(_)
                 | Item::Class(_)
                 | Item::Instance(_)
-                | Item::Place(_)
+                | Item::Var(_)
+                | Item::Exec(_)
                 | Item::Probe(_) => {}
             }
         }
@@ -735,14 +767,10 @@ impl Checker {
             registered?;
             found = true;
         }
-        if let Some(place) = find_place(provider, remote) {
-            let mut place = place.clone();
-            place.name = local.to_string();
-            place.name_span = import.span;
-            place.body.clear();
+        if let Some((var_ty, var_span)) = find_var_type(provider, remote) {
             let saved = self.relax_visibility;
             self.relax_visibility = true;
-            let registered = self.register_place(&place);
+            let registered = self.register_var_ast(local, var_span, &var_ty);
             self.relax_visibility = saved;
             registered?;
             found = true;
@@ -885,127 +913,55 @@ impl Checker {
         Ok(())
     }
 
-    /// The reader is `( -- Type )`: one shared implicit tail, the same shape as
-    /// a parsed `( -- a )`. `=name` and `=>name` are terms, not words.
-    /// The stored type is elaborated as written, so a free variable is PL0058.
-    pub(super) fn register_place(&mut self, place: &Place) -> Result<(), Diagnostic> {
-        if self.builtin_words.contains(&place.name) {
-            return Err(self.error(
-                place.name_span,
-                Error::CannotRedefineBuiltin(place.name.clone()),
-            ));
-        }
-        if self.words.contains_key(&place.name) {
-            return Err(self.error(
-                place.name_span,
-                Error::DuplicateDefinition(place.name.clone()),
-            ));
-        }
+    /// Register a module variable whose AST type is known (interface `.d.ply` or explicit annotation).
+    pub(super) fn register_var_ast(
+        &mut self,
+        name: &str,
+        span: Span,
+        ty_ast: &Type,
+    ) -> Result<(), Diagnostic> {
         let mut scope = Scope::new();
-        let ty = self.elab_type(&place.ty, &mut scope, place.name_span)?;
-        // A fresh Empty would be `. -- . a` and would not unify with a word's
-        // implicit tail. One quantified tail is `( ..s -- ..s a )`.
-        let tail = self.fresh_tail(&mut scope, "", true);
-        let effect = self.implicit_effect(&mut scope);
-        let output = self.stack_cons(tail, ty);
-        self.words.insert(
-            place.name.clone(),
-            SemScheme {
-                tys: scope.quantified_tys,
-                tails: scope.quantified_tails,
-                constraints: Vec::new(),
-                input: tail,
-                output,
-                effect_vars: scope.quantified_effects,
-                effect,
-            },
-        );
-        self.places.insert(place.name.clone());
+        let ty = self.elab_type(ty_ast, &mut scope, span)?;
+        self.register_module_var(name, span, ty)
+    }
+
+    pub(super) fn register_module_var(
+        &mut self,
+        name: &str,
+        span: Span,
+        ty: TyId,
+    ) -> Result<(), Diagnostic> {
+        if self.builtin_words.contains(name) {
+            return Err(self.error(span, Error::CannotRedefineBuiltin(name.to_string())));
+        }
+        if self.words.contains_key(name) {
+            return Err(self.error(span, Error::DuplicateDefinition(name.to_string())));
+        }
+        let scheme = self.binding_scheme(ty);
+        self.words.insert(name.to_string(), scheme);
+        self.module_vars.insert(name.to_string(), ty);
         Ok(())
     }
 
-    /// A fresh copy of the stored type, the same way a read instantiates it.
-    pub(super) fn instantiate_place(
-        &mut self,
-        span: Span,
-        name: &str,
-    ) -> Result<(TyId, EffectId), Diagnostic> {
-        if !self.places.contains(name) {
-            return Err(self.error(span, Error::UndefinedPlace(name.to_string())));
-        }
-        let scheme = self.words.get(name).cloned().expect("a place has a reader");
-        let (_, output, effect, _) = self.instantiate_scheme(&scheme, false);
-        self.join_effect(effect, span)?;
-        let Some((_, ty)) = self.top_slot(output) else {
-            panic!("place {name} has no output");
-        };
-        Ok((ty, effect))
-    }
-
-    pub(super) fn check_place_set(
+    pub(super) fn check_var_set(
         &mut self,
         span: Span,
         name: &str,
         stack: StackId,
     ) -> Result<StackId, Diagnostic> {
-        let (ty, effect) = self.instantiate_place(span, name)?;
+        let var_ty = self
+            .local_vars
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(name).copied())
+            .or_else(|| self.module_vars.get(name).copied())
+            .ok_or_else(|| self.error(span, Error::UndefinedPlace(name.to_string())))?;
         let (rest, got) = self.pop_slot(stack, span)?;
-        self.unify_ty(got, ty)
+        self.unify_ty(got, var_ty)
             .map_err(|message| self.error(span, message))?;
+        let effect = self.effect_var();
         self.pending_here = Some((stack, rest, effect));
         Ok(rest)
-    }
-
-    /// Value under the quotation. The quotation runs on the stack under that
-    /// value, and its outputs are the result. The value is not restored.
-    pub(super) fn check_place_bind(
-        &mut self,
-        span: Span,
-        name: &str,
-        stack: StackId,
-    ) -> Result<StackId, Diagnostic> {
-        let (place_ty, place_effect) = self.instantiate_place(span, name)?;
-        let (below, func) = self.pop_slot(stack, span)?;
-        let (rest, value) = self.pop_slot(below, span)?;
-        self.unify_ty(value, place_ty)
-            .map_err(|message| self.error(span, message))?;
-        let func = self.expose(func);
-        if !matches!(
-            self.tys[func.0 as usize],
-            TyNode::Var | TyNode::Fun { .. }
-        ) {
-            return Err(self.error(
-                span,
-                Error::TypeMismatch {
-                    expected: "a quotation".to_string(),
-                    found: self.show_ty(func),
-                },
-            ));
-        }
-        let output = self.stack_var();
-        let effect = self.effect_var();
-        let expected = self.ty_fun(rest, output, effect);
-        self.unify_ty(func, expected)
-            .map_err(|message| self.error(span, message))?;
-        self.settle_ready_fields()?;
-        self.settle_deferred_quotes()?;
-        self.settle_ready_fields()?;
-        self.join_effect(effect, span)?;
-        let _ = place_effect;
-        self.pending_here = Some((stack, output, effect));
-        Ok(output)
-    }
-
-    pub(super) fn reject_unready_place(
-        &self,
-        place: &Place,
-        unready: &HashSet<String>,
-        graph: &HashMap<String, BTreeSet<String>>,
-    ) -> Result<(), Diagnostic> {
-        if let Some((span, name)) = unready_mention(&place.body, unready, graph) {
-            return Err(self.error(span, Error::PlaceNotReady(name)));
-        }
-        Ok(())
     }
 
 }
@@ -1110,33 +1066,6 @@ pub(super) fn hidden_local(module: &Module, name: &str) -> Option<String> {
     }
 }
 
-pub(super) fn place_def(place: &Place) -> Def {
-    Def {
-        span: place.span,
-        name_span: place.name_span,
-        vis: Vis::PUBLIC,
-        name: place.name.clone(),
-        scheme: Scheme {
-            vars: Vec::new(),
-            constraints: Vec::new(),
-            effect: StackEffect {
-                input: Stack {
-                    tail: StackTail::Empty,
-                    items: Vec::new(),
-                },
-                output: Stack {
-                    tail: StackTail::Empty,
-                    items: vec![place.ty.clone()],
-                },
-                effects: None,
-            },
-        },
-        body: place.body.clone(),
-        clauses: Vec::new(),
-        doc: place.doc.clone(),
-    }
-}
-
 pub(super) fn unready_mention(
     terms: &[Term],
     unready: &HashSet<String>,
@@ -1144,15 +1073,13 @@ pub(super) fn unready_mention(
 ) -> Option<(Span, String)> {
     for term in terms {
         match &term.node {
-            TermNode::Word(name) | TermNode::PlaceSet(name) | TermNode::PlaceBind(name)
-                if unready.contains(name) =>
-            {
+            TermNode::Word(name) | TermNode::VarSet { name, .. } if unready.contains(name) => {
                 return Some((term.span, name.clone()));
             }
             TermNode::Word(name) => {
-                if let Some(places) = graph.get(name) {
-                    if let Some(place) = places.iter().find(|place| unready.contains(*place)) {
-                        return Some((term.span, place.clone()));
+                if let Some(vars) = graph.get(name) {
+                    if let Some(var) = vars.iter().find(|var| unready.contains(*var)) {
+                        return Some((term.span, var.clone()));
                     }
                 }
             }
@@ -1161,46 +1088,50 @@ pub(super) fn unready_mention(
                     return Some(found);
                 }
             }
+            TermNode::Match(clauses) => {
+                for clause in clauses {
+                    if let Some(found) = unready_mention(&clause.body, unready, graph) {
+                        return Some(found);
+                    }
+                }
+            }
             _ => {}
         }
     }
     None
 }
 
-/// Places a word can reach through its body and the words it calls.
-pub(super) fn place_graph(module: &Module) -> HashMap<String, BTreeSet<String>> {
-    let place_names: HashSet<String> = module
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Place(place) => Some(place.name.clone()),
-            _ => None,
-        })
+/// Module variables a word can reach through its body and the words it calls.
+pub(super) fn var_graph(module: &Module) -> HashMap<String, BTreeSet<String>> {
+    let var_names: HashSet<String> = module
+        .top_var_decls()
+        .into_iter()
+        .map(|(name, _, _, _)| name.to_string())
         .collect();
     let mut direct: HashMap<String, (BTreeSet<String>, BTreeSet<String>)> = HashMap::new();
     for item in &module.items {
         let Item::Def(def) = item else {
             continue;
         };
-        let mut places = BTreeSet::new();
+        let mut vars = BTreeSet::new();
         let mut calls = BTreeSet::new();
-        collect_place_uses(&def.body, &place_names, &mut places, &mut calls);
+        collect_var_uses(&def.body, &var_names, &mut vars, &mut calls);
         for clause in &def.clauses {
-            collect_place_uses(&clause.body, &place_names, &mut places, &mut calls);
+            collect_var_uses(&clause.body, &var_names, &mut vars, &mut calls);
         }
-        direct.insert(def.name.clone(), (places, calls));
+        direct.insert(def.name.clone(), (vars, calls));
     }
     let mut graph = HashMap::new();
     for name in direct.keys() {
         let mut seen = HashSet::new();
         let mut found = BTreeSet::new();
-        walk_places(name, &direct, &mut seen, &mut found);
+        walk_vars(name, &direct, &mut seen, &mut found);
         graph.insert(name.clone(), found);
     }
     graph
 }
 
-pub(super) fn walk_places(
+pub(super) fn walk_vars(
     name: &str,
     direct: &HashMap<String, (BTreeSet<String>, BTreeSet<String>)>,
     seen: &mut HashSet<String>,
@@ -1209,34 +1140,43 @@ pub(super) fn walk_places(
     if !seen.insert(name.to_string()) {
         return;
     }
-    let Some((places, calls)) = direct.get(name) else {
+    let Some((vars, calls)) = direct.get(name) else {
         return;
     };
-    found.extend(places.iter().cloned());
+    found.extend(vars.iter().cloned());
     let calls: Vec<String> = calls.iter().cloned().collect();
     for call in calls {
-        walk_places(&call, direct, seen, found);
+        walk_vars(&call, direct, seen, found);
     }
 }
 
-pub(super) fn collect_place_uses(
+pub(super) fn collect_var_uses(
     terms: &[Term],
-    place_names: &HashSet<String>,
-    places: &mut BTreeSet<String>,
+    var_names: &HashSet<String>,
+    vars: &mut BTreeSet<String>,
     calls: &mut BTreeSet<String>,
 ) {
     for term in terms {
         match &term.node {
-            TermNode::Word(name) | TermNode::PlaceSet(name) | TermNode::PlaceBind(name)
-                if place_names.contains(name) =>
-            {
-                places.insert(name.clone());
+            TermNode::Word(name) | TermNode::VarSet { name, .. } if var_names.contains(name) => {
+                vars.insert(name.clone());
             }
             TermNode::Word(name) => {
                 calls.insert(name.clone());
             }
             TermNode::Quote(inner) | TermNode::Array(inner) => {
-                collect_place_uses(inner, place_names, places, calls);
+                collect_var_uses(inner, var_names, vars, calls);
+            }
+            TermNode::Match(clauses) => {
+                for clause in clauses {
+                    collect_var_uses(&clause.body, var_names, vars, calls);
+                }
+            }
+            TermNode::LocalDef(def) => {
+                collect_var_uses(&def.body, var_names, vars, calls);
+                for clause in &def.clauses {
+                    collect_var_uses(&clause.body, var_names, vars, calls);
+                }
             }
             _ => {}
         }
@@ -1395,15 +1335,24 @@ pub(super) fn data_of_ctor<'a>(module: &'a Module, name: &str) -> Option<&'a cra
 }
 
 pub(super) fn find_def<'a>(module: &'a Module, name: &str) -> Option<&'a crate::ast::Def> {
-    module.items.iter().find_map(|item| match item {
-        Item::Def(def) if def.name == name => Some(def),
-        _ => None,
-    })
+    module.top_defs().into_iter().find(|def| def.name == name)
 }
 
-pub(super) fn find_place<'a>(module: &'a Module, name: &str) -> Option<&'a Place> {
+pub(super) fn find_var_type(module: &Module, name: &str) -> Option<(Type, Span)> {
+    for (vname, span, ty, _) in module.top_var_decls() {
+        if vname == name {
+            if let Some(ty) = ty {
+                return Some((ty.clone(), span));
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+pub(super) fn find_var<'a>(module: &'a Module, name: &str) -> Option<&'a Var> {
     module.items.iter().find_map(|item| match item {
-        Item::Place(place) if place.name == name => Some(place),
+        Item::Var(var) if var.name == name => Some(var),
         _ => None,
     })
 }

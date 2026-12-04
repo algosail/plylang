@@ -9,40 +9,13 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
         index: 0,
         line_start_at: 0,
         at_line_start: true,
-        group_depth: 0,
     };
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
     loop {
-        lexer.skip_ignored();
+        lexer.skip_ignored(&mut tokens);
         if lexer.eof() {
             tokens.push(lexer.make(TokenKind::Eof, lexer.index, lexer.index));
             break;
-        }
-        let ch = lexer.peek().expect("eof checked");
-        if ch == '\n' || ch == '\r' {
-            let start = lexer.index;
-            lexer.bump();
-            if ch == '\r' && lexer.peek() == Some('\n') {
-                lexer.bump();
-            }
-            let line_blank = lexer.source[lexer.line_start_at..start]
-                .chars()
-                .all(|ch| ch == ' ' || ch == '\t');
-            lexer.line_start_at = lexer.index;
-            lexer.at_line_start = true;
-            let only_breaks = tokens.iter().all(|token| token.kind == TokenKind::Newline);
-            let previous_break = tokens
-                .last()
-                .is_some_and(|token| token.kind == TokenKind::Newline);
-            let doc_before = tokens
-                .iter()
-                .rev()
-                .find(|token| token.kind != TokenKind::Newline)
-                .is_some_and(|token| matches!(token.kind, TokenKind::Doc(_)));
-            if !only_breaks && !previous_break || (previous_break && doc_before && line_blank) {
-                tokens.push(lexer.make(TokenKind::Newline, start, lexer.index));
-            }
-            continue;
         }
         tokens.push(lexer.next_token()?);
     }
@@ -54,8 +27,6 @@ struct Lexer<'a> {
     index: usize,
     line_start_at: usize,
     at_line_start: bool,
-    /// Round parentheses. Outside them `.` is a comment. Inside, it is scheme syntax.
-    group_depth: u32,
 }
 
 impl<'a> Lexer<'a> {
@@ -82,27 +53,40 @@ impl<'a> Lexer<'a> {
         ch
     }
 
-    /// `..` at the first non-space of a line is a doc comment, indented or not.
     fn only_indent_before(&self, start: usize) -> bool {
         self.source[self.line_start_at..start]
             .chars()
             .all(|ch| ch == ' ' || ch == '\t')
     }
 
-    fn skip_ignored(&mut self) {
+    fn skip_ignored(&mut self, tokens: &mut Vec<Token>) {
         loop {
             match self.peek() {
                 Some(' ' | '\t') => {
                     self.bump();
                 }
-                Some('.')
-                    if self.group_depth == 0
-                        && self.peek_at(1) == Some('.')
-                        && self.only_indent_before(self.index) =>
-                {
-                    break
+                Some('\n' | '\r') => {
+                    let start = self.index;
+                    let ch = self.bump();
+                    if ch == '\r' && self.peek() == Some('\n') {
+                        self.bump();
+                    }
+                    let line_blank = self.source[self.line_start_at..start]
+                        .chars()
+                        .all(|c| c == ' ' || c == '\t');
+                    if line_blank {
+                        // A blank line detaches any pending `//` doc comment block.
+                        while matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Doc(_))) {
+                            tokens.pop();
+                        }
+                    }
+                    self.line_start_at = self.index;
+                    self.at_line_start = true;
                 }
-                Some('.') if self.group_depth == 0 => {
+                Some('/') if self.peek_at(1) == Some('/') && self.only_indent_before(self.index) => {
+                    break;
+                }
+                Some('/') => {
                     self.bump();
                     while let Some(ch) = self.peek() {
                         if ch == '\n' || ch == '\r' {
@@ -119,7 +103,7 @@ impl<'a> Lexer<'a> {
     fn make(&mut self, kind: TokenKind, start: usize, end: usize) -> Token {
         let line_start = self.at_line_start;
         let col = start.saturating_sub(self.line_start_at) as u32;
-        if !matches!(kind, TokenKind::Newline | TokenKind::Eof) {
+        if !matches!(kind, TokenKind::Eof) {
             self.at_line_start = false;
         }
         Token {
@@ -146,27 +130,22 @@ impl<'a> Lexer<'a> {
         let start = self.index;
         let ch = self.bump();
         let kind = match ch {
-            '(' => {
-                self.group_depth += 1;
-                TokenKind::LParen
-            }
-            ')' => {
-                self.group_depth = self.group_depth.saturating_sub(1);
-                TokenKind::RParen
-            }
+            '(' => TokenKind::LParen,
+            ')' => TokenKind::RParen,
             '[' => TokenKind::LBrack,
             ']' => TokenKind::RBrack,
+            ':' if self.peek() == Some(':') => {
+                self.bump();
+                TokenKind::ColonColon
+            }
             ':' => TokenKind::Colon,
+            '*' if self.peek() == Some('*') => {
+                self.bump();
+                TokenKind::StarStar
+            }
+            '*' => TokenKind::Star,
             ',' => TokenKind::Comma,
             '|' => TokenKind::Pipe,
-            // `=>name` and `=name` are one word. A space leaves `=>` or `=`.
-            '=' if self.peek() == Some('>') && self.peek_at(1).is_some_and(is_ident_start) => {
-                self.bump();
-                TokenKind::PlaceBind(self.glued_place_name())
-            }
-            '=' if self.peek().is_some_and(is_ident_start) => {
-                TokenKind::PlaceSet(self.glued_place_name())
-            }
             '=' if self.peek() == Some('>') => {
                 self.bump();
                 TokenKind::FatArrow
@@ -189,16 +168,12 @@ impl<'a> Lexer<'a> {
             }
             '>' => TokenKind::RAngle,
             '@' => TokenKind::Export,
-            // Declaration runes. `-` at column 0 is a synonym; other dashes stay in `dash`.
             '~' => TokenKind::Import,
             ';' => TokenKind::Data,
             '&' => TokenKind::Class,
             '#' => TokenKind::Instance,
             '?' => TokenKind::Probe,
-            '.' if self.group_depth == 0 && self.only_indent_before(start) => {
-                return self.doc_line(start)
-            }
-            '.' if self.group_depth == 0 => return self.dot(start),
+            '/' => return self.doc_line(start),
             '.' => return self.dot(start),
             '"' => return self.string(start),
             '-' => return self.dash(start),
@@ -207,7 +182,7 @@ impl<'a> Lexer<'a> {
                 while self.peek().is_some_and(is_ident_continue) {
                     self.bump();
                 }
-                // `name>>` reads a field. A space before `>>` leaves the name and two angles.
+                // `name>>` reads a field or unpacks a constructor (`Sum>>`).
                 if self.peek() == Some('>') && self.peek_at(1) == Some('>') {
                     let text = self.source[start..self.index].to_string();
                     self.bump();
@@ -224,33 +199,9 @@ impl<'a> Lexer<'a> {
         Ok(self.make(kind, start, self.index))
     }
 
-    /// The identifier glued to `=` or `=>`. `Alias:name` stays one name.
-    fn glued_place_name(&mut self) -> String {
-        let name_at = self.index;
-        while self.peek().is_some_and(is_ident_continue) {
-            self.bump();
-        }
-        let mut name = self.source[name_at..self.index].to_string();
-        let upper = name
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_uppercase());
-        if upper && self.peek() == Some(':') && self.peek_at(1).is_some_and(is_ident_start) {
-            self.bump();
-            name.push(':');
-            let rest_at = self.index;
-            while self.peek().is_some_and(is_ident_continue) {
-                self.bump();
-            }
-            name.push_str(&self.source[rest_at..self.index]);
-        }
-        name
-    }
-
-    /// `..` at the start of a line, outside parentheses. Indent is allowed.
-    /// One leading space after the marker is not part of the text.
+    /// `//` at the first non-space of a line. One leading space is stripped.
     fn doc_line(&mut self, start: usize) -> Result<Token, Diagnostic> {
-        if self.peek() != Some('.') {
+        if self.peek() != Some('/') {
             return Err(self.error(start, Error::UnexpectedCharacter));
         }
         self.bump();
@@ -331,6 +282,27 @@ impl<'a> Lexer<'a> {
             }
             return Ok(self.make(TokenKind::All, start, self.index));
         }
+        if self.peek().is_some_and(is_ident_start) {
+            let name_at = self.index;
+            while self.peek().is_some_and(is_ident_continue) {
+                self.bump();
+            }
+            let mut name = self.source[name_at..self.index].to_string();
+            let upper = name
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase());
+            if upper && self.peek() == Some(':') && self.peek_at(1).is_some_and(is_ident_start) {
+                self.bump();
+                name.push(':');
+                let rest_at = self.index;
+                while self.peek().is_some_and(is_ident_continue) {
+                    self.bump();
+                }
+                name.push_str(&self.source[rest_at..self.index]);
+            }
+            return Ok(self.make(TokenKind::Sym(name), start, self.index));
+        }
         Ok(self.make(TokenKind::Dot, start, self.index))
     }
 
@@ -346,17 +318,10 @@ impl<'a> Lexer<'a> {
         if self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             return self.number(start);
         }
-        // `- Age` at column 0 is a synonym. `a - b` stays a stray dash.
-        if start == self.line_start_at {
-            return Ok(self.make(TokenKind::Type, start, self.index));
-        }
-        Err(self.error(start, Error::StrayDash))
+        Ok(self.make(TokenKind::Type, start, self.index))
     }
 
     fn number(&mut self, start: usize) -> Result<Token, Diagnostic> {
-        // `next_token` has consumed the first digit. `dash` has consumed only
-        // the minus, so the first digit is still ahead. `00` stays decimal.
-        // A fraction or an exponent is not part of a based literal.
         let signed = self.source[start..].starts_with('-');
         if signed {
             if self.peek() == Some('0') {
@@ -413,8 +378,6 @@ impl<'a> Lexer<'a> {
         self.finish_number(start, false)
     }
 
-    /// Digits of one base. `_` stands only between two of those digits.
-    /// The first digit may already have been consumed.
     fn separated_digits(
         &mut self,
         start: usize,
@@ -439,7 +402,6 @@ impl<'a> Lexer<'a> {
     }
 
     /// `1n` is Int. `1name` stays the number `1` and the name `name`.
-    /// A fraction or an exponent is always Number: the suffix is not part of it.
     fn finish_number(&mut self, start: usize, float: bool) -> Result<Token, Diagnostic> {
         if !float && self.peek() == Some('n') && !self.peek_at(1).is_some_and(is_ident_continue) {
             let digits_end = self.index;
@@ -508,58 +470,70 @@ mod tests {
     }
 
     #[test]
-    fn stack_arrow_is_not_a_comment() {
-        let kinds = spell("Int -- Int . gone\n");
+    fn comments_docs_and_symbols() {
+        let kinds = spell("Int -- Int / gone\n");
         assert_eq!(
             kinds,
             vec![
                 "Ident(\"Int\")".to_string(),
                 "StackArrow".to_string(),
                 "Ident(\"Int\")".to_string(),
-                "Newline".to_string(),
             ]
         );
-        let quoted = &tokenize("\"keep . this\"").unwrap()[0];
+        let quoted = &tokenize("\"keep / this\"").unwrap()[0];
         assert_eq!(
             quoted.kind,
-            crate::token::TokenKind::String("keep . this".to_string())
+            crate::token::TokenKind::String("keep / this".to_string())
         );
-        let error = tokenize("// nope").unwrap_err();
-        assert_eq!(error.message, "unexpected character");
         assert_eq!(
-            spell("; Maybe\n"),
+            spell("// Copy the top.\n/ note\n.double\n"),
             vec![
+                "Doc(\"Copy the top.\")".to_string(),
+                "Sym(\"double\")".to_string(),
+            ]
+        );
+        assert_eq!(
+            spell("  // The remainder.\n.rem\n"),
+            vec![
+                "Doc(\"The remainder.\")".to_string(),
+                "Sym(\"rem\")".to_string(),
+            ]
+        );
+        let mid = spell("eq // gone\n");
+        assert_eq!(mid, vec!["Ident(\"eq\")".to_string()]);
+        // Blank line detaches preceding doc block.
+        assert_eq!(
+            spell("// dropped\n\n.kept\n"),
+            vec!["Sym(\"kept\")".to_string()]
+        );
+        // Empty doc line keeps the doc block attached.
+        assert_eq!(
+            spell("// Line 1.\n//\n// Line 2.\n.kept\n"),
+            vec![
+                "Doc(\"Line 1.\")".to_string(),
+                "Doc(\"\")".to_string(),
+                "Doc(\"Line 2.\")".to_string(),
+                "Sym(\"kept\")".to_string(),
+            ]
+        );
+        assert_eq!(
+            spell(".inc .Maybe .Mod:counter :: : * ** ; == - & # ~ @ ?"),
+            vec![
+                "Sym(\"inc\")".to_string(),
+                "Sym(\"Maybe\")".to_string(),
+                "Sym(\"Mod:counter\")".to_string(),
+                "ColonColon".to_string(),
+                "Colon".to_string(),
+                "Star".to_string(),
+                "StarStar".to_string(),
                 "Data".to_string(),
-                "Ident(\"Maybe\")".to_string(),
-                "Newline".to_string(),
-            ]
-        );
-        assert_eq!(
-            spell(".. Copy the top.\n. note\n"),
-            vec!["Doc(\"Copy the top.\")".to_string(), "Newline".to_string(),]
-        );
-        assert_eq!(
-            spell("  .. The remainder.\n"),
-            vec!["Doc(\"The remainder.\")".to_string(), "Newline".to_string(),]
-        );
-        let mid = spell("eq .. gone\n");
-        assert!(mid.iter().all(|kind| !kind.starts_with("Doc")), "{mid:?}");
-        assert_eq!(
-            spell(".. kept\n\ndef\n"),
-            vec![
-                "Doc(\"kept\")".to_string(),
-                "Newline".to_string(),
-                "Newline".to_string(),
-                "Ident(\"def\")".to_string(),
-                "Newline".to_string(),
-            ]
-        );
-        assert_eq!(
-            spell("1. hidden\n2"),
-            vec![
-                "Number(\"1\")".to_string(),
-                "Newline".to_string(),
-                "Number(\"2\")".to_string(),
+                "EqEq".to_string(),
+                "Type".to_string(),
+                "Class".to_string(),
+                "Instance".to_string(),
+                "Import".to_string(),
+                "Export".to_string(),
+                "Probe".to_string(),
             ]
         );
     }
@@ -571,10 +545,10 @@ mod tests {
         assert!(kinds.iter().any(|kind| kind == "Number(\"1.5\")"));
         assert!(kinds.iter().any(|kind| kind == "Number(\"1e10\")"));
         assert_eq!(
-            spell("(1.) 1n -1n 1name >>age"),
+            spell("(a.) 1n -1n 1name >>age"),
             vec![
                 "LParen".to_string(),
-                "Number(\"1\")".to_string(),
+                "Ident(\"a\")".to_string(),
                 "Dot".to_string(),
                 "RParen".to_string(),
                 "Int(\"1\")".to_string(),
@@ -587,10 +561,11 @@ mod tests {
         assert!(kinds.iter().any(|kind| kind == "Tail(\"s\")"));
         assert!(kinds.iter().any(|kind| kind == "Field(\"name\")"));
         assert_eq!(
-            spell(">>age name>>"),
+            spell(">>age name>> Sum>>"),
             vec![
                 "FieldSet(\"age\")".to_string(),
                 "Field(\"name\")".to_string(),
+                "Field(\"Sum\")".to_string(),
             ]
         );
         for source in [
@@ -602,29 +577,12 @@ mod tests {
             "++",
             "{ name: 1 }",
             "}",
-            "*",
         ] {
             let error = tokenize(source).unwrap_err();
             assert_eq!(error.message, "unexpected character", "{source}");
         }
         assert!(kinds.iter().any(|kind| kind == "Dot"));
         assert!(kinds.iter().any(|kind| kind == "All"));
-        let commented = spell("~ \"Data/Bus\" ..\n");
-        assert!(
-            !commented
-                .iter()
-                .any(|kind| kind == "All" || kind.starts_with("Doc")),
-            "{commented:?}"
-        );
-        let inside = spell("(\n..s\n)");
-        assert!(
-            inside.iter().any(|kind| kind == "Tail(\"s\")"),
-            "{inside:?}"
-        );
-        assert!(
-            !inside.iter().any(|kind| kind.starts_with("Doc")),
-            "{inside:?}"
-        );
         assert_eq!(
             spell("< < dup > > <= => >>age name>> eq = eqInt"),
             vec![
@@ -672,14 +630,6 @@ mod tests {
                 "Int(\"0\")".to_string(),
             ]
         );
-        assert_eq!(
-            spell("0b1.1\n0n"),
-            vec![
-                "Number(\"0b1\")".to_string(),
-                "Newline".to_string(),
-                "Int(\"0\")".to_string(),
-            ]
-        );
         for (source, message) in [
             ("0b", "expected binary digits"),
             ("0b2", "expected binary digits"),
@@ -709,8 +659,6 @@ mod tests {
         assert_eq!(error.message, "unterminated string");
         let error = tokenize(r#""\q""#).unwrap_err();
         assert_eq!(error.message, "unknown string escape");
-        let error = tokenize("a - x").unwrap_err();
-        assert_eq!(error.message, "stray '-'");
         assert_eq!(
             spell("x y -> y"),
             vec![
@@ -720,13 +668,14 @@ mod tests {
                 "Ident(\"y\")".to_string(),
             ]
         );
-        assert_eq!(spell("::"), vec!["Colon".to_string(), "Colon".to_string(),]);
         assert_eq!(
-            spell("- Age\n"),
+            spell(".Human ( Person ) -"),
             vec![
+                "Sym(\"Human\")".to_string(),
+                "LParen".to_string(),
+                "Ident(\"Person\")".to_string(),
+                "RParen".to_string(),
                 "Type".to_string(),
-                "Ident(\"Age\")".to_string(),
-                "Newline".to_string(),
             ]
         );
     }

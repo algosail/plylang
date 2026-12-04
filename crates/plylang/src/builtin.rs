@@ -37,6 +37,8 @@ pub enum Lowering {
     Quote,
     /// Push the value under the quotation, then run the quotation.
     Cons,
+    /// Throw an error with the message on top of the stack and stop execution.
+    Throw,
 }
 
 pub struct Word {
@@ -267,6 +269,12 @@ pub const WORDS: &[Word] = &[
         "..s Bool (..s -- ..t) (..s -- ..t) -- ..t",
         "Pops a `Bool` and two quotations. The `true` branch is pushed first, so the `false` branch is on top.",
         Lowering::If,
+    ),
+    w(
+        "throw",
+        "..s Str -- ..t",
+        "Throws an error with the message on top of the stack and stops execution.",
+        Lowering::Throw,
     ),
 ];
 

@@ -3,11 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
-use plylang::ast::{Clause, Item, Module, Term, TermNode};
+use plylang::ast::{Item, Module, Term, TermNode};
 use plylang::{load_surface, provider_file, read_module};
 use crate::complete::{is_import_path, name_space_at, NameSpace};
 use plylang::lexer::tokenize;
-use plylang::{is_lower, is_upper, parse};
+use plylang::{is_lower, is_upper, parse_recovering};
 use plylang::mode_from_path;
 use plylang::span::{byte_offset, Span};
 use plylang::surface::{self, Found};
@@ -29,12 +29,14 @@ pub fn definition(source: &str, path: &Path, line: u32, character: u32) -> Optio
     let offset = byte_offset(source, line, character);
     let tokens = tokenize(source).ok()?;
     let path_text = path.to_string_lossy();
-    let module = parse(source, mode_from_path(&path_text)).ok()?;
+    let (Some(module), _) = parse_recovering(source, mode_from_path(&path_text)) else {
+        return None;
+    };
     let index = tokens.iter().position(|token| {
         token.span.start <= offset
             && offset < token.span.end
             && match &token.kind {
-                TokenKind::Ident(_) | TokenKind::String(_) => true,
+                TokenKind::Ident(_) | TokenKind::Sym(_) | TokenKind::String(_) => true,
                 TokenKind::Field(name) => is_upper(name),
                 _ => false,
             }
@@ -44,14 +46,15 @@ pub fn definition(source: &str, path: &Path, line: u32, character: u32) -> Optio
         TokenKind::Ident(name) => {
             let name = qualified_name(&tokens, index, name);
             let space = name_space_at(&tokens, index);
-            resolve(path, &module, &tokens, offset, &name, space)
+            resolve(path, &module, offset, &name, space)
+        }
+        TokenKind::Sym(name) => {
+            let space = name_space_at(&tokens, index);
+            resolve(path, &module, offset, name, space)
         }
         TokenKind::Field(name) if is_upper(name) => {
             let name = qualified_name(&tokens, index, name);
-            resolve(path, &module, &tokens, offset, &name, NameSpace::Value)
-        }
-        TokenKind::PlaceSet(name) | TokenKind::PlaceBind(name) => {
-            resolve(path, &module, &tokens, offset, name, NameSpace::Value)
+            resolve(path, &module, offset, &name, NameSpace::Value)
         }
         _ => None,
     }
@@ -81,7 +84,16 @@ fn module_anchor(module: &Module) -> Span {
             Item::Data(data) => return data.name_span,
             Item::Synonym(synonym) => return synonym.name_span,
             Item::Def(def) => return def.name_span,
-            Item::Place(place) => return place.name_span,
+            Item::Var(var) => return var.name_span,
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def) => return def.name_span,
+                        TermNode::VarDecl { name_span, .. } => return *name_span,
+                        _ => {}
+                    }
+                }
+            }
             Item::Class(class) => return class.name_span,
             Item::Instance(instance) => return instance.span,
             Item::Probe(probe) => return probe.span,
@@ -93,7 +105,6 @@ fn module_anchor(module: &Module) -> Span {
 fn resolve(
     path: &Path,
     module: &Module,
-    tokens: &[Token],
     offset: u32,
     name: &str,
     space: NameSpace,
@@ -102,15 +113,15 @@ fn resolve(
         NameSpace::Type | NameSpace::Class => {
             local_type(path, module, name).or_else(|| imported(path, module, name, Target::Type))
         }
-        NameSpace::Value => local_value(path, module, tokens, offset, name)
+        NameSpace::Value => local_value(path, module, offset, name)
             .or_else(|| imported(path, module, name, Target::Value))
             .or_else(|| local_type(path, module, name))
             .or_else(|| imported(path, module, name, Target::Type)),
         NameSpace::Either if is_upper(name) => local_type(path, module, name)
             .or_else(|| imported(path, module, name, Target::Type))
-            .or_else(|| local_value(path, module, tokens, offset, name))
+            .or_else(|| local_value(path, module, offset, name))
             .or_else(|| imported(path, module, name, Target::Value)),
-        NameSpace::Either => local_value(path, module, tokens, offset, name)
+        NameSpace::Either => local_value(path, module, offset, name)
             .or_else(|| imported(path, module, name, Target::Value))
             .or_else(|| local_type(path, module, name))
             .or_else(|| imported(path, module, name, Target::Type)),
@@ -120,13 +131,12 @@ fn resolve(
 fn local_value(
     path: &Path,
     module: &Module,
-    tokens: &[Token],
     offset: u32,
     name: &str,
 ) -> Option<Definition> {
-    local_binder(module, tokens, offset, name)
+    local_binder(module, offset, name)
         .or_else(|| def_span(module, name))
-        .or_else(|| place_span(module, name))
+        .or_else(|| var_span(module, name))
         .or_else(|| ctor_span(module, name))
         .or_else(|| method_span(module, name))
         .map(|span| here(path, span))
@@ -198,7 +208,7 @@ fn qualified_name(tokens: &[Token], index: usize, name: &str) -> String {
 fn found_span(found: &Found, name: &str, target: Target) -> Option<Span> {
     match (found, target) {
         (Found::Def(def), Target::Value) if def.name == name => Some(def.name_span),
-        (Found::Place(place), Target::Value) if place.name == name => Some(place.name_span),
+        (Found::Var(var), Target::Value) if var.name == name => Some(var.name_span),
         (Found::Data(data), Target::Type) if data.name == name => Some(data.name_span),
         (Found::Data(data), Target::Value) => data
             .ctors
@@ -217,17 +227,46 @@ fn found_span(found: &Found, name: &str, target: Target) -> Option<Span> {
 }
 
 fn def_span(module: &Module, name: &str) -> Option<Span> {
-    module.items.iter().find_map(|item| match item {
-        Item::Def(def) if def.name == name => Some(def.name_span),
-        _ => None,
-    })
+    for item in &module.items {
+        match item {
+            Item::Def(def) if def.name == name => return Some(def.name_span),
+            Item::Exec(terms) => {
+                for term in terms {
+                    if let TermNode::LocalDef(def) = &term.node {
+                        if def.name == name {
+                            return Some(def.name_span);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
-fn place_span(module: &Module, name: &str) -> Option<Span> {
-    module.items.iter().find_map(|item| match item {
-        Item::Place(place) if place.name == name => Some(place.name_span),
-        _ => None,
-    })
+fn var_span(module: &Module, name: &str) -> Option<Span> {
+    for item in &module.items {
+        match item {
+            Item::Var(var) if var.name == name => return Some(var.name_span),
+            Item::Exec(terms) => {
+                for term in terms {
+                    if let TermNode::VarDecl {
+                        name: vname,
+                        name_span,
+                        ..
+                    } = &term.node
+                    {
+                        if vname == name {
+                            return Some(*name_span);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn data_span(module: &Module, name: &str) -> Option<Span> {
@@ -273,8 +312,8 @@ fn method_span(module: &Module, name: &str) -> Option<Span> {
     })
 }
 
-/// A quotation binder inside the cursor wins over the equation that contains it.
-fn local_binder(module: &Module, tokens: &[Token], offset: u32, name: &str) -> Option<Span> {
+/// A local declaration (`.x :`, `.f ::`) inside the cursor wins over outer definitions.
+fn local_binder(module: &Module, offset: u32, name: &str) -> Option<Span> {
     if !is_lower(name) {
         return None;
     }
@@ -284,25 +323,19 @@ fn local_binder(module: &Module, tokens: &[Token], offset: u32, name: &str) -> O
                 if def.span.start > offset || offset >= def.span.end {
                     continue;
                 }
-                if let Some(span) = binders_in(&def.body, tokens, offset, name) {
+                if let Some(span) = binders_in(&def.body, offset, name) {
                     return Some(span);
                 }
                 for clause in &def.clauses {
-                    if let Some(span) = binders_in(&clause.body, tokens, offset, name) {
-                        return Some(span);
-                    }
                     if clause.span.start <= offset && offset < clause.span.end {
-                        if let Some(span) = clause_binder(clause, tokens, name) {
+                        if let Some(span) = binders_in(&clause.body, offset, name) {
                             return Some(span);
                         }
                     }
                 }
             }
-            Item::Place(place) => {
-                if place.span.start > offset || offset >= place.span.end {
-                    continue;
-                }
-                if let Some(span) = binders_in(&place.body, tokens, offset, name) {
+            Item::Exec(terms) => {
+                if let Some(span) = binders_in(terms, offset, name) {
                     return Some(span);
                 }
             }
@@ -312,62 +345,64 @@ fn local_binder(module: &Module, tokens: &[Token], offset: u32, name: &str) -> O
     None
 }
 
-fn binders_in(terms: &[Term], tokens: &[Token], offset: u32, name: &str) -> Option<Span> {
+fn binders_in(terms: &[Term], offset: u32, name: &str) -> Option<Span> {
     for term in terms {
-        if let Some(span) = binder_in(term, tokens, offset, name) {
+        if let Some(span) = binder_in(term, offset, name) {
             return Some(span);
+        }
+    }
+    for term in terms {
+        match &term.node {
+            TermNode::VarDecl {
+                name: vname,
+                name_span,
+                ..
+            } if vname == name => return Some(*name_span),
+            TermNode::LocalDef(def) if def.name == name => return Some(def.name_span),
+            _ => {}
         }
     }
     None
 }
 
-fn binder_in(term: &Term, tokens: &[Token], offset: u32, name: &str) -> Option<Span> {
+fn binder_in(term: &Term, offset: u32, name: &str) -> Option<Span> {
     match &term.node {
         TermNode::Quote(inner) => {
             if term.span.start <= offset && offset < term.span.end {
-                if let Some(span) = binders_in(inner, tokens, offset, name) {
-                    return Some(span);
-                }
-                if let Some(bind) = inner.iter().find(|term| match &term.node {
-                    TermNode::Bind(names) => names.iter().any(|bound| bound == name),
-                    _ => false,
-                }) {
-                    return Some(ident_in(tokens, bind.span, name));
+                return binders_in(inner, offset, name);
+            }
+            None
+        }
+        TermNode::Match(clauses) => {
+            if term.span.start <= offset && offset < term.span.end {
+                for clause in clauses {
+                    if clause.span.start <= offset && offset < clause.span.end {
+                        if let Some(span) = binders_in(&clause.body, offset, name) {
+                            return Some(span);
+                        }
+                    }
                 }
             }
             None
         }
-        TermNode::Array(inner) => binders_in(inner, tokens, offset, name),
+        TermNode::LocalDef(def) => {
+            if def.span.start <= offset && offset < def.span.end {
+                if let Some(span) = binders_in(&def.body, offset, name) {
+                    return Some(span);
+                }
+                for clause in &def.clauses {
+                    if clause.span.start <= offset && offset < clause.span.end {
+                        if let Some(span) = binders_in(&clause.body, offset, name) {
+                            return Some(span);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        TermNode::Array(inner) => binders_in(inner, offset, name),
         _ => None,
     }
-}
-
-fn clause_binder(clause: &Clause, tokens: &[Token], name: &str) -> Option<Span> {
-    let arrow = tokens.iter().find(|token| {
-        matches!(token.kind, TokenKind::Arrow)
-            && token.span.start >= clause.span.start
-            && token.span.end <= clause.span.end
-    })?;
-    tokens
-        .iter()
-        .find(|token| {
-            matches!(&token.kind, TokenKind::Ident(found) if found == name)
-                && token.span.start >= clause.span.start
-                && token.span.end <= arrow.span.start
-        })
-        .map(|token| token.span)
-}
-
-fn ident_in(tokens: &[Token], within: Span, name: &str) -> Span {
-    tokens
-        .iter()
-        .find(|token| {
-            token.span.start >= within.start
-                && token.span.end <= within.end
-                && matches!(&token.kind, TokenKind::Ident(found) if found == name)
-        })
-        .map(|token| token.span)
-        .unwrap_or(within)
 }
 
 #[cfg(test)]
@@ -380,12 +415,12 @@ mod tests {
 
     #[test]
     fn jumps_to_a_word() {
-        let source = ": double ( Int -- Int )\n  dup drop\n\n: use ( Int -- Int )\n  double\n";
-        let declared = jump(source, at(source, "double"));
+        let source = ".double ( Int -- Int ) [ dup drop ] ::\n\n.use ( Int -- Int ) [ double ] ::\n";
+        let declared = jump(source, at(source, ".double"));
         let used = jump(source, at_offset(source, source.rfind("double").unwrap()));
         assert_eq!(declared.span, used.span);
         assert_eq!(declared.path, PathBuf::from("M.ply"));
-        assert_eq!(slice(source, declared.span), "double");
+        assert_eq!(slice(source, declared.span), ".double");
         assert!(definition(
             source,
             Path::new("M.ply"),
@@ -404,14 +439,14 @@ mod tests {
 
     #[test]
     fn jumps_to_a_constructor_in_a_check() {
-        let source = "; Box = Box Int\n\n? \"made\" <\n  1n Box\n> [\n  dup\n]\n";
-        let type_name = jump(source, at(source, "Box"));
-        let ctor = jump(source, at_offset(source, source.find("= Box").unwrap() + 2));
+        let source = ".Box ( Box Int ) ;\n\n\"made\" <\n  1n Box\n> [\n  dup\n] ?\n";
+        let type_name = jump(source, at(source, ".Box"));
+        let ctor = jump(source, at_offset(source, source.find("( Box").unwrap() + 2));
         let used = jump(
             source,
             at_offset(source, source.find("1n Box").unwrap() + 3),
         );
-        assert_eq!(slice(source, type_name.span), "Box");
+        assert_eq!(slice(source, type_name.span), ".Box");
         assert_eq!(ctor.span, used.span);
         assert_ne!(type_name.span, used.span);
         assert_eq!(slice(source, used.span), "Box Int");
@@ -419,8 +454,8 @@ mod tests {
 
     #[test]
     fn jumps_to_a_constructor_from_unpack() {
-        let source = "; Sum a == Sum a\n\n: unwrap ( (Sum Num) -- Num )\n  Sum>>\n";
-        let ctor = jump(source, at_offset(source, source.find("== Sum").unwrap() + 3));
+        let source = ".Sum ( a. Sum a ) ==\n\n.unwrap ( (Sum Num) -- Num ) [ Sum>> ] ::\n";
+        let ctor = jump(source, at_offset(source, source.find("a. Sum").unwrap() + 3));
         let unpack = jump(source, at(source, "Sum>>"));
         assert_eq!(ctor.span, unpack.span);
         assert_eq!(slice(source, unpack.span), "Sum a");
@@ -428,94 +463,101 @@ mod tests {
 
     #[test]
     fn splits_a_type_and_its_constructor() {
-        let source = "; Maybe a = Nothing | Just a\n\n: none ( -- (Maybe Int) )\n  Nothing\n";
-        let declared = jump(source, at(source, "Maybe"));
+        let source = ".Maybe ( a. Nothing | Just a ) ;\n\n.none ( -- (Maybe Int) ) [ Nothing ] ::\n";
+        let declared = jump(source, at(source, ".Maybe"));
         let scheme = jump(
             source,
             at_offset(source, source.find("(Maybe").unwrap() + 1),
         );
         assert_eq!(declared.span, scheme.span);
-        assert_eq!(slice(source, scheme.span), "Maybe");
+        assert_eq!(slice(source, scheme.span), ".Maybe");
         let ctor = jump(source, at(source, "Nothing"));
         let used = jump(source, at_offset(source, source.rfind("Nothing").unwrap()));
         assert_eq!(ctor.span, used.span);
         assert_eq!(slice(source, used.span), "Nothing");
         assert_ne!(scheme.span, used.span);
 
-        let source = "; Box a = Box\n\n: pass ( a. a -- (Box a) )\n  Box\n";
-        let type_name = jump(source, at(source, "Box"));
+        let source = ".Box ( a. Box ) ;\n\n.pass ( a. a -- (Box a) ) [ Box ] ::\n";
+        let type_name = jump(source, at(source, ".Box"));
         let in_scheme = jump(source, at_offset(source, source.find("(Box").unwrap() + 1));
-        let ctor = jump(source, at_offset(source, source.find("= Box").unwrap() + 2));
+        let ctor = jump(source, at_offset(source, source.find("a. Box").unwrap() + 3));
         let used = jump(source, at_offset(source, source.rfind("Box").unwrap()));
         assert_eq!(type_name.span, in_scheme.span);
-        assert_eq!(slice(source, type_name.span), "Box");
+        assert_eq!(slice(source, type_name.span), ".Box");
         assert_eq!(ctor.span, used.span);
         assert_ne!(type_name.span, ctor.span);
     }
 
     #[test]
     fn jumps_to_a_foreign_type() {
-        let source = "; foreign Hub a\n\n: pass ( (Hub a) -- (Hub a) )\n  hub -> hub\n";
-        let declared = jump(source, at(source, "Hub"));
+        let source = ".Hub ( a. ) *\n\n.pass ( (Hub a) -- (Hub a) ) [ .hub : hub ] ::\n";
+        let declared = jump(source, at(source, ".Hub"));
         let used = jump(source, at_offset(source, source.find("(Hub").unwrap() + 1));
         assert_eq!(declared.span, used.span);
-        assert_eq!(slice(source, used.span), "Hub");
+        assert_eq!(slice(source, used.span), ".Hub");
     }
 
     #[test]
     fn a_word_after_a_foreign_type_is_still_a_value() {
         let source = "\
-; foreign Promise a
+.Promise ( a. ) *
 
-: await ( a. (Promise a) -- a )
+.await ( a. (Promise a) -- a ) [
   drop
+] ::
 
-: fork ( a. (Promise a) -- a )
+.fork ( a. (Promise a) -- a ) [
   await
+] ::
 ";
-        let declared = jump(source, at(source, "await"));
+        let declared = jump(source, at(source, ".await"));
         let used = jump(source, at_offset(source, source.rfind("await").unwrap()));
         assert_eq!(declared.span, used.span);
-        assert_eq!(slice(source, used.span), "await");
-        let fork = jump(source, at(source, "fork"));
-        assert_eq!(slice(source, fork.span), "fork");
+        assert_eq!(slice(source, used.span), ".await");
+        let fork = jump(source, at(source, ".fork"));
+        assert_eq!(slice(source, fork.span), ".fork");
     }
 
     #[test]
     fn jumps_to_a_synonym() {
-        let source = "; Person = Person name : Str, age : Num\n- Human Person\n\n: older ( Human -- Human )\n  dup name>>\n";
-        let declared = jump(source, at(source, "Human"));
+        let source = ".Person ( Person .name Str .age Num ) ;\n.Human ( Person ) -\n\n.older ( Human -- Human ) [ dup name>> ] ::\n";
+        let declared = jump(source, at(source, ".Human"));
         let used = jump(source, at(source, "Human --"));
         assert_eq!(declared.span, used.span);
-        assert_eq!(slice(source, used.span), "Human");
+        assert_eq!(slice(source, used.span), ".Human");
         let field = at(source, "name>>");
         assert!(definition(source, Path::new("M.ply"), field.0, field.1).is_none());
     }
 
     #[test]
     fn jumps_to_a_binder() {
-        let source = ": pass ( Int -- Int )\n  n -> n\n";
+        let source = ".pass ( Int -- Int ) [ .n : n ] ::\n";
         let used = jump(source, at_offset(source, source.rfind('n').unwrap()));
-        assert_eq!(used.span.start as usize, source.find("n ->").unwrap());
-        assert_eq!(slice(source, used.span), "n");
+        assert_eq!(used.span.start as usize, source.find(".n :").unwrap());
+        assert_eq!(slice(source, used.span), ".n");
 
-        let source = ": pass ( Int Int -- Int )\n  [ n m -> m ]\n";
+        let source = ".pass ( Int Int -- Int ) [ [ .m : .n : m ] call ] ::\n";
         let used = jump(source, at_offset(source, source.rfind('m').unwrap()));
-        assert_eq!(used.span.start as usize, source.find("m ->").unwrap());
-        assert_eq!(slice(source, used.span), "m");
+        assert_eq!(used.span.start as usize, source.find(".m :").unwrap());
+        assert_eq!(slice(source, used.span), ".m");
 
-        let source = ": pass ( Int -- Int )\n  n -> [ n -> n ]\n";
+        let source = ".pass ( Int -- Int ) [ .n : n [ .n : n ] call ] ::\n";
         let used = jump(source, at_offset(source, source.rfind('n').unwrap()));
-        assert_eq!(used.span.start as usize, source.find("[ n").unwrap() + 2);
-        assert_ne!(used.span.start as usize, source.find("n ->").unwrap());
+        assert_eq!(used.span.start as usize, source.rfind(".n :").unwrap());
+        assert_ne!(used.span.start as usize, source.find(".n :").unwrap());
+
+        let source = ".pass ( Int -- Int ) [ 0n -> .n : n, _ -> .n : n ] ::\n";
+        let used = jump(source, at_offset(source, source.rfind('n').unwrap()));
+        assert_eq!(used.span.start as usize, source.rfind(".n :").unwrap());
+        assert_ne!(used.span.start as usize, source.find(".n :").unwrap());
     }
 
     #[test]
     fn a_type_variable_stays_in_the_scheme() {
-        let source = ": a ( Int -- Int )\n  dup drop\n\n: pass ( a. a -- a )\n  drop\n";
-        let word = jump(source, at_offset(source, source.find(": a").unwrap() + 2));
-        assert_eq!(slice(source, word.span), "a");
-        assert_eq!(word.span.start as usize, source.find(": a").unwrap() + 2);
+        let source = ".a ( Int -- Int ) [ dup drop ] ::\n\n.pass ( a. a -- a ) [ drop ] ::\n";
+        let word = jump(source, at(source, ".a"));
+        assert_eq!(slice(source, word.span), ".a");
+        assert_eq!(word.span.start as usize, 0);
         let scheme_at = source.find("( a. a -- a )").unwrap();
         let scheme = "( a. a -- a )";
         for (index, ch) in scheme.char_indices() {
@@ -528,29 +570,29 @@ mod tests {
 
     #[test]
     fn a_word_wins_over_a_method() {
-        let source = "& Eq a\n  eq ( a a -- Bool )\n\n: eq ( Int Int -- Bool )\n  drop drop true\n\n: use ( Int Int -- Bool )\n  eq\n";
-        let class = jump(source, at(source, "Eq"));
-        assert_eq!(slice(source, class.span), "Eq");
+        let source = ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eq ( Int Int -- Bool ) [ drop drop true ] ::\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
+        let class = jump(source, at(source, ".Eq"));
+        assert_eq!(slice(source, class.span), ".Eq");
         let used = jump(source, at_offset(source, source.rfind("eq").unwrap()));
-        assert_eq!(used.span.start as usize, source.find(": eq").unwrap() + 2);
-        assert_ne!(used.span.start as usize, source.find("eq (").unwrap());
+        assert_eq!(used.span.start as usize, source.find("\n\n.eq").unwrap() + 2);
+        assert_ne!(used.span.start as usize, source.find(".eq ( a a").unwrap());
     }
 
     #[test]
     fn an_instance_binding_jumps_to_the_method() {
-        let source = "& Eq a\n  eq ( a a -- Bool )\n\n: eqInt ( Int Int -- Bool )\n  drop drop true\n\n# Eq Int\n  eq = eqInt\n\n: use ( Int Int -- Bool )\n  eq\n";
-        let method = source.find("eq (").unwrap();
+        let source = ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
+        let method = source.find(".eq (").unwrap();
         let used = jump(
             source,
-            at_offset(source, source.rfind("\n  eq").unwrap() + 3),
+            at_offset(source, source.rfind("eq ]").unwrap()),
         );
-        let bound = jump(source, at(source, "eq ="));
+        let bound = jump(source, at(source, ".eq eqInt"));
         assert_eq!(used.span.start as usize, method);
         assert_eq!(bound.span.start as usize, method);
-        let word = source.find("eqInt").unwrap();
+        let word = source.find(".eqInt").unwrap();
         let impl_use = jump(source, at_offset(source, source.rfind("eqInt").unwrap()));
         assert_eq!(impl_use.span.start as usize, word);
-        assert_eq!(slice(source, impl_use.span), "eqInt");
+        assert_eq!(slice(source, impl_use.span), ".eqInt");
     }
 
     #[test]
@@ -558,40 +600,42 @@ mod tests {
         let temp = Temp::new("goto");
         temp.write(
             "package.json",
-            "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 1 }\n}\n",
+            "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
         );
         let provider = "\
-@ Hub, add
+( Hub, add ) @
 
-; foreign Hub a
+.Hub ( a. ) *
 
-: add ( Int Int -- Int )
+.add ( Int Int -- Int ) [
   drop
+] ::
 
-: hidden ( Int -- Int )
+.hidden ( Int -- Int ) [
   dup drop
+] ::
 ";
         temp.write("src/Data/Num.ply", provider);
         let app = temp.0.join("src/App.ply");
-        let source = "~ \"Data/Num\" add\n\n: twice ( Int -- Int )\n  dup add\n";
+        let source = "\"Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [\n  dup add\n] ::\n";
         let line = source.lines().nth(3).unwrap();
         let found = definition(&source, &app, 3, line.find("add").unwrap() as u32).unwrap();
         assert_eq!(found.path, temp.0.join("src/Data/Num.ply"));
-        assert_eq!(slice(provider, found.span), "add");
-        assert_ne!(found.span.start as usize, provider.find("hidden").unwrap());
+        assert_eq!(slice(provider, found.span), ".add");
+        assert_ne!(found.span.start as usize, provider.find(".hidden").unwrap());
 
         let path_at = at_offset(source, source.find("Data/Num").unwrap());
         let anchor = definition(&source, &app, path_at.0, path_at.1).unwrap();
         assert_eq!(anchor.path, found.path);
-        assert_eq!(slice(provider, anchor.span), "Hub");
+        assert_eq!(slice(provider, anchor.span), ".Hub");
 
-        let hub = "~ \"Data/Num\" Hub\n\n: pass ( (Hub a) -- (Hub a) )\n  hub -> hub\n";
+        let hub = "\"Data/Num\" ( Hub ) ~\n\n.pass ( (Hub a) -- (Hub a) ) [ .hub : hub ] ::\n";
         let hub_at = at_offset(hub, hub.find("(Hub").unwrap() + 1);
         let hub_def = definition(&hub, &app, hub_at.0, hub_at.1).unwrap();
         assert_eq!(hub_def.path, found.path);
         assert_eq!(hub_def.span, anchor.span);
 
-        let empty = "~ \"Data/Num\"\n\n: use ( Int -- Int )\n  add\n";
+        let empty = "\"Data/Num\" ~\n\n.use ( Int -- Int ) [\n  add\n] ::\n";
         assert!(definition(&empty, &app, 3, 2).is_none());
     }
 
@@ -600,36 +644,36 @@ mod tests {
         let temp = Temp::new("facade");
         temp.write(
             "package.json",
-            "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 1 }\n}\n",
+            "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
         );
         let lib = "\
-@ answer, eqNum
+( answer, eqNum ) @
 
-.. A number.
-: answer ( -- Num )
+// A number.
+.answer ( -- Num ) [
   1
+] ::
 
-.. Equal numbers.
-: eqNum ( Num Num -- Bool )
+// Equal numbers.
+.eqNum ( Num Num -- Bool ) [
   drop drop true
+] ::
 
-& Eq a
-  eq ( a a -- Bool )
+.Eq ( a. .eq ( a a -- Bool ) ) &
 
-# Eq Num
-  eq = eqNum
+( Eq Num ) [ .eq eqNum ] #
 ";
         temp.write("src/Lib.ply", lib);
-        temp.write("src/Door.ply", "@ answer, eqNum\n~ \"Lib\" answer, eqNum\n");
+        temp.write("src/Door.ply", "( answer, eqNum ) @\n\"Lib\" ( answer, eqNum ) ~\n");
         let app = temp.0.join("src/App.ply");
-        let source = "~ \"Door\" eqNum\n\n: use ( Num Num -- Bool )\n  eqNum\n";
+        let source = "\"Door\" ( eqNum ) ~\n\n.use ( Num Num -- Bool ) [\n  eqNum\n] ::\n";
         let found = definition(&source, &app, 3, 2).unwrap();
         assert_eq!(found.path, temp.0.join("src/Lib.ply"));
-        assert_eq!(slice(lib, found.span), "eqNum");
-        let answer = "~ \"Door\" answer\n\n: use ( -- Num )\n  answer\n";
+        assert_eq!(slice(lib, found.span), ".eqNum");
+        let answer = "\"Door\" ( answer ) ~\n\n.use ( -- Num ) [\n  answer\n] ::\n";
         let found = definition(&answer, &app, 3, 2).unwrap();
         assert_eq!(found.path, temp.0.join("src/Lib.ply"));
-        assert_eq!(slice(lib, found.span), "answer");
+        assert_eq!(slice(lib, found.span), ".answer");
     }
 
     #[test]
@@ -638,25 +682,23 @@ mod tests {
         let root = temp.0.join("node_modules/@algosail/nums");
         temp.write(
             "node_modules/@algosail/nums/package.json",
-            "{\n  \"name\": \"@algosail/nums\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 1 },\n  \"exports\": { \"./Data/Num\": { \"ply\": \"./dist/Data/Num.d.ply\" } }\n}\n",
+            "{\n  \"name\": \"@algosail/nums\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 },\n  \"exports\": { \"./Data/Num\": { \"ply\": \"./dist/Data/Num.d.ply\" } }\n}\n",
         );
-        let source_text = "@ add\n\n: add ( Int Int -- Int )\n  drop\n";
+        let source_text = "( add ) @\n\n.add ( Int Int -- Int ) [ drop ] ::\n";
         temp.write("node_modules/@algosail/nums/src/Data/Num.ply", source_text);
         let interface =
-            "language 1\n\n@ add\n\n.. From the interface.\n\n: add ( Int Int -- Int )\n";
+            "language 2\n\n( add ) @\n\n// From the interface.\n\n.add ( Int Int -- Int ) ::\n";
         temp.write("node_modules/@algosail/nums/dist/Data/Num.d.ply", interface);
         let from = temp.0.join("App.ply");
-        let source = "~ \"@algosail/nums/Data/Num\" add\n\n: twice ( Int -- Int )\n  dup add\n";
+        let source = "\"@algosail/nums/Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [\n  dup add\n] ::\n";
         let found = definition(&source, &from, 3, 6).unwrap();
         assert_eq!(found.path, root.join("src/Data/Num.ply"));
-        assert_eq!(found.span.start, 9);
-        assert_eq!(slice(source_text, found.span), "add");
+        assert_eq!(slice(source_text, found.span), ".add");
 
         fs::remove_file(root.join("src/Data/Num.ply")).unwrap();
         let found = definition(&source, &from, 3, 6).unwrap();
         assert_eq!(found.path, root.join("dist/Data/Num.d.ply"));
-        assert_eq!(slice(interface, found.span), "add");
-        assert_ne!(found.span.start, 2);
+        assert_eq!(slice(interface, found.span), ".add");
     }
 
     fn jump(source: &str, at: (u32, u32)) -> super::Definition {

@@ -16,29 +16,58 @@ impl Checker {
         scheme: &SemScheme,
         skolemize: bool,
     ) -> (StackId, StackId, EffectId, Vec<SemConstraint>) {
+        let (input, output, effect, constraints, _) =
+            self.instantiate_scheme_with_vars(scheme, skolemize);
+        (input, output, effect, constraints)
+    }
+
+    pub(super) fn instantiate_scheme_with_vars(
+        &mut self,
+        scheme: &SemScheme,
+        skolemize: bool,
+    ) -> (
+        StackId,
+        StackId,
+        EffectId,
+        Vec<SemConstraint>,
+        std::collections::HashMap<String, TyId>,
+    ) {
         let (in_pol, out_pol) = if skolemize {
             (Polarity::Neg, Polarity::Pos)
         } else {
             (Polarity::Pos, Polarity::Neg)
         };
-        self.instantiate_scheme_pol(scheme, skolemize, in_pol, out_pol)
+        self.instantiate_scheme_pol_with_vars(scheme, skolemize, in_pol, out_pol)
     }
 
     pub(super) fn instantiate_scheme_neutral(
         &mut self,
         scheme: &SemScheme,
     ) -> (StackId, StackId, EffectId, Vec<SemConstraint>) {
-        self.instantiate_scheme_pol(scheme, false, Polarity::Neutral, Polarity::Neutral)
+        let (input, output, effect, constraints, _) = self.instantiate_scheme_pol_with_vars(
+            scheme,
+            false,
+            Polarity::Neutral,
+            Polarity::Neutral,
+        );
+        (input, output, effect, constraints)
     }
 
-    pub(super) fn instantiate_scheme_pol(
+    pub(super) fn instantiate_scheme_pol_with_vars(
         &mut self,
         scheme: &SemScheme,
         skolemize: bool,
         in_pol: Polarity,
         out_pol: Polarity,
-    ) -> (StackId, StackId, EffectId, Vec<SemConstraint>) {
+    ) -> (
+        StackId,
+        StackId,
+        EffectId,
+        Vec<SemConstraint>,
+        std::collections::HashMap<String, TyId>,
+    ) {
         let mut subst = Subst::default();
+        let mut bound_vars = std::collections::HashMap::new();
         for (name, id) in &scheme.tys {
             let fresh = if skolemize {
                 self.ty_rigid(name)
@@ -49,6 +78,9 @@ impl Checker {
                 self.ty_kind.insert(fresh, kind);
             }
             subst.ty.insert(*id, fresh);
+            if !name.is_empty() {
+                bound_vars.insert(name.clone(), fresh);
+            }
         }
         for tail in &scheme.tails {
             let fresh = if skolemize && tail.skolem {
@@ -89,7 +121,7 @@ impl Checker {
                     .collect(),
             })
             .collect();
-        (input, output, effect, constraints)
+        (input, output, effect, constraints, bound_vars)
     }
 
     pub(super) fn copy_ty(&mut self, id: TyId, subst: &Subst, memo: &mut Memo) -> TyId {
@@ -456,7 +488,7 @@ impl Checker {
                 if arity == 0 && self.syn_in_scope(name) {
                     return self.expand_synonym(name, &[], span);
                 }
-                let canon = self.canonical(name).to_string();
+                let canon = self.canonical_type(name).to_string();
                 Ok((self.ty_ctor(&canon, Vec::new()), self.ctor_kind(arity)))
             }
             Type::App(head, args) => {
