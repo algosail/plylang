@@ -1,13 +1,13 @@
 //! Package documentation. The page copies declaration comments.
-//! The only words this pass adds are `Types`, `Classes`, `Instances`, and `Words`.
+//! The only words this pass adds are `Types`, `Classes`, `Instances`, `Words`, and `Re-exports`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::ast::{
-    method_line, type_string, Class, Data, Def, Exports, Instance, Item, Module, Synonym, TermNode,
-    Var,
+    Class, Constraint, CtorField, Data, Def, EffectRow, Exports, Instance, Item, MethodSig, Module,
+    Scheme, Stack, StackEffect, StackTail, Synonym, TermNode, Type, Var,
 };
 use crate::build::{
     io_error, located, module_path_of, open_package, os_error, walk_ply, BuildError,
@@ -77,6 +77,33 @@ struct Page {
     module: Module,
 }
 
+struct ClassDoc {
+    name: String,
+    head: String,
+    doc: String,
+    methods: Vec<MethodDoc>,
+}
+
+struct MethodDoc {
+    signature: String,
+    doc: String,
+}
+
+struct PageIndex {
+    /// Canonical (or raw) file path -> `(short_label, heading_anchor)`.
+    by_file: HashMap<PathBuf, (String, String)>,
+}
+
+impl PageIndex {
+    fn lookup(&self, file: &Path) -> Option<&(String, String)> {
+        if let Some(hit) = self.by_file.get(file) {
+            return Some(hit);
+        }
+        let canon = fs::canonicalize(file).ok()?;
+        self.by_file.get(&canon)
+    }
+}
+
 fn render_pages(package_name: Option<&str>, pages: &[Page]) -> String {
     let mut seen = HashMap::new();
     let headings: Vec<(String, String)> = pages
@@ -87,38 +114,55 @@ fn render_pages(package_name: Option<&str>, pages: &[Page]) -> String {
             (title, anchor)
         })
         .collect();
+
+    let mut by_file = HashMap::new();
+    for (page, (_, anchor)) in pages.iter().zip(&headings) {
+        let entry = (page.path.clone(), anchor.clone());
+        by_file.insert(page.file.clone(), entry.clone());
+        if let Ok(canon) = fs::canonicalize(&page.file) {
+            by_file.insert(canon, entry);
+        }
+    }
+    let page_index = PageIndex { by_file };
+
     let mut out = String::new();
     if let Some(name) = package_name {
         out.push_str("# ");
         out.push_str(name);
         out.push_str("\n\n");
     }
-    for (title, anchor) in &headings {
-        out.push_str("- [");
-        out.push_str(title);
-        out.push_str("](#");
-        out.push_str(anchor);
-        out.push_str(")\n");
-    }
-    if !headings.is_empty() {
+    // Omit a redundant single-module table of contents.
+    if pages.len() > 1 {
+        for (page, (_, anchor)) in pages.iter().zip(&headings) {
+            out.push_str("- [");
+            out.push_str(&page.path);
+            out.push_str("](#");
+            out.push_str(anchor);
+            out.push_str(")\n");
+        }
         out.push('\n');
     }
     for (index, page) in pages.iter().enumerate() {
+        if index > 0 {
+            out.push_str("---\n\n");
+        }
         let (title, _) = &headings[index];
-        render_page(&mut out, title, page, &mut seen);
+        render_page(&mut out, title, page, &page_index);
     }
     out
 }
 
-fn render_page(out: &mut String, title: &str, page: &Page, seen: &mut HashMap<String, usize>) {
+fn render_page(out: &mut String, title: &str, page: &Page, page_index: &PageIndex) {
     out.push_str("## ");
     out.push_str(title);
     out.push_str("\n\n");
     push_prose(out, &page.description);
     let mut types = Vec::new();
-    let mut classes = Vec::new();
+    let mut classes: Vec<ClassDoc> = Vec::new();
     let mut instances = Vec::new();
     let mut words = Vec::new();
+    let mut reexports: Vec<(String, String, Vec<String>)> = Vec::new();
+
     for item in &page.module.items {
         match item {
             Item::Data(data) if docs_data(&page.module, data) => {
@@ -150,14 +194,13 @@ fn render_page(out: &mut String, title: &str, page: &Page, seen: &mut HashMap<St
                         TermNode::VarDecl {
                             name,
                             ty: Some(ty),
+                            doc,
                             ..
-                        } if docs_name(&page.module, name) => {
-                            words.push((
-                                name.clone(),
-                                format!(".{name} ( {} ) :", type_string(ty)),
-                                String::new(),
-                            ))
-                        }
+                        } if docs_name(&page.module, name) => words.push((
+                            name.clone(),
+                            format!(".{name} ( {} ) :", format_type(ty)),
+                            doc.clone(),
+                        )),
                         _ => {}
                     }
                 }
@@ -169,15 +212,18 @@ fn render_page(out: &mut String, title: &str, page: &Page, seen: &mut HashMap<St
         append_published(
             &page.file,
             &page.module,
+            page_index,
             &mut types,
             &mut classes,
             &mut words,
+            &mut reexports,
         );
     }
-    render_group(out, "Types", &types, seen);
-    render_group(out, "Classes", &classes, seen);
+    render_group(out, "Types", &types);
+    render_classes(out, &classes);
     render_instances(out, &instances);
-    render_group(out, "Words", &words, seen);
+    render_group(out, "Words", &words);
+    render_reexports(out, &reexports);
 }
 
 fn docs_name(module: &Module, name: &str) -> bool {
@@ -209,23 +255,54 @@ fn docs_def(module: &Module, def: &Def) -> bool {
 fn append_published(
     file: &Path,
     module: &Module,
+    page_index: &PageIndex,
     types: &mut Vec<(String, String, String)>,
-    classes: &mut Vec<(String, String, String)>,
+    classes: &mut Vec<ClassDoc>,
     words: &mut Vec<(String, String, String)>,
+    reexports: &mut Vec<(String, String, Vec<String>)>,
 ) {
     let names = crate::surface::public_names(module);
     let mut seen = HashSet::new();
-    for (name, _, _) in types.iter().chain(classes.iter()).chain(words.iter()) {
+    for (name, _, _) in types.iter().chain(words.iter()) {
         seen.insert(name.clone());
     }
+    for class in classes.iter() {
+        seen.insert(class.name.clone());
+    }
+    for item in &module.items {
+        match item {
+            Item::Data(data) if docs_data(module, data) => {
+                for ctor in &data.ctors {
+                    seen.insert(ctor.name.clone());
+                }
+            }
+            Item::Class(class) if docs_class(module, class) => {
+                for method in &class.methods {
+                    seen.insert(method.name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let self_canon = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     for name in names {
         if !seen.insert(name.clone()) {
             continue;
         }
         let mut load = |from: &Path, path: &str| crate::build::load_surface(from, path);
-        let Some((_, found)) = crate::surface::lookup(module, file, &name, &mut load) else {
+        let Some((provider_file, found)) = crate::surface::lookup(module, file, &name, &mut load)
+        else {
             continue;
         };
+        let provider_canon =
+            fs::canonicalize(&provider_file).unwrap_or_else(|_| provider_file.clone());
+        if provider_canon != self_canon {
+            if let Some((mod_label, mod_anchor)) = page_index.lookup(&provider_file) {
+                push_reexport(reexports, mod_label, mod_anchor, &name);
+                continue;
+            }
+        }
         match found {
             crate::surface::Found::Data(data) => {
                 if types.iter().any(|(have, _, _)| have == &data.name) {
@@ -242,7 +319,7 @@ fn append_published(
                 ));
             }
             crate::surface::Found::Class(class) => {
-                if classes.iter().any(|(have, _, _)| have == &class.name) {
+                if classes.iter().any(|have| have.name == class.name) {
                     continue;
                 }
                 seen.insert(class.name.clone());
@@ -261,12 +338,26 @@ fn append_published(
     }
 }
 
-fn render_group(
-    out: &mut String,
-    title: &str,
-    items: &[(String, String, String)],
-    seen: &mut HashMap<String, usize>,
+fn push_reexport(
+    reexports: &mut Vec<(String, String, Vec<String>)>,
+    label: &str,
+    anchor: &str,
+    name: &str,
 ) {
+    if let Some((_, _, list)) = reexports.iter_mut().find(|(_, a, _)| a == anchor) {
+        if !list.iter().any(|have| have == name) {
+            list.push(name.to_string());
+        }
+        return;
+    }
+    reexports.push((
+        label.to_string(),
+        anchor.to_string(),
+        vec![name.to_string()],
+    ));
+}
+
+fn render_group(out: &mut String, title: &str, items: &[(String, String, String)]) {
     if items.is_empty() {
         return;
     }
@@ -274,8 +365,45 @@ fn render_group(
     out.push_str(title);
     out.push_str("\n\n");
     for (name, signature, doc) in items {
-        render_item(out, name, signature, doc, seen);
+        render_item(out, name, signature, doc);
     }
+}
+
+fn render_classes(out: &mut String, classes: &[ClassDoc]) {
+    if classes.is_empty() {
+        return;
+    }
+    out.push_str("### Classes\n\n");
+    for class in classes {
+        render_item(out, &class.name, &class.head, &class.doc);
+        if !class.methods.is_empty() {
+            for method in &class.methods {
+                render_method_bullet(out, method);
+            }
+            out.push('\n');
+        }
+    }
+}
+
+fn render_method_bullet(out: &mut String, method: &MethodDoc) {
+    out.push_str("- `");
+    out.push_str(&method.signature);
+    out.push('`');
+    if !method.doc.is_empty() {
+        let mut lines = method.doc.lines();
+        if let Some(first) = lines.next() {
+            out.push_str(" — ");
+            out.push_str(first);
+        }
+        for line in lines {
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str("  ");
+                out.push_str(line);
+            }
+        }
+    }
+    out.push('\n');
 }
 
 fn render_instances(out: &mut String, heads: &[String]) {
@@ -284,26 +412,49 @@ fn render_instances(out: &mut String, heads: &[String]) {
     }
     out.push_str("### Instances\n\n");
     for head in heads {
-        out.push_str("- ");
+        out.push_str("- `");
         out.push_str(head);
+        out.push_str("`\n");
+    }
+    out.push('\n');
+}
+
+fn render_reexports(out: &mut String, reexports: &[(String, String, Vec<String>)]) {
+    if reexports.is_empty() {
+        return;
+    }
+    out.push_str("### Re-exports\n\n");
+    for (label, anchor, names) in reexports {
+        out.push_str("- [");
+        out.push_str(label);
+        out.push_str("](#");
+        out.push_str(anchor);
+        out.push_str("): ");
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            out.push('`');
+            out.push_str(name);
+            out.push('`');
+        }
         out.push('\n');
     }
     out.push('\n');
 }
 
-fn render_item(
-    out: &mut String,
-    name: &str,
-    signature: &str,
-    doc: &str,
-    seen: &mut HashMap<String, usize>,
-) {
-    let _ = anchor(name, seen);
-    out.push_str("#### ");
-    out.push_str(name);
-    out.push_str("\n\n```ply\n");
-    out.push_str(signature);
-    out.push_str("\n```\n\n");
+fn render_item(out: &mut String, name: &str, signature: &str, doc: &str) {
+    if signature.contains('\n') {
+        out.push_str("#### ");
+        out.push_str(name);
+        out.push_str("\n\n```ply\n");
+        out.push_str(signature);
+        out.push_str("\n```\n\n");
+    } else {
+        out.push_str("#### `");
+        out.push_str(signature);
+        out.push_str("`\n\n");
+    }
     push_prose(out, doc);
 }
 
@@ -362,95 +513,227 @@ fn join_doc(lines: &[String]) -> String {
     }
 }
 
+// --- Ply v2 spaced-style signature formatters for documentation ---
+
 fn format_var(var: &Var) -> String {
-    let mut var = var.clone();
-    var.doc.clear();
-    var.to_string()
+    format!(".{} ( {} ) :", var.name, format_type(&var.ty))
 }
 
 fn format_word(def: &Def) -> String {
-    let mut def = def.clone();
-    def.doc.clear();
-    def.body.clear();
-    def.clauses.clear();
-    def.has_body = false;
-    def.to_string()
+    let rune = if def.vis.foreign { "**" } else { "::" };
+    format!(".{} ( {} ) {rune}", def.name, format_scheme(&def.scheme))
 }
 
 fn format_data(data: &Data) -> String {
-    let mut data = data.clone();
-    data.doc.clear();
-    data.to_string()
+    if data.foreign {
+        return if data.params.is_empty() {
+            format!(".{} () *", data.name)
+        } else {
+            format!(".{} ( {}. ) *", data.name, data.params.join(" "))
+        };
+    }
+    let mut inner = String::new();
+    if !data.params.is_empty() {
+        inner.push_str(&data.params.join(" "));
+        inner.push_str(". ");
+    }
+    for (index, ctor) in data.ctors.iter().enumerate() {
+        if index > 0 {
+            inner.push_str(" | ");
+        }
+        inner.push_str(&ctor.name);
+        format_ctor_fields(&mut inner, &ctor.fields);
+    }
+    let rune = if data.newtype { "==" } else { ";" };
+    format!(".{} ( {inner} ) {rune}", data.name)
+}
+
+fn format_ctor_fields(out: &mut String, fields: &[CtorField]) {
+    if fields.iter().any(|field| field.name.is_some()) {
+        for field in fields {
+            out.push_str(" .");
+            out.push_str(field.name.as_deref().unwrap_or("_"));
+            out.push(' ');
+            out.push_str(&format_type(&field.ty));
+        }
+        return;
+    }
+    for field in fields {
+        out.push(' ');
+        out.push_str(&format_type(&field.ty));
+    }
 }
 
 fn format_synonym(synonym: &Synonym) -> String {
-    let mut synonym = synonym.clone();
-    synonym.doc.clear();
-    synonym.to_string()
+    if synonym.params.is_empty() {
+        format!(".{} ( {} ) -", synonym.name, format_type(&synonym.rhs))
+    } else {
+        format!(
+            ".{} ( {}. {} ) -",
+            synonym.name,
+            synonym.params.join(" "),
+            format_type(&synonym.rhs)
+        )
+    }
 }
 
-fn push_class(classes: &mut Vec<(String, String, String)>, class: &Class) {
-    if classes.iter().any(|(have, _, _)| have == &class.name) {
+fn push_class(classes: &mut Vec<ClassDoc>, class: &Class) {
+    if classes.iter().any(|have| have.name == class.name) {
         return;
     }
-    classes.push((
-        class.name.clone(),
-        format_class_head(class),
-        class.doc.clone(),
-    ));
-    for method in &class.methods {
-        classes.push((
-            method.name.clone(),
-            method_line(class, method),
-            method.doc.clone(),
-        ));
+    let methods = class
+        .methods
+        .iter()
+        .map(|method| MethodDoc {
+            signature: format_method_line(class, method),
+            doc: method.doc.clone(),
+        })
+        .collect();
+    classes.push(ClassDoc {
+        name: class.name.clone(),
+        head: format_class_head(class),
+        doc: class.doc.clone(),
+        methods,
+    });
+}
+
+fn format_method_line(class: &Class, method: &MethodSig) -> String {
+    let mut scheme = method.scheme.clone();
+    scheme.constraints.insert(
+        0,
+        Constraint {
+            class_name: class.name.clone(),
+            args: class
+                .params
+                .iter()
+                .map(|param| Type::Var(param.clone()))
+                .collect(),
+        },
+    );
+    format!(".{} ( {} )", method.name, format_scheme(&scheme))
+}
+
+/// The class header, without its methods. Methods render as a bullet list under the class.
+fn format_class_head(class: &Class) -> String {
+    let mut inner = String::new();
+    if !class.params.is_empty() {
+        inner.push_str(&class.params.join(" "));
+        inner.push('.');
+    }
+    if !class.supers.is_empty() {
+        if !inner.is_empty() {
+            inner.push(' ');
+        }
+        format_constraints(&mut inner, &class.supers);
+        inner.push_str(" =>");
+    }
+    if inner.is_empty() {
+        format!(".{} () &", class.name)
+    } else {
+        format!(".{} ( {inner} ) &", class.name)
     }
 }
 
-/// The class header, without its methods. Each method is its own heading.
-fn format_class_head(class: &Class) -> String {
-    let mut out = format!(".{} ( ", class.name);
-    if !class.params.is_empty() {
-        out.push_str(&class.params.join(" "));
+fn format_constraints(out: &mut String, constraints: &[Constraint]) {
+    for (index, constraint) in constraints.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&constraint.class_name);
+        for arg in &constraint.args {
+            out.push(' ');
+            out.push_str(&format_type(arg));
+        }
+    }
+}
+
+fn format_scheme(scheme: &Scheme) -> String {
+    let mut out = String::new();
+    if !scheme.vars.is_empty() {
+        out.push_str(&scheme.vars.join(" "));
         out.push_str(". ");
     }
-    if !class.supers.is_empty() {
-        for (index, constraint) in class.supers.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&constraint.class_name);
-            for arg in &constraint.args {
-                out.push(' ');
-                out.push_str(&type_string(arg));
-            }
-        }
+    if !scheme.constraints.is_empty() {
+        format_constraints(&mut out, &scheme.constraints);
         out.push_str(" => ");
     }
-    out.push_str(") &");
+    out.push_str(&format_effect(&scheme.effect));
     out
 }
 
-/// One line per class written on this `#`. `Comparable, Sortable Bool` is two lines.
+fn format_effect(effect: &StackEffect) -> String {
+    let input = format_stack(&effect.input);
+    let output = format_stack(&effect.output);
+    let mut out = match (input.is_empty(), output.is_empty()) {
+        (true, true) => "--".to_string(),
+        (true, false) => format!("-- {output}"),
+        (false, true) => format!("{input} --"),
+        (false, false) => format!("{input} -- {output}"),
+    };
+    if let Some(effects) = &effect.effects {
+        out.push_str(" ! ");
+        out.push_str(&format_effect_row(effects));
+    }
+    out
+}
+
+fn format_stack(stack: &Stack) -> String {
+    let mut parts = Vec::new();
+    match &stack.tail {
+        StackTail::Implicit => {}
+        StackTail::Empty => parts.push(".".to_string()),
+        StackTail::Var(name) => parts.push(format!("..{name}")),
+    }
+    for item in &stack.items {
+        parts.push(format_type(item));
+    }
+    parts.join(" ")
+}
+
+fn format_type(ty: &Type) -> String {
+    match ty {
+        Type::Var(name) | Type::Ctor(name) => name.clone(),
+        Type::App(head, args) => {
+            let mut out = format!("( {}", format_type(head));
+            for arg in args {
+                out.push(' ');
+                out.push_str(&format_type(arg));
+            }
+            out.push_str(" )");
+            out
+        }
+        Type::Fun(effect) => format!("( {} )", format_effect(effect)),
+    }
+}
+
+fn format_effect_row(row: &EffectRow) -> String {
+    if row.labels.is_empty() && row.tail.is_none() {
+        return "{}".to_string();
+    }
+    let mut out = String::from("{ ");
+    out.push_str(&row.labels.join(", "));
+    if let Some(name) = &row.tail {
+        if !row.labels.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("| ");
+        out.push_str(name);
+    }
+    out.push_str(" }");
+    out
+}
+
+/// One entry per class written on this `#`. `Comparable, Sortable Bool` is two entries.
 fn push_instance(instances: &mut Vec<String>, instance: &Instance) {
     let mut prefix = String::new();
     if !instance.constraints.is_empty() {
-        for (index, constraint) in instance.constraints.iter().enumerate() {
-            if index > 0 {
-                prefix.push_str(", ");
-            }
-            prefix.push_str(&constraint.class_name);
-            for arg in &constraint.args {
-                prefix.push(' ');
-                prefix.push_str(&type_string(arg));
-            }
-        }
+        format_constraints(&mut prefix, &instance.constraints);
         prefix.push_str(" => ");
     }
     let mut tail = String::new();
     for arg in &instance.args {
         tail.push(' ');
-        tail.push_str(&type_string(arg));
+        tail.push_str(&format_type(arg));
     }
     for name in &instance.class_names {
         let mut head = prefix.clone();
@@ -570,28 +853,32 @@ mod tests {
     }
 
     #[test]
-    fn a_public_import_keeps_the_original_comment() {
+    fn a_public_import_links_to_same_package_module() {
         let temp = Temp::new("door");
         temp.write("package.json", &package_json("door"));
         temp.write(
             "src/Lib.ply",
-            "( answer ) @\n\n// A number.\n.answer ( -- Num ) [ 1 ] ::\n",
+            "( answer, extra ) @\n\n// A number.\n.answer ( -- Num ) [ 1 ] ::\n\n.extra ( -- Num ) [ 2 ] ::\n",
         );
         temp.write(
             "src/Door.ply",
-            "// The door.\n\n( answer ) @\n\n\"Lib\" ( answer ) ~\n",
+            "// The door.\n\n( answer, extra ) @\n\n\"Lib\" ( answer, extra ) ~\n",
         );
         write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
         assert!(page.contains("## door/Door\n"), "{page}");
         assert!(page.contains("The door."), "{page}");
-        assert!(page.contains("#### answer\n"), "{page}");
-        assert!(page.contains(".answer ( -- Num ) ::"), "{page}");
-        assert!(page.contains("A number."), "{page}");
+        assert!(
+            page.contains("### Re-exports\n\n- [Lib](#doorlib): `answer`, `extra`\n"),
+            "{page}"
+        );
+        assert!(page.contains("#### `.answer ( -- Num ) ::`\n\nA number.\n"), "{page}");
+        // Must not duplicate `.answer` under Door.
+        assert_eq!(page.matches("#### `.answer ( -- Num ) ::`").count(), 1, "{page}");
     }
 
     #[test]
-    fn a_package_without_a_name_uses_the_module_path() {
+    fn a_single_module_package_omits_toc() {
         let temp = Temp::new("noname");
         temp.write(
             "package.json",
@@ -604,9 +891,8 @@ mod tests {
         let out = temp.0.join("out").join("API.md");
         write_docs(&temp.0, Some(&out)).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(&out).unwrap();
-        assert!(page.starts_with("- [Data/Maybe](#datamaybe)\n"), "{page}");
-        assert!(page.contains("## Data/Maybe\n"), "{page}");
-        assert!(!page.contains("# shelf"), "{page}");
+        assert!(page.starts_with("## Data/Maybe\n"), "{page}");
+        assert!(!page.contains("- [Data/Maybe]"), "{page}");
         assert!(!temp.0.join("DOCS.md").exists());
     }
 
@@ -631,57 +917,65 @@ mod tests {
         let show_at = page.find("## head/Show\n").expect("Show section");
         let show = page[show_at..].split("\n## ").next().unwrap();
         assert!(
-            show.contains("- Show (Maybe a)\n- Print (Maybe a)\n"),
+            show.contains("- `Show ( Maybe a )`\n- `Print ( Maybe a )`\n"),
             "{show}"
         );
         assert!(!show.contains("Show Num"), "{show}");
         let num_at = page.find("## head/NumShow\n").expect("NumShow section");
         let num = page[num_at..].split("\n## ").next().unwrap();
-        assert!(num.contains("- Show Num\n"), "{num}");
+        assert!(num.contains("- `Show Num`\n"), "{num}");
         assert!(!num.contains("Maybe"), "{num}");
     }
 
     #[test]
-    fn a_method_doc_is_its_own_heading() {
+    fn methods_render_as_nested_bullets_and_multiple_constraints_join_with_commas() {
         let temp = Temp::new("divide");
         temp.write("package.json", &package_json("divide"));
         temp.write(
             "src/Divisible.ply",
-            "// Division.\n\n( Divisible, divide, modulo, degree ) @\n\n.Divisible (\n  a. Subtractable a =>\n  // The lower value divided by the upper one.\n  //\n  // Zero throws.\n  .divide ( a a -- a )\n  // The remainder. Zero throws.\n  .modulo ( a a -- a )\n  .degree ( a -- Int )\n) &\n",
+            concat!(
+                "// Division.\n\n",
+                "( Divisible, divide, modulo, degree, both ) @\n\n",
+                ".Divisible (\n",
+                "  a. Subtractable a =>\n",
+                "  // The lower value divided by the upper one.\n",
+                "  //\n",
+                "  // Zero throws.\n",
+                "  .divide ( a a -- a )\n",
+                "  // The remainder. Zero throws.\n",
+                "  .modulo ( a a -- a )\n",
+                "  .degree ( a -- Int )\n",
+                ") &\n\n",
+                "// Multiple constraints.\n",
+                ".both ( Filterable f, Functor f => ( f ( Maybe a ) ) -- ( f a ) ) **\n",
+            ),
         );
         write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
-        let class = page.find("#### Divisible\n").expect("class heading");
-        let body = &page[class..];
         assert!(
-            body.starts_with(
-                "#### Divisible\n\n```ply\n.Divisible ( a. Subtractable a => ) &\n```\n\n"
+            page.contains(
+                "#### `.Divisible ( a. Subtractable a => ) &`\n\n\
+- `.divide ( Divisible a => a a -- a )` — The lower value divided by the upper one.\n\n  Zero throws.\n\
+- `.modulo ( Divisible a => a a -- a )` — The remainder. Zero throws.\n\
+- `.degree ( Divisible a => a -- Int )`\n"
             ),
-            "{body}"
+            "{page}"
         );
-        assert!(body.contains("#### divide\n\n```ply\n.divide ( Divisible a => a a -- a )\n```\n\nThe lower value divided by the upper one.\n\nZero throws.\n"), "{body}");
-        assert!(body.contains("#### modulo\n\n```ply\n.modulo ( Divisible a => a a -- a )\n```\n\nThe remainder. Zero throws.\n"), "{body}");
         assert!(
-            body.contains("#### degree\n\n```ply\n.degree ( Divisible a => a -- Int )\n```\n"),
-            "{body}"
-        );
-        let degree = body.find("#### degree\n").expect("degree");
-        let after = &body[degree..];
-        let fence_end = after.find("```\n").expect("fence");
-        let rest = &after[fence_end + 4..];
-        assert!(
-            rest.starts_with("\n") && !rest.contains("Zero throws."),
-            "{rest}"
+            page.contains(
+                "#### `.both ( Filterable f, Functor f => ( f ( Maybe a ) ) -- ( f a ) ) **`\n\nMultiple constraints.\n"
+            ),
+            "{page}"
         );
     }
 
     const EXPECTED: &str = r#"# shelf
 
-- [shelf/Age](#shelfage)
-- [shelf/Equal](#shelfequal)
-- [shelf/Data/List](#shelfdatalist)
-- [shelf/Data/Maybe](#shelfdatamaybe)
-- [shelf/Data/List/NonEmpty](#shelfdatalistnonempty)
+- [Age](#shelfage)
+- [Equal](#shelfequal)
+- [Data/List](#shelfdatalist)
+- [Data/Maybe](#shelfdatamaybe)
+- [Data/List/NonEmpty](#shelfdatalistnonempty)
 
 ## shelf/Age
 
@@ -689,31 +983,21 @@ An age in years.
 
 ### Types
 
-#### Age
-
-```ply
-.Age ( Age Num ) ==
-```
+#### `.Age ( Age Num ) ==`
 
 A wrapper.
 
 ### Words
 
-#### older
-
-```ply
-.older ( Age -- Age ) ::
-```
+#### `.older ( Age -- Age ) ::`
 
 One year older.
 
-#### zero
-
-```ply
-.zero ( Num -- Bool ) **
-```
+#### `.zero ( Num -- Bool ) **`
 
 True when the number is zero.
+
+---
 
 ## shelf/Equal
 
@@ -721,23 +1005,17 @@ Sameness of two values.
 
 ### Classes
 
-#### Equal
+#### `.Equal ( a. ) &`
 
-```ply
-.Equal ( a. ) &
-```
-
-#### eq
-
-```ply
-.eq ( Equal a => a a -- Bool )
-```
+- `.eq ( Equal a => a a -- Bool )`
 
 ### Instances
 
-- Equal Num
-- Equal Int
-- Sortable Int
+- `Equal Num`
+- `Equal Int`
+- `Sortable Int`
+
+---
 
 ## shelf/Data/List
 
@@ -745,37 +1023,23 @@ Finite sequences.
 
 ### Types
 
-#### List
-
-```ply
-.List ( a. Nil | Cons .head a .tail (List a) ) ;
-```
+#### `.List ( a. Nil | Cons .head a .tail ( List a ) ) ;`
 
 ### Words
 
-#### nil
+#### `.nil ( -- ( List a ) ) ::`
 
-```ply
-.nil ( -- (List a) ) ::
-```
-
-#### length
-
-```ply
-.length ( (List a) -- Num ) **
-```
+#### `.length ( ( List a ) -- Num ) **`
 
 How many elements.
+
+---
 
 ## shelf/Data/Maybe
 
 ### Types
 
-#### Maybe
-
-```ply
-.Maybe ( a. Nothing | Just a ) ;
-```
+#### `.Maybe ( a. Nothing | Just a ) ;`
 
 Nothing is absence. Just carries one field.
 
@@ -783,17 +1047,15 @@ The type name is not a constructor.
 
 ### Instances
 
-- Equal (Maybe a)
+- `Equal ( Maybe a )`
 
 ### Words
 
-#### fromMaybe
-
-```ply
-.fromMaybe ( a (Maybe a) -- a ) ::
-```
+#### `.fromMaybe ( a ( Maybe a ) -- a ) ::`
 
 The spare value stays.
+
+---
 
 ## shelf/Data/List/NonEmpty
 
@@ -801,19 +1063,11 @@ At least one element.
 
 ### Types
 
-#### NonEmpty
-
-```ply
-.NonEmpty ( a. NonEmpty .head a .tail (List a) ) ;
-```
+#### `.NonEmpty ( a. NonEmpty .head a .tail ( List a ) ) ;`
 
 ### Words
 
-#### head
-
-```ply
-.head ( (NonEmpty a) -- a ) ::
-```
+#### `.head ( ( NonEmpty a ) -- a ) ::`
 
 The first element.
 

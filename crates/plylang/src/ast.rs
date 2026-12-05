@@ -789,9 +789,14 @@ pub fn scheme_string(scheme: &Scheme) -> String {
         out.push_str(&scheme.vars.join(" "));
         out.push_str(". ");
     }
-    for constraint in &scheme.constraints {
-        out.push_str(&constraint.class_name);
-        out.push_str(&slots_string(&constraint.args));
+    if !scheme.constraints.is_empty() {
+        for (index, constraint) in scheme.constraints.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&constraint.class_name);
+            out.push_str(&slots_string(&constraint.args));
+        }
         out.push_str(" => ");
     }
     out.push_str(&effect_string(&scheme.effect));
