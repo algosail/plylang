@@ -107,7 +107,8 @@ fn word_hover(
 }
 
 fn with_context(declared: &Declared, site: &StackAt) -> String {
-    hover_text(&declared.line, &declared.doc, site.here.as_deref())
+    let context = site.here.as_deref().or(Some(site.before.as_str()));
+    hover_text(&declared.line, &declared.doc, context)
 }
 
 fn hover_text(line: &str, doc: &str, here: Option<&str>) -> String {
@@ -1276,6 +1277,94 @@ mod tests {
             hovered_ecall.contents.contains("Str Int (--)\nStr Int"),
             "expected (--) on call of [ ], got:\n{}",
             hovered_ecall.contents
+        );
+    }
+
+    #[test]
+    fn hovers_solved_stacks_inside_mismatched_if_branches() {
+        let source = concat!(
+            ".whileTest ( a ( a -- Bool ) ( a -- a ) -- a ) [\n",
+            "  unrot dup2 call\n",
+            "  [ unrot ]\n",
+            "  [ swap [ drop2 ] dip ] if\n",
+            "] ::\n",
+        );
+        let branch1_unrot = source.rfind("unrot").unwrap();
+        let (line, character) = at_offset(source, branch1_unrot);
+        let hovered_unrot = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert!(
+            hovered_unrot
+                .contents
+                .contains("(a -- a) a (a -- Bool)\n(a -- Bool) (a -- a) a"),
+            "expected solved stack on branch 1 unrot, got:\n{}",
+            hovered_unrot.contents
+        );
+
+        let dip_at = source.rfind("dip").unwrap();
+        let (line, character) = at_offset(source, dip_at);
+        let hovered_dip = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert!(
+            hovered_dip
+                .contents
+                .contains("(a -- a) (a -- Bool) a ((a -- a) (a -- Bool) --)\na"),
+            "expected solved stack on branch 2 dip, got:\n{}",
+            hovered_dip.contents
+        );
+
+        let drop2_at = source.rfind("drop2").unwrap();
+        let (line, character) = at_offset(source, drop2_at);
+        let hovered_drop2 = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert!(
+            hovered_drop2
+                .contents
+                .contains("(a -- a) (a -- Bool)\n."),
+            "expected solved stack on branch 2 drop2, got:\n{}",
+            hovered_drop2.contents
+        );
+
+        // Hovering directly on the failing `if` still shows the stack right before `if`.
+        let if_at = source.rfind("if").unwrap();
+        let (line, character) = at_offset(source, if_at);
+        let hovered_if = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert!(
+            hovered_if.contents.contains("(a -- a) a (a -- Bool) Bool"),
+            "expected before-stack on failing `if`, got:\n{}",
+            hovered_if.contents
+        );
+    }
+
+    #[test]
+    fn hovers_inside_partial_match_and_after_broken_local_word() {
+        // 1. Non-exhaustive match (only `Just` arm written so far): hover still works inside `Just`.
+        let partial_match = concat!(
+            ".Maybe ( a. Just a | Nothing ) ;\n",
+            ".fromMaybe ( ( Maybe a ) a -- a ) [\n",
+            "  Just _ -> drop Just>>\n",
+            "] ::\n",
+        );
+        let unpack_at = partial_match.rfind("Just>>").unwrap();
+        let (line, character) = at_offset(partial_match, unpack_at);
+        let hovered = hover(partial_match, Path::new("M.ply"), line, character).unwrap();
+        assert!(
+            hovered.contents.contains("(Maybe a)\na"),
+            "expected hover inside non-exhaustive match arm, got:\n{}",
+            hovered.contents
+        );
+
+        // 2. Broken local `.helper` does not stop checking/hovering the rest of the enclosing word.
+        let broken_local = concat!(
+            ".outer ( Int -- Int ) [\n",
+            "  .helper ( Int -- Int ) [ dup ] ::\n",
+            "  dup drop\n",
+            "] ::\n",
+        );
+        let drop_at = broken_local.rfind("drop").unwrap();
+        let (line, character) = at_offset(broken_local, drop_at);
+        let hovered = hover(broken_local, Path::new("M.ply"), line, character).unwrap();
+        assert!(
+            hovered.contents.contains("Int Int\nInt"),
+            "expected hover after broken local def, got:\n{}",
+            hovered.contents
         );
     }
 }

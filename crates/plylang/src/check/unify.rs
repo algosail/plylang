@@ -518,6 +518,11 @@ impl Checker {
     /// Unify matched stack slots left-to-right (bottom to top) before unifying
     /// tails, so data arguments fix type variables before quotation arguments
     /// written to their right (e.g. `fs <> [ acc f -> ... ] reduce`).
+    ///
+    /// In editor hover mode (`recording_sites && !recording`), if a slot fails
+    /// (for example an `if` branch mismatch), we still finish unifying the
+    /// remaining slots and tails so quotations inside every branch see the
+    /// concrete stack beneath them before returning the first error.
     pub(super) fn unify_stack_ltr(&mut self, have: StackId, need: StackId) -> Result<(), Error> {
         let mut pairs = Vec::new();
         let mut h = self.find_stack(have);
@@ -538,19 +543,39 @@ impl Checker {
                 _ => break,
             }
         }
+        let mut first_err: Option<Error> = None;
+        let continue_for_hover = self.recording_sites && !self.recording;
         for (need_cell, need_rest, have_ty, need_ty) in pairs.into_iter().rev() {
-            if let Some(joined) = self.unify_ty_join(have_ty, need_ty)? {
-                if self.recording {
-                    self.trail.push(Edit::Stack(
-                        need_cell.0,
-                        self.stacks[need_cell.0 as usize].clone(),
-                    ));
+            match self.unify_ty_join(have_ty, need_ty) {
+                Ok(Some(joined)) => {
+                    if self.recording {
+                        self.trail.push(Edit::Stack(
+                            need_cell.0,
+                            self.stacks[need_cell.0 as usize].clone(),
+                        ));
+                    }
+                    self.stacks[need_cell.0 as usize] = StackNode::Cons(need_rest, joined);
                 }
-                self.stacks[need_cell.0 as usize] = StackNode::Cons(need_rest, joined);
+                Ok(None) => {}
+                Err(err) => {
+                    if continue_for_hover {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
         }
         let have = self.find_stack(h);
         let need = self.find_stack(n);
+        if let Some(err) = first_err {
+            if have != need {
+                self.unify_stack_best_effort(have, need);
+            }
+            return Err(err);
+        }
         if have == need {
             return Ok(());
         }
@@ -561,6 +586,37 @@ impl Checker {
             return self.unify_stack_ltr(have, need);
         }
         self.unify_stack(have, need)
+    }
+
+    /// Best-effort stack unification used only on editor hover error paths so
+    /// a single mismatched slot does not leave deeper stack slots as `_`.
+    fn unify_stack_best_effort(&mut self, mut have: StackId, mut need: StackId) {
+        for _ in 0..64 {
+            have = self.find_stack(have);
+            need = self.find_stack(need);
+            if have == need {
+                return;
+            }
+            match (
+                self.stacks[have.0 as usize].clone(),
+                self.stacks[need.0 as usize].clone(),
+            ) {
+                (StackNode::Cons(h_rest, h_ty), StackNode::Cons(n_rest, n_ty)) => {
+                    let _ = self.unify_ty(h_ty, n_ty);
+                    have = h_rest;
+                    need = n_rest;
+                }
+                (StackNode::Var, _) => {
+                    let _ = self.bind_stack(have, need);
+                    return;
+                }
+                (_, StackNode::Var) => {
+                    let _ = self.bind_stack(need, have);
+                    return;
+                }
+                _ => return,
+            }
+        }
     }
 
     pub(super) fn bind_ty(&mut self, var_id: TyId, target: TyId) -> Result<(), Error> {

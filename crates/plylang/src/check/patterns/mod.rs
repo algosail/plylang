@@ -50,24 +50,30 @@ impl Checker {
         output: StackId,
         report: Span,
     ) -> Result<StackId, Diagnostic> {
-        let prepared = self.prepare_clauses(clauses, input, report)?;
         let collect_all = self.recording_sites && !self.recording;
-        let mut first_error: Option<Diagnostic> = None;
+        let (prepared, exhaust_err) = if collect_all {
+            self.prepare_clauses_recovering(clauses, input, report)?
+        } else {
+            (self.prepare_clauses(clauses, input, report)?, None)
+        };
+        let mut errors: Vec<Diagnostic> = Vec::new();
+        if let Some(error) = exhaust_err {
+            errors.push(error);
+        }
         for (clause, info) in clauses.iter().zip(&prepared.infos) {
             if let Err(error) = self.check_clause(clause, info, prepared.rest, output) {
                 if collect_all {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    } else {
-                        self.body_errors.push(error);
-                    }
+                    errors.push(error);
                 } else {
                     return Err(error);
                 }
             }
         }
-        if let Some(error) = first_error {
-            return Err(error);
+        if let Some(last) = errors.pop() {
+            // Push earlier errors first so `self.body_errors` stays in exact
+            // priority order when the caller appends the returned `Err(last)`.
+            self.body_errors.extend(errors);
+            return Err(last);
         }
         Ok(output)
     }
@@ -136,6 +142,19 @@ impl Checker {
         input: StackId,
         report: Span,
     ) -> Result<PreparedClauses, Diagnostic> {
+        let (prepared, exhaust_err) = self.prepare_clauses_recovering(clauses, input, report)?;
+        if let Some(error) = exhaust_err {
+            return Err(error);
+        }
+        Ok(prepared)
+    }
+
+    fn prepare_clauses_recovering(
+        &mut self,
+        clauses: &[Clause],
+        input: StackId,
+        report: Span,
+    ) -> Result<(PreparedClauses, Option<Diagnostic>), Diagnostic> {
         let count = clauses[0].patterns.len();
         if count == 0 {
             return Err(self.error(clauses[0].span, Error::ExpectedPattern));
@@ -159,8 +178,8 @@ impl Checker {
                 subst,
             });
         }
-        self.exhaust(clauses, &slots, report)?;
-        Ok(PreparedClauses { rest, slots, infos })
+        let exhaust_err = self.exhaust(clauses, &slots, report).err();
+        Ok((PreparedClauses { rest, slots, infos }, exhaust_err))
     }
 
     fn take_top(

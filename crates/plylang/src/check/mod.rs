@@ -1045,12 +1045,18 @@ impl Checker {
         let stack = match checked.and_then(|s| scope_ok.map(|()| s)) {
             Ok(stack) => stack,
             Err(error) => {
+                if self.recording_sites && !self.recording {
+                    let _ = self.settle_deferred_quotes();
+                }
                 self.abandon_word();
                 self.ambient = saved;
                 return Err(error);
             }
         };
         if let Err(message) = self.unify_stack(stack, output) {
+            if self.recording_sites && !self.recording {
+                let _ = self.settle_deferred_quotes();
+            }
             self.abandon_word();
             self.ambient = saved;
             return Err(self.error(name_span, message));
@@ -1401,7 +1407,13 @@ impl Checker {
         });
         self.ambient = saved_ambient;
         self.assumptions = saved_assumptions;
-        checked?;
+        if let Err(error) = checked {
+            if self.recording_sites && !self.recording {
+                self.body_errors.push(error);
+                return Ok(stack);
+            }
+            return Err(error);
+        }
         Ok(stack)
     }
 
@@ -1611,8 +1623,14 @@ impl Checker {
 
         let aligned = self.align_refine(input, stack);
         self.paint_refine_in_funs(input, &aligned);
-        self.unify_stack_ltr(stack, input)
-            .map_err(|message| self.error(span, message))?;
+        if let Err(message) = self.unify_stack_ltr(stack, input) {
+            if self.recording_sites && !self.recording {
+                self.carry_refinements(stack, input);
+                let _ = self.settle_ready_fields();
+                let _ = self.settle_deferred_quotes();
+            }
+            return Err(self.error(span, message));
+        }
         self.carry_refinements(stack, input);
         self.settle_ready_fields()?;
         self.settle_deferred_quotes()?;
