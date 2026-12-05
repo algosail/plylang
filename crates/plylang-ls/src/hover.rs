@@ -1232,6 +1232,52 @@ mod tests {
             "```ply\nSum : a -- (Sum a)\n```\n\nAdditive wrapper.\n\n```ply\n(Sum Num)\nNum\n```"
         );
     }
+
+    #[test]
+    fn dup2_call_does_not_expand_quotation_tail_into_call_stack() {
+        let source = ".whileTest ( a ( a -- Bool ) ( a -- a ) -- a ) [\n  unrot dup2 call\n] ::\n";
+        let dup2 = at(source, "dup2");
+        let hovered_dup2 = hover(source, Path::new("M.ply"), dup2.0, dup2.1).unwrap();
+        assert!(
+            hovered_dup2
+                .contents
+                .contains("(a -- a) a (a -- Bool)\n(a -- a) a (a -- Bool) a (a -- Bool)"),
+            "dup2 hover expanded quotation tail:\n{}",
+            hovered_dup2.contents
+        );
+
+        let call = at(source, "call");
+        let hovered_call = hover(source, Path::new("M.ply"), call.0, call.1).unwrap();
+        assert!(
+            hovered_call
+                .contents
+                .contains("(a -- a) a (a -- Bool) a (a -- Bool)\n(a -- a) a (a -- Bool) Bool"),
+            "call hover expanded quotation tail:\n{}",
+            hovered_call.contents
+        );
+
+        // `[ dup drop ]` keeps `(Int -- Int)` (must NOT collapse to `(--)`),
+        // while `[ ] call` shows `(--)`.
+        let quote_id = ".q ( Str Int -- Str Int ) [\n  [ dup drop ] call\n] ::\n";
+        let qcall = at(quote_id, "call");
+        let hovered_qcall = hover(quote_id, Path::new("M.ply"), qcall.0, qcall.1).unwrap();
+        assert!(
+            hovered_qcall
+                .contents
+                .contains("Str Int (Int -- Int)\nStr Int"),
+            "expected (Int -- Int) on call of [ dup drop ], got:\n{}",
+            hovered_qcall.contents
+        );
+
+        let empty_q = ".e ( Str Int -- Str Int ) [\n  [ ] call\n] ::\n";
+        let ecall = at(empty_q, "call");
+        let hovered_ecall = hover(empty_q, Path::new("M.ply"), ecall.0, ecall.1).unwrap();
+        assert!(
+            hovered_ecall.contents.contains("Str Int (--)\nStr Int"),
+            "expected (--) on call of [ ], got:\n{}",
+            hovered_ecall.contents
+        );
+    }
 }
 
 fn offset_at(source: &str, line: u32, character: u32) -> u32 {

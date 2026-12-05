@@ -367,32 +367,40 @@ pub(super) struct LocalScopeMark {
 
 impl Checker {
     pub(super) fn show_ty(&self, id: TyId) -> String {
-        self.show_ty_at(id, 0, false)
+        let mut budget = 256;
+        self.show_ty_at(id, 0, false, &mut budget)
     }
 
-    pub(super) fn show_ty_at(&self, id: TyId, depth: usize, fold: bool) -> String {
-        if depth > 32 {
+    pub(super) fn show_ty_at(
+        &self,
+        id: TyId,
+        depth: usize,
+        fold: bool,
+        budget: &mut usize,
+    ) -> String {
+        if depth > 32 || *budget == 0 {
             return "_".to_string();
         }
+        *budget -= 1;
         match self.tys[self.find_ty(id).0 as usize].clone() {
             TyNode::Var | TyNode::Template => "_".to_string(),
             TyNode::Rigid(name) => name,
-            TyNode::Link(next) => self.show_ty_at(next, depth + 1, fold),
+            TyNode::Link(next) => self.show_ty_at(next, depth + 1, fold, budget),
             TyNode::Ctor(name, args) if args.is_empty() => self.display_ctor_name(&name),
             TyNode::Ctor(name, args) => {
                 let mut out = format!("({}", self.display_ctor_name(&name));
                 for arg in args {
                     out.push(' ');
-                    out.push_str(&self.show_ty_at(arg, depth + 1, fold));
+                    out.push_str(&self.show_ty_at(arg, depth + 1, fold, budget));
                 }
                 out.push(')');
                 out
             }
             TyNode::App(head, args) => {
-                let mut out = format!("({}", self.show_ty_at(head, depth + 1, fold));
+                let mut out = format!("({}", self.show_ty_at(head, depth + 1, fold, budget));
                 for arg in args {
                     out.push(' ');
-                    out.push_str(&self.show_ty_at(arg, depth + 1, fold));
+                    out.push_str(&self.show_ty_at(arg, depth + 1, fold, budget));
                 }
                 out.push(')');
                 out
@@ -405,13 +413,13 @@ impl Checker {
             } => {
                 format!(
                     "({}{})",
-                    self.show_effect(input, output, depth + 1, fold),
+                    self.show_effect(input, output, depth + 1, fold, budget),
                     self.effect_suffix(effect)
                 )
             }
             TyNode::Alias { name, args, body } => {
                 if !fold {
-                    return self.show_ty_at(body, depth + 1, false);
+                    return self.show_ty_at(body, depth + 1, false, budget);
                 }
                 if args.is_empty() {
                     name
@@ -419,7 +427,7 @@ impl Checker {
                     let mut out = format!("({name}");
                     for arg in args {
                         out.push(' ');
-                        out.push_str(&self.show_ty_at(arg, depth + 1, true));
+                        out.push_str(&self.show_ty_at(arg, depth + 1, true, budget));
                     }
                     out.push(')');
                     out
@@ -428,9 +436,16 @@ impl Checker {
         }
     }
 
-    pub(super) fn show_effect(&self, input: StackId, output: StackId, depth: usize, fold: bool) -> String {
-        let input = self.show_stack_at(input, depth, false, fold);
-        let output = self.show_stack_at(output, depth, false, fold);
+    pub(super) fn show_effect(
+        &self,
+        input: StackId,
+        output: StackId,
+        depth: usize,
+        fold: bool,
+        budget: &mut usize,
+    ) -> String {
+        let input = self.show_stack_at(input, depth, false, fold, budget);
+        let output = self.show_stack_at(output, depth, false, fold, budget);
         match (input.is_empty(), output.is_empty()) {
             (true, true) => "--".to_string(),
             (true, false) => format!("-- {output}"),
@@ -440,18 +455,34 @@ impl Checker {
     }
 
     pub(super) fn show_stack(&self, id: StackId) -> String {
-        self.show_stack_at(id, 0, false, false)
+        let mut budget = 256;
+        self.show_stack_at(id, 0, false, false, &mut budget)
     }
 
     /// Narrowing of each value, left to right. The top value is last.
+    /// Follows `hover_tail_inst` identically to `show_note` so slot indices stay
+    /// aligned with `StackAt::before` inside quotations.
     pub(super) fn stack_ctors(&self, id: StackId) -> Vec<Option<String>> {
         let mut items = Vec::new();
         let mut current = self.find_stack(id);
+        let mut visited_tails = HashSet::new();
         for _ in 0..64 {
             match self.stacks[current.0 as usize].clone() {
                 StackNode::Cons(rest, _) => {
                     items.push(self.refinements.get(&current.0).map(|r| r.tag.clone()));
                     current = self.find_stack(rest);
+                }
+                StackNode::Var => {
+                    if visited_tails.insert(current) {
+                        if let Some(Some(target)) = self.hover_tail_inst.get(&current) {
+                            let next = self.find_stack(*target);
+                            if next != current {
+                                current = next;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
                 }
                 _ => break,
             }
@@ -463,7 +494,8 @@ impl Checker {
     /// Like [`show_stack`], but a lone hidden signature tail is `.`
     /// and a `-` synonym prints by name.
     pub(super) fn show_note(&self, id: StackId) -> String {
-        let text = self.show_stack_at(id, 0, true, true);
+        let mut budget = 256;
+        let text = self.show_stack_at(id, 0, true, true, &mut budget);
         if text.is_empty() {
             ".".to_string()
         } else {
@@ -533,28 +565,37 @@ impl Checker {
         depth: usize,
         hide_lone_hidden: bool,
         fold: bool,
+        budget: &mut usize,
     ) -> String {
         let mut items = Vec::new();
         let mut current = self.find_stack(id);
+        let mut visited_tails = HashSet::new();
         let mut guard = 0;
         let bottom = loop {
             guard += 1;
-            if guard > 64 || depth > 32 {
+            if guard > 64 || depth > 32 || *budget == 0 {
                 items.push(".._".to_string());
                 break Bottom::Open;
             }
             match self.stacks[current.0 as usize].clone() {
                 StackNode::Cons(rest, ty) => {
-                    items.push(self.show_ty_at(ty, depth + 1, fold));
+                    items.push(self.show_ty_at(ty, depth + 1, fold, budget));
                     current = self.find_stack(rest);
                 }
                 StackNode::Empty => break Bottom::Empty,
-                StackNode::Var if fold => {
-                    if let Some(Some(target)) = self.hover_tail_inst.get(&current) {
-                        let next = self.find_stack(*target);
-                        if next != current {
-                            current = next;
-                            continue;
+                // Only substitute a quotation body's instantiated tail at the
+                // top-level hover stack (`depth == 0`). Inside a `Fun` type
+                // (`depth > 0`), the tail is locally bound and must never expand
+                // into the call-site stack (which may hold a copy of the same
+                // `Fun` after `dup` / `dup2`, causing exponential blowup).
+                StackNode::Var if fold && depth == 0 => {
+                    if visited_tails.insert(current) {
+                        if let Some(Some(target)) = self.hover_tail_inst.get(&current) {
+                            let next = self.find_stack(*target);
+                            if next != current {
+                                current = next;
+                                continue;
+                            }
                         }
                     }
                     break Bottom::Open;

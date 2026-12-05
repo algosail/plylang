@@ -3144,3 +3144,39 @@ fn refinements_propagate_into_combinators_and_reject_disagreement() {
         "Just is one of several constructors",
     );
 }
+
+#[test]
+fn flexible_and_freeze_respect_quantified_fun_tails_and_shared_dags() {
+    let mut checker = super::Checker::new();
+    let tail = checker.stack_var();
+    let int_ty = checker.ty_ctor("Int", Vec::new());
+    let bool_ty = checker.ty_ctor("Bool", Vec::new());
+    let input = checker.stack_cons(tail, int_ty);
+    let output = checker.stack_cons(tail, bool_ty);
+    let eff = checker.effect_var();
+    let concrete_fun = checker.ty_fun_quant(vec![tail], input, output, eff);
+    assert!(
+        !checker.flexible(concrete_fun, &mut super::Seen::default()),
+        "quantified Fun tail is locally bound, not a free flexible var"
+    );
+
+    let free_var = checker.ty_var();
+    let in_flex = checker.stack_cons(tail, free_var);
+    let flex_fun = checker.ty_fun_quant(vec![tail], in_flex, output, eff);
+    assert!(checker.flexible(flex_fun, &mut super::Seen::default()));
+
+    checker.freeze_ty(concrete_fun);
+    assert!(
+        !checker.frozen_stack.contains(&tail),
+        "freeze_ty must not freeze locally quantified Fun tails"
+    );
+
+    // Build a 25-deep binary DAG of shared pairs and ensure freeze + show finish immediately.
+    let mut dag = checker.ty_ctor("Int", Vec::new());
+    for _ in 0..25 {
+        dag = checker.ty_ctor("Pair", vec![dag, dag]);
+    }
+    checker.freeze_ty(dag);
+    let printed = checker.show_ty(dag);
+    assert!(printed.len() < 4096, "show_ty must bound DAG output: {}", printed.len());
+}

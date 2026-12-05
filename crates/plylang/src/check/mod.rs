@@ -1637,8 +1637,62 @@ impl Checker {
                 }
             }
         }
-        self.pending_here = Some((input, output, effect));
+        let hover_in = if self.recording_sites {
+            self.hover_input_stack(stack, input)
+        } else {
+            input
+        };
+        self.pending_here = Some((hover_in, output, effect));
         Ok(output)
+    }
+
+    /// Build the hover "before" stack for a word application: keep `input` (so
+    /// concrete parameter types like `Int` on `.plain ( Int -- Int )` show up),
+    /// except where `input` replaced a polymorphic `Fun` slot from `stack` with
+    /// a monomorphic combinator `Fun` (`call`, `dip`, `keep`, `if`, etc.).
+    fn hover_input_stack(&mut self, stack: StackId, input: StackId) -> StackId {
+        let mut s = self.find_stack(stack);
+        let mut i = self.find_stack(input);
+        let mut slots = Vec::new();
+        let mut replaced = false;
+        for _ in 0..64 {
+            if s == i {
+                break;
+            }
+            match (
+                self.stacks[s.0 as usize].clone(),
+                self.stacks[i.0 as usize].clone(),
+            ) {
+                (StackNode::Cons(s_rest, s_ty), StackNode::Cons(i_rest, i_ty)) => {
+                    let s_exposed = self.expose(s_ty);
+                    let i_exposed = self.expose(i_ty);
+                    let pick_stack = matches!(
+                        (&self.tys[s_exposed.0 as usize], &self.tys[i_exposed.0 as usize]),
+                        (
+                            TyNode::Fun { quant: sq, .. },
+                            TyNode::Fun { quant: iq, .. }
+                        ) if !sq.is_empty() && iq.is_empty()
+                    );
+                    if pick_stack {
+                        replaced = true;
+                        slots.push(s_ty);
+                    } else {
+                        slots.push(i_ty);
+                    }
+                    s = self.find_stack(s_rest);
+                    i = self.find_stack(i_rest);
+                }
+                _ => break,
+            }
+        }
+        if !replaced {
+            return input;
+        }
+        let mut rebuilt = i;
+        for ty in slots.into_iter().rev() {
+            rebuilt = self.stack_cons(rebuilt, ty);
+        }
+        rebuilt
     }
 
     /// Scheme input variables that are one narrowed value. Two slots that share

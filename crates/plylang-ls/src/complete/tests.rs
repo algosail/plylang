@@ -909,4 +909,17 @@ fn completes_fields_of_a_type() {
         items.iter().find(|item| item.label == "at").unwrap().detail,
         "Num"
     );
+
+    // Narrowed multi-constructor fields inside a quotation under `call` (tests `stack_ctors` following `hover_tail_inst`).
+    let narrowed_in_quote = concat!(
+        ".Shape ( Circle | Rect .w Num .h Num ) ;\n",
+        ".area ( Shape -- Num ) [\n",
+        "  Rect -> [ 1 >> ] call w>>,\n",
+        "  Circle -> drop 0\n",
+        "] ::\n",
+    );
+    assert_eq!(
+        labels(narrowed_in_quote, "[ 1 >>"),
+        vec!["h".to_string(), "w".to_string()]
+    );
 }

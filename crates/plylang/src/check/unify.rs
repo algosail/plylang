@@ -361,15 +361,22 @@ impl Checker {
                 if left_quant.len() != right_quant.len() {
                     return false;
                 }
+                let mut added = Vec::new();
                 for (l, r) in left_quant.iter().zip(right_quant) {
                     let l = self.find_stack(*l);
                     let r = self.find_stack(*r);
                     let key = if l.0 < r.0 { (l.0, r.0) } else { (r.0, l.0) };
-                    stacks.insert(key);
+                    if stacks.insert(key) {
+                        added.push(key);
+                    }
                 }
-                self.congruent_stack(*left_in, *right_in, types, stacks)
+                let ok = self.congruent_stack(*left_in, *right_in, types, stacks)
                     && self.congruent_stack(*left_out, *right_out, types, stacks)
-                    && self.congruent_effect(*left_effect, *right_effect)
+                    && self.congruent_effect(*left_effect, *right_effect);
+                for key in added {
+                    stacks.remove(&key);
+                }
+                ok
             }
             (TyNode::Rigid(left_name), TyNode::Rigid(right_name)) => left_name == right_name,
             _ => false,
@@ -980,65 +987,85 @@ impl Checker {
     }
 
     pub(super) fn freeze_ty(&mut self, ty: TyId) {
+        self.freeze_ty_seen(ty, &mut Seen::default(), &HashSet::new());
+    }
+
+    fn freeze_ty_seen(&mut self, ty: TyId, seen: &mut Seen, bound: &HashSet<StackId>) {
         let ty = self.find_ty(ty);
+        if !seen.ty.insert(ty) {
+            return;
+        }
         match self.tys[ty.0 as usize].clone() {
             TyNode::Var => {
                 self.frozen_ty.insert(ty);
             }
             TyNode::Ctor(_, args) => {
                 for arg in args {
-                    self.freeze_ty(arg);
+                    self.freeze_ty_seen(arg, seen, bound);
                 }
             }
             TyNode::App(head, args) => {
-                self.freeze_ty(head);
+                self.freeze_ty_seen(head, seen, bound);
                 for arg in args {
-                    self.freeze_ty(arg);
+                    self.freeze_ty_seen(arg, seen, bound);
                 }
             }
             TyNode::Fun {
+                quant,
                 input,
                 output,
                 effect,
                 ..
             } => {
-                self.freeze_stack(input);
-                self.freeze_stack(output);
-                self.freeze_effect(effect);
+                let mut inner_bound = bound.clone();
+                for q in quant {
+                    inner_bound.insert(self.find_stack(q));
+                }
+                self.freeze_stack_seen(input, seen, &inner_bound);
+                self.freeze_stack_seen(output, seen, &inner_bound);
+                self.freeze_effect_seen(effect, seen);
             }
             TyNode::Alias { args, body, .. } => {
                 for arg in args {
-                    self.freeze_ty(arg);
+                    self.freeze_ty_seen(arg, seen, bound);
                 }
-                self.freeze_ty(body);
+                self.freeze_ty_seen(body, seen, bound);
             }
             _ => {}
         }
     }
 
-    pub(super) fn freeze_stack(&mut self, stack: StackId) {
+    fn freeze_stack_seen(&mut self, stack: StackId, seen: &mut Seen, bound: &HashSet<StackId>) {
         let stack = self.find_stack(stack);
+        if !seen.stack.insert(stack) {
+            return;
+        }
         match self.stacks[stack.0 as usize].clone() {
             StackNode::Var => {
-                self.frozen_stack.insert(stack);
+                if !bound.contains(&stack) {
+                    self.frozen_stack.insert(stack);
+                }
             }
             StackNode::Cons(rest, ty) => {
-                self.freeze_stack(rest);
-                self.freeze_ty(ty);
+                self.freeze_stack_seen(rest, seen, bound);
+                self.freeze_ty_seen(ty, seen, bound);
             }
             _ => {}
         }
     }
 
-    pub(super) fn freeze_effect(&mut self, effect: EffectId) {
+    fn freeze_effect_seen(&mut self, effect: EffectId, seen: &mut Seen) {
         let effect = self.find_effect(effect);
+        if !seen.effect.insert(effect) {
+            return;
+        }
         match self.effects[effect.0 as usize].clone() {
             EffectNode::Var => {
                 self.frozen_effect.insert(effect);
             }
             EffectNode::Labels { tail, .. } => {
                 if let Some(tail) = tail {
-                    self.freeze_effect(tail);
+                    self.freeze_effect_seen(tail, seen);
                 }
             }
             _ => {}
@@ -1046,36 +1073,74 @@ impl Checker {
     }
 
     pub(super) fn flexible(&self, ty: TyId, seen: &mut Seen) -> bool {
+        self.flexible_bound(ty, seen, &HashSet::new())
+    }
+
+    fn flexible_bound(&self, ty: TyId, seen: &mut Seen, bound: &HashSet<StackId>) -> bool {
         let ty = self.find_ty(ty);
         if !seen.ty.insert(ty) {
             return false;
         }
         match self.tys[ty.0 as usize].clone() {
             TyNode::Var => true,
-            TyNode::Ctor(_, args) => args.into_iter().any(|arg| self.flexible(arg, seen)),
+            TyNode::Ctor(_, args) => args
+                .into_iter()
+                .any(|arg| self.flexible_bound(arg, seen, bound)),
             TyNode::App(head, args) => {
-                self.flexible(head, seen) || args.into_iter().any(|arg| self.flexible(arg, seen))
+                self.flexible_bound(head, seen, bound)
+                    || args
+                        .into_iter()
+                        .any(|arg| self.flexible_bound(arg, seen, bound))
             }
-            TyNode::Fun { input, output, .. } => {
-                self.flexible_stack(input, seen) || self.flexible_stack(output, seen)
+            TyNode::Fun {
+                quant,
+                input,
+                output,
+                ..
+            } => {
+                if quant.is_empty() {
+                    self.flexible_stack_bound(input, seen, bound)
+                        || self.flexible_stack_bound(output, seen, bound)
+                } else {
+                    let mut inner_bound = bound.clone();
+                    for q in quant {
+                        inner_bound.insert(self.find_stack(q));
+                    }
+                    let mut inner_seen = Seen::default();
+                    self.flexible_stack_bound(input, &mut inner_seen, &inner_bound)
+                        || self.flexible_stack_bound(output, &mut inner_seen, &inner_bound)
+                }
             }
             TyNode::Alias { args, body, .. } => {
-                args.into_iter().any(|arg| self.flexible(arg, seen)) || self.flexible(body, seen)
+                args.into_iter()
+                    .any(|arg| self.flexible_bound(arg, seen, bound))
+                    || self.flexible_bound(body, seen, bound)
             }
-            TyNode::Link(next) => self.flexible(next, seen),
+            TyNode::Link(next) => self.flexible_bound(next, seen, bound),
             _ => false,
         }
     }
 
-    pub(super) fn flexible_stack(&self, stack: StackId, seen: &mut Seen) -> bool {
+    fn flexible_stack_bound(
+        &self,
+        stack: StackId,
+        seen: &mut Seen,
+        bound: &HashSet<StackId>,
+    ) -> bool {
         let stack = self.find_stack(stack);
+        if bound.contains(&stack) {
+            return false;
+        }
         if !seen.stack.insert(stack) {
             return false;
         }
         match self.stacks[stack.0 as usize].clone() {
             StackNode::Var => true,
-            StackNode::Cons(rest, ty) => self.flexible_stack(rest, seen) || self.flexible(ty, seen),
-            StackNode::Link(next) => self.flexible_stack(next, seen),
+            StackNode::Cons(rest, ty) => {
+                self.flexible_stack_bound(rest, seen, bound)
+                    || self.flexible_bound(ty, seen, bound)
+            }
+            StackNode::Link(next) => self.flexible_stack_bound(next, seen, bound),
             _ => false,
         }
     }
