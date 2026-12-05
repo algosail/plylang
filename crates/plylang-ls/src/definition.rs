@@ -649,12 +649,12 @@ mod tests {
         let lib = "\
 ( answer, eqNum ) @
 
-// A number.
+'' A number.
 .answer ( -- Num ) [
   1
 ] ::
 
-// Equal numbers.
+'' Equal numbers.
 .eqNum ( Num Num -- Bool ) [
   drop drop true
 ] ::
@@ -687,7 +687,7 @@ mod tests {
         let source_text = "( add ) @\n\n.add ( Int Int -- Int ) [ drop ] ::\n";
         temp.write("node_modules/@algosail/nums/src/Data/Num.ply", source_text);
         let interface =
-            "language 2\n\n( add ) @\n\n// From the interface.\n\n.add ( Int Int -- Int ) ::\n";
+            "language 2\n\n( add ) @\n\n'' From the interface.\n\n.add ( Int Int -- Int ) ::\n";
         temp.write("node_modules/@algosail/nums/dist/Data/Num.d.ply", interface);
         let from = temp.0.join("App.ply");
         let source = "\"@algosail/nums/Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [\n  dup add\n] ::\n";

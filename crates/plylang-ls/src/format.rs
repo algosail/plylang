@@ -130,8 +130,8 @@ fn delimiters_balanced(tokens: &[Token]) -> bool {
     stack.is_empty()
 }
 
-/// Partition `source` into lines of tokens and comments, preserving both `//`
-/// doc comments and `/` line comments in exact source order.
+/// Partition `source` into lines of tokens and comments, preserving both `''`
+/// doc comments and `'` line comments in exact source order.
 fn collect_lines(source: &str, tokens: &[Token]) -> Vec<Vec<Piece>> {
     let mut all: Vec<(usize, Piece)> = Vec::with_capacity(tokens.len());
     let mut cursor: usize = 0;
@@ -173,12 +173,12 @@ fn collect_lines(source: &str, tokens: &[Token]) -> Vec<Vec<Piece>> {
     lines
 }
 
-/// Scan ordinary `/` (and trailing `//`) comments in the gap `from..to` between tokens.
+/// Scan ordinary `'` (and trailing `''`) comments in the gap `from..to` between tokens.
 fn scan_comments(source: &str, from: usize, to: usize, out: &mut Vec<(usize, Piece)>) {
     let bytes = source.as_bytes();
     let mut i = from;
     while i < to {
-        if bytes[i] == b'/' {
+        if bytes[i] == b'\'' {
             let start = i;
             while i < to && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
@@ -337,12 +337,12 @@ mod tests {
 
     #[test]
     fn preserves_empty_delimiters_qualifiers_fields_and_comments() {
-        let input = "// Doc comment.\n.Gate () *\n.zero ( . -- Num ) [ / inline\n  0\n] ::\n.f ( (Array Num) -- (Array Num) ) [ [] traverse <> M:fromMaybe M:Sum>> name>> >>age ] ::\n";
+        let input = "'' Doc comment.\n.Gate () *\n.zero ( . -- Num ) [ ' inline\n  0\n] ::\n.f ( (Array Num) -- (Array Num) ) [ [] traverse <> M:fromMaybe M:Sum>> name>> >>age ] ::\n";
         let got = fmt(input);
         let expected = "\
-// Doc comment.
+'' Doc comment.
 .Gate () *
-.zero ( . -- Num ) [ / inline
+.zero ( . -- Num ) [ ' inline
   0
 ] ::
 .f ( ( Array Num ) -- ( Array Num ) ) [ [] traverse <> M:fromMaybe M:Sum>> name>> >>age ] ::
@@ -359,10 +359,10 @@ mod tests {
     #[test]
     fn formats_real_module_idempotently_and_stays_parseable() {
         let source = concat!(
-            "/ Module comment\n",
+            "' Module comment\n",
             "(Maybe,Just,Nothing,fromJust)@\n",
             "\n",
-            "// Optional value.\n",
+            "'' Optional value.\n",
             ".Maybe (a. Just a|Nothing);\n",
             "\n",
             ".fromJust ((Maybe a)--a) [\n",
@@ -371,7 +371,7 @@ mod tests {
             "]::\n",
             "\n",
             ".keepFirst (Int Int--Int) [\n",
-            "  / drop second\n",
+            "  ' drop second\n",
             "  .b:\n",
             "  .a:\n",
             "  a\n",
@@ -388,7 +388,7 @@ mod tests {
         assert!(formatted.contains("( Maybe, Just, Nothing, fromJust ) @"));
         assert!(formatted.contains(".Maybe ( a. Just a | Nothing ) ;"));
         assert!(formatted.contains("  ( Just _ ) -> Just>>,"));
-        assert!(formatted.contains("  / drop second"));
+        assert!(formatted.contains("  ' drop second"));
         assert!(formatted.contains("  .b :"));
         assert!(formatted.contains("\"fromJust\" < 42 > [ 42 Just fromJust ] ?"));
     }

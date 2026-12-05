@@ -693,7 +693,7 @@ fn write_indented_doc(formatter: &mut fmt::Formatter<'_>, doc: &str) -> fmt::Res
         return Ok(());
     }
     for line in doc.split('\n') {
-        write!(formatter, "\n  //")?;
+        write!(formatter, "\n  ''")?;
         if !line.is_empty() {
             write!(formatter, " {line}")?;
         }
@@ -736,13 +736,13 @@ impl fmt::Display for Instance {
     }
 }
 
-/// `//` lines, one per source line. An empty line in `doc` is a bare `//`.
+/// `''` lines, one per source line. An empty line in `doc` is a bare `''`.
 pub fn push_doc(out: &mut String, doc: &str) {
     if doc.is_empty() {
         return;
     }
     for line in doc.split('\n') {
-        out.push_str("//");
+        out.push_str("''");
         if !line.is_empty() {
             out.push(' ');
             out.push_str(line);

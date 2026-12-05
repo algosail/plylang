@@ -116,7 +116,7 @@ fn completes_words_in_a_check() {
 
 #[test]
 fn completes_words_in_the_body() {
-    let source = "// Copy.\n.double ( Int -- Int ) [\n  du";
+    let source = "'' Copy.\n.double ( Int -- Int ) [\n  du";
     let (line, character) = at(source, "du");
     let items = complete(source, Path::new("M.ply"), line, character);
     let dup = items.iter().find(|item| item.label == "dup").unwrap();
@@ -152,7 +152,7 @@ fn completes_types_in_the_signature_and_constructor_fields() {
 #[test]
 fn completes_a_class_and_its_method() {
     let source =
-        "// Equality.\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.use ( E Int -- Bool ) [\n  e\n] ::";
+        "'' Equality.\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.use ( E Int -- Bool ) [\n  e\n] ::";
     let (line, character) = at(source, "( E");
     let types = complete(source, Path::new("M.ply"), line, character);
     let eq_class = types
@@ -170,12 +170,12 @@ fn completes_a_class_and_its_method() {
     assert_eq!(eq.kind, CompletionKind::Word);
     assert_eq!(eq.documentation, "Equality.");
     let own = "\
-// Equality.
+'' Equality.
 .Eq (
   a.
-  // Two values are the same.
-  //
-  // The top two.
+  '' Two values are the same.
+  ''
+  '' The top two.
   .eq ( a a -- Bool )
   .differ ( a a -- Bool )
 ) &
@@ -268,8 +268,8 @@ fn completes_top_level_and_skips_comments() {
         assert!(!top.iter().any(|label| label == removed), "{removed} in {top:?}");
     }
     assert!(labels(".Maybe ( a. ", "a. ").is_empty());
-    assert!(labels(".f ( Int -- Int ) [\n  dup / dr\n] ::", "/ dr").is_empty());
-    assert!(labels("// doc comment dr", "dr").is_empty());
+    assert!(labels(".f ( Int -- Int ) [\n  dup ' dr\n] ::", "' dr").is_empty());
+    assert!(labels("'' doc comment dr", "dr").is_empty());
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn completes_members_of_an_import_alias() {
     .unwrap();
     fs::write(
         root.join("src/Data/Maybe.ply"),
-        "( Maybe, Nothing, Just, fromMaybe, Box, wrap ) @\n\n// A choice.\n.Maybe ( a. Nothing | Just a ) ;\n\n// The other value.\n.fromMaybe ( a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> swap drop\n] ::\n\n// A box.\n.Box ( a. .wrap ( a -- a ) ) &\n",
+        "( Maybe, Nothing, Just, fromMaybe, Box, wrap ) @\n\n'' A choice.\n.Maybe ( a. Nothing | Just a ) ;\n\n'' The other value.\n.fromMaybe ( a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> swap drop\n] ::\n\n'' A box.\n.Box ( a. .wrap ( a -- a ) ) &\n",
     )
     .unwrap();
     let path = root.join("src/Use.ply");
@@ -542,7 +542,7 @@ fn completes_an_instance() {
     let prelude = "\
 .Eq (
   a.
-  // Equal.
+  '' Equal.
   .eq ( a a -- Bool )
   .differ ( a a -- Bool )
 ) &
@@ -699,7 +699,7 @@ fn hides_an_unlisted_word_and_keeps_its_doc() {
     .unwrap();
     fs::write(
         root.join("src/Data/Num.ply"),
-        "( add ) @\n\n// Add two integers.\n.add ( Int Int -- Int ) [\n  drop\n] ::\n\n.hidden ( Int -- Int ) [\n  dup drop\n] ::\n",
+        "( add ) @\n\n'' Add two integers.\n.add ( Int Int -- Int ) [\n  drop\n] ::\n\n.hidden ( Int -- Int ) [\n  dup drop\n] ::\n",
     )
     .unwrap();
     let app = root.join("src/App.ply");

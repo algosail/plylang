@@ -635,7 +635,7 @@ pub(super) fn string_interior(source: &str, token: &Token) -> Span {
     Span::new(start.min(end), end)
 }
 
-/// A `/` comment before the cursor.
+/// A `'` comment before the cursor.
 pub(super) fn in_comment(source: &str, offset: usize) -> bool {
     scan_line(source, offset).0
 }
@@ -646,7 +646,7 @@ pub(super) fn in_string(source: &str, offset: usize) -> bool {
 }
 
 /// `(in_comment, in_string)` for the source prefix ending at `offset`.
-/// `/` outside strings comments out the rest of its line.
+/// `'` outside strings comments out the rest of its line.
 fn scan_line(source: &str, offset: usize) -> (bool, bool) {
     let mut chars = source[..offset].chars();
     let mut in_string = false;
@@ -671,7 +671,7 @@ fn scan_line(source: &str, offset: usize) -> (bool, bool) {
             in_string = true;
             continue;
         }
-        if ch == '/' {
+        if ch == '\'' {
             in_comment = true;
             continue;
         }

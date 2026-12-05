@@ -75,7 +75,7 @@ impl<'a> Lexer<'a> {
                         .chars()
                         .all(|c| c == ' ' || c == '\t');
                     if line_blank {
-                        // A blank line detaches any pending `//` doc comment block.
+                        // A blank line detaches any pending `''` doc comment block.
                         while matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Doc(_))) {
                             tokens.pop();
                         }
@@ -83,10 +83,10 @@ impl<'a> Lexer<'a> {
                     self.line_start_at = self.index;
                     self.at_line_start = true;
                 }
-                Some('/') if self.peek_at(1) == Some('/') && self.only_indent_before(self.index) => {
+                Some('\'') if self.peek_at(1) == Some('\'') && self.only_indent_before(self.index) => {
                     break;
                 }
-                Some('/') => {
+                Some('\'') => {
                     self.bump();
                     while let Some(ch) = self.peek() {
                         if ch == '\n' || ch == '\r' {
@@ -173,7 +173,7 @@ impl<'a> Lexer<'a> {
             '&' => TokenKind::Class,
             '#' => TokenKind::Instance,
             '?' => TokenKind::Probe,
-            '/' => return self.doc_line(start),
+            '\'' => return self.doc_line(start),
             '.' => return self.dot(start),
             '"' => return self.string(start),
             '-' => return self.dash(start),
@@ -199,9 +199,9 @@ impl<'a> Lexer<'a> {
         Ok(self.make(kind, start, self.index))
     }
 
-    /// `//` at the first non-space of a line. One leading space is stripped.
+    /// `''` at the first non-space of a line. One leading space is stripped.
     fn doc_line(&mut self, start: usize) -> Result<Token, Diagnostic> {
-        if self.peek() != Some('/') {
+        if self.peek() != Some('\'') {
             return Err(self.error(start, Error::UnexpectedCharacter));
         }
         self.bump();
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn comments_docs_and_symbols() {
-        let kinds = spell("Int -- Int / gone\n");
+        let kinds = spell("Int -- Int ' gone\n");
         assert_eq!(
             kinds,
             vec![
@@ -480,35 +480,35 @@ mod tests {
                 "Ident(\"Int\")".to_string(),
             ]
         );
-        let quoted = &tokenize("\"keep / this\"").unwrap()[0];
+        let quoted = &tokenize("\"keep ' this\"").unwrap()[0];
         assert_eq!(
             quoted.kind,
-            crate::token::TokenKind::String("keep / this".to_string())
+            crate::token::TokenKind::String("keep ' this".to_string())
         );
         assert_eq!(
-            spell("// Copy the top.\n/ note\n.double\n"),
+            spell("'' Copy the top.\n' note\n.double\n"),
             vec![
                 "Doc(\"Copy the top.\")".to_string(),
                 "Sym(\"double\")".to_string(),
             ]
         );
         assert_eq!(
-            spell("  // The remainder.\n.rem\n"),
+            spell("  '' The remainder.\n.rem\n"),
             vec![
                 "Doc(\"The remainder.\")".to_string(),
                 "Sym(\"rem\")".to_string(),
             ]
         );
-        let mid = spell("eq // gone\n");
+        let mid = spell("eq '' gone\n");
         assert_eq!(mid, vec!["Ident(\"eq\")".to_string()]);
         // Blank line detaches preceding doc block.
         assert_eq!(
-            spell("// dropped\n\n.kept\n"),
+            spell("'' dropped\n\n.kept\n"),
             vec!["Sym(\"kept\")".to_string()]
         );
         // Empty doc line keeps the doc block attached.
         assert_eq!(
-            spell("// Line 1.\n//\n// Line 2.\n.kept\n"),
+            spell("'' Line 1.\n''\n'' Line 2.\n.kept\n"),
             vec![
                 "Doc(\"Line 1.\")".to_string(),
                 "Doc(\"\")".to_string(),

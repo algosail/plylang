@@ -2248,7 +2248,7 @@ fn javascript_runs_newtype_instance_forwarding() {
 .checkSumNum ( (Sum Num) (Sum Num) -- Bool Num ) [ checkSumPoly ] ::
 .incStack ( (Stack Num) -- (Stack Num) ) [ [ 1 nadd ] map ] ::
 
-/ Custom superclass (`Eq`) with forwarded subclass (`Ord ==`): concrete and polymorphic.
+' Custom superclass (`Eq`) with forwarded subclass (`Ord ==`): concrete and polymorphic.
 .Custom ( a. Custom a ) ==
 
 .alwaysFalse ( (Custom a) (Custom a) -- Bool ) [ drop drop false ] ::
@@ -2298,7 +2298,7 @@ fn javascript_runs_local_mutable_variables() {
 .nmul ( Num Num -- Num ) **
 .forEach ( (Array a) (a -- ) -- ) **
 
-/ Snapshot semantics: pushing `x` captures its value at that point before `.x =`.
+' Snapshot semantics: pushing `x` captures its value at that point before `.x =`.
 .snapshot ( -- Num Num ) [
   0 .x :
   x
@@ -2306,7 +2306,7 @@ fn javascript_runs_local_mutable_variables() {
   x
 ] ::
 
-/ Explicit type annotation on local variable plus multiple updates.
+' Explicit type annotation on local variable plus multiple updates.
 .annotated ( Num -- Num Num Num ) [
   .v ( Num ) :
   v
@@ -2316,7 +2316,7 @@ fn javascript_runs_local_mutable_variables() {
   v
 ] ::
 
-/ Mutation inside `if` branches (both branches mutate, and one-sided mutation).
+' Mutation inside `if` branches (both branches mutate, and one-sided mutation).
 .branchMutate ( Bool -- Num ) [
   10 .x :
   [ 20 .x = ] [ 30 .x = ] if
@@ -2329,20 +2329,20 @@ fn javascript_runs_local_mutable_variables() {
   x
 ] ::
 
-/ Capture and mutate a local variable from a quotation passed to a higher-order word.
+' Capture and mutate a local variable from a quotation passed to a higher-order word.
 .sumViaVar ( (Array Num) -- Num ) [
   0 .total :
   [ total nadd .total = ] forEach
   total
 ] ::
 
-/ Return a stateful closure capturing and mutating a local variable across invocations.
+' Return a stateful closure capturing and mutating a local variable across invocations.
 .makeCounter ( Num -- ( -- Num ) ) [
   .n :
   [ n dup 1 nadd .n = ]
 ] ::
 
-/ Two closures sharing one local variable (increment and read).
+' Two closures sharing one local variable (increment and read).
 .makeCell ( Num -- (Num -- ) ( -- Num ) ) [
   .cell :
   [ cell nadd .cell = ]
@@ -2454,7 +2454,7 @@ fn javascript_runs_local_recursive_and_capturing_words() {
 .nle ( Num Num -- Bool ) **
 .iadd ( Int Int -- Int ) **
 
-/ Local recursive helper word (tail-recursive accumulator style).
+' Local recursive helper word (tail-recursive accumulator style).
 .factLocal ( Num -- Num ) [
   .loop ( Num Num -- Num ) [
     over 1 nle
@@ -2465,7 +2465,7 @@ fn javascript_runs_local_recursive_and_capturing_words() {
   1 loop
 ] ::
 
-/ Local recursive word using match clauses.
+' Local recursive word using match clauses.
 .triSum ( Num -- Num ) [
   .go ( Num Num -- Num ) [
     0 _ -> nip,
@@ -2474,7 +2474,7 @@ fn javascript_runs_local_recursive_and_capturing_words() {
   0 go
 ] ::
 
-/ Local word capturing an outer local variable and an outer mutable variable.
+' Local word capturing an outer local variable and an outer mutable variable.
 .scaledAccum ( Num -- Num Num ) [
   .k :
   0 .acc :
@@ -2488,7 +2488,7 @@ fn javascript_runs_local_recursive_and_capturing_words() {
   acc
 ] ::
 
-/ Local word inside a polymorphic word capturing a class constraint.
+' Local word inside a polymorphic word capturing a class constraint.
 .Number ( a. .add ( a a -- a ) ) &
 ( Number Num ) [ .add nadd ] #
 ( Number Int ) [ .add iadd ] #
@@ -2501,7 +2501,7 @@ fn javascript_runs_local_recursive_and_capturing_words() {
 .quadNum ( Num -- Num ) [ quadruple ] ::
 .quadInt ( Int -- Int ) [ quadruple ] ::
 
-/ Local recursive word using an outer class constraint.
+' Local recursive word using an outer class constraint.
 .repeatAdd ( a. Number a => a Num -- a ) [
   .count : .base :
   .step ( a Num -- a ) [
@@ -2545,13 +2545,13 @@ fn javascript_runs_top_level_stack_computed_words() {
 .nadd ( Num Num -- Num ) **
 .nmul ( Num Num -- Num ) **
 
-/ Top-level stack-computed word built with `cons`.
+' Top-level stack-computed word built with `cons`.
 1 [ nadd ] cons .add1 ( Num -- Num ) ::
 
-/ Top-level stack-computed word built from multiple `cons` calls: x -> x 2 3 nmul nadd = x + 6.
+' Top-level stack-computed word built from multiple `cons` calls: x -> x 2 3 nmul nadd = x + 6.
 2 3 [ nmul nadd ] cons cons .add6 ( Num -- Num ) ::
 
-/ Top-level word calling top-level stack-computed words.
+' Top-level word calling top-level stack-computed words.
 .useTop ( Num -- Num ) [ add1 add6 ] ::
 "#,
         r#"
@@ -2572,7 +2572,7 @@ fn javascript_runs_local_stack_computed_words() {
 .nadd ( Num Num -- Num ) **
 .nmul ( Num Num -- Num ) **
 
-/ Local stack-computed words capturing stack values and outer bindings.
+' Local stack-computed words capturing stack values and outer bindings.
 .makeAndUseLocal ( Num Num -- Num ) [
   .b : .a :
   a [ nadd ] cons .addA ( Num -- Num ) ::
@@ -2580,7 +2580,7 @@ fn javascript_runs_local_stack_computed_words() {
   10 addA mulB
 ] ::
 
-/ Local stack-computed word closing over a local mutable variable snapshot.
+' Local stack-computed word closing over a local mutable variable snapshot.
 .localConsSnapshot ( Num -- Num Num ) [
   .x :
   x [ nadd ] cons .addOld ( Num -- Num ) ::
@@ -2607,7 +2607,7 @@ fn javascript_runs_local_sum_data_and_distinct_ctor_newtype() {
 .nadd ( Num Num -- Num ) **
 .foldl ( (Array a) b (b a -- b) -- b ) **
 
-/ Local sum type inside a word with match.
+' Local sum type inside a word with match.
 .classifySum ( (Array Num) -- Num ) [
   .Acc ( Empty | Running Num ) ;
   Empty [
@@ -2617,7 +2617,7 @@ fn javascript_runs_local_sum_data_and_distinct_ctor_newtype() {
   [ Empty -> drop 0, Running -> Running>> ] call
 ] ::
 
-/ Local newtype with distinct constructor name (type name != ctor name).
+' Local newtype with distinct constructor name (type name != ctor name).
 .sumWithDistinctNewtype ( (Array Num) -- Num ) [
   .Total ( MkTotal Num ) ==
   0 MkTotal [
@@ -2653,7 +2653,7 @@ fn javascript_runs_local_data_and_newtypes() {
 ( Semigroup Str ) [ .concat scat ] #
 ( Monoid Str ) [ .empty [ "" ] ] #
 
-/ `intercalate`-style word with a local product data type using field access, update, match, and unpack.
+' `intercalate`-style word with a local product data type using field access, update, match, and unpack.
 .intercalate ( m. Monoid m => (Array m) m -- m ) [
   .sep : .xs :
   .Store ( Store .isEmpty Bool .value m ) ;
@@ -2669,7 +2669,7 @@ fn javascript_runs_local_data_and_newtypes() {
 
 .joinWords ( (Array Str) Str -- Str ) [ intercalate ] ::
 
-/ Local newtype inside a word with constructor, unpack, and pattern match.
+' Local newtype inside a word with constructor, unpack, and pattern match.
 .sumWithNewtype ( (Array Num) -- Num ) [
   .Total ( Total Num ) ==
   0 Total [
@@ -2702,30 +2702,30 @@ fn javascript_runs_first_class_match_quotations() {
 
 .Maybe ( a. Nothing | Just a ) ;
 
-/ Pass a first-class match quotation to a higher-order word.
+' Pass a first-class match quotation to a higher-order word.
 .incAll ( (Array (Maybe Num)) -- (Array Num) ) [
   [ Just -> Just>> 1 nadd, Nothing -> drop 0 ] amap
 ] ::
 
-/ Pass a match quotation to a user-defined higher-order word that invokes it with `call`.
+' Pass a match quotation to a user-defined higher-order word that invokes it with `call`.
 .applyToMaybe ( a b. (Maybe a) ((Maybe a) -- b) -- b ) [ call ] ::
 
 .unwrapOrInc ( (Maybe Num) -- Num ) [
   [ Just -> Just>> 1 nadd, Nothing -> drop 0 ] applyToMaybe
 ] ::
 
-/ Return a match quotation from a word so JS can invoke it directly.
+' Return a match quotation from a word so JS can invoke it directly.
 .matcher ( Num -- ((Maybe Num) -- Num) ) [
   .fallback :
   [ Just -> Just>>, Nothing -> drop fallback ]
 ] ::
 
-/ Multi-slot match quotation invoked with `call`.
+' Multi-slot match quotation invoked with `call`.
 .combine ( Num Num -- Num ) [
   [ 0 _ -> nip, _ 0 -> drop, _ _ -> nadd ] call
 ] ::
 
-/ Match quotation capturing and mutating an outer local variable.
+' Match quotation capturing and mutating an outer local variable.
 .countJusts ( (Array (Maybe Num)) -- (Array Num) Num ) [
   0 .seen :
   [
@@ -2961,7 +2961,7 @@ fn javascript_runs_pure_pattern_refinements_and_combinators() {
 .Maybe ( a. Nothing | Just a ) ;
 .Pair ( a b. Pair .fst a .snd b ) ;
 
-/ Nested constructor pattern matching & recursive refinements.
+' Nested constructor pattern matching & recursive refinements.
 .deepUnwrap ( (Maybe (Maybe Num)) -- Num ) [
   ( Just ( Just 0 ) ) -> drop 100,
   ( Just ( Just _ ) ) -> Just>> Just>>,
@@ -2982,7 +2982,7 @@ fn javascript_runs_pure_pattern_refinements_and_combinators() {
   ( Pair Nothing Nothing ) -> drop 0
 ] ::
 
-/ Combinator refinement propagation: dip, bia, bis, keep.
+' Combinator refinement propagation: dip, bia, bis, keep.
 .mapJustDip ( (Maybe Num) (Num -- Num) -- (Maybe Num) ) [
   Just _ -> [ Just>> ] dip call Just,
   Nothing _ -> drop2 Nothing
@@ -3006,7 +3006,7 @@ fn javascript_runs_pure_pattern_refinements_and_combinators() {
   Nothing -> 0 swap
 ] ::
 
-/ Non-mutating literal and array patterns.
+' Non-mutating literal and array patterns.
 .keepZero ( Num -- Num ) [
   0 -> ,
   _ -> 10 nadd

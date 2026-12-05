@@ -598,7 +598,7 @@ mod tests {
 
     #[test]
     fn hovers_a_class_doc_on_the_name_and_the_method() {
-        let source = "// Equality.\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
+        let source = "'' Equality.\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
         let class_at = at(source, ".Eq (");
         let class = hover(source, Path::new("M.ply"), class_at.0, class_at.1).unwrap();
         assert_eq!(class.contents, "```ply\n.Eq ( a. ) &\n```\n\nEquality.");
@@ -618,7 +618,7 @@ mod tests {
 
     #[test]
     fn hovers_a_method_doc_instead_of_the_class_text() {
-        let source = "// Equality.\n.Eq (\n  a.\n  // Two values are the same.\n  //\n  // The top two.\n  .eq ( a a -- Bool )\n  .differ ( a a -- Bool )\n) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n.differInt ( Int Int -- Bool ) [ drop drop false ] ::\n\n( Eq Int ) [ .eq eqInt .differ differInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
+        let source = "'' Equality.\n.Eq (\n  a.\n  '' Two values are the same.\n  ''\n  '' The top two.\n  .eq ( a a -- Bool )\n  .differ ( a a -- Bool )\n) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n.differInt ( Int Int -- Bool ) [ drop drop false ] ::\n\n( Eq Int ) [ .eq eqInt .differ differInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
         let eq_at = at(source, ".eq (");
         let eq = hover(source, Path::new("M.ply"), eq_at.0, eq_at.1).unwrap();
         assert_eq!(
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn hovers_a_type_synonym() {
-        let source = ".Person ( Person .name Str .age Num ) ;\n// A person.\n.Human ( Person ) -\n\n.older ( Human -- Human ) [ 37 >>age ] ::\n";
+        let source = ".Person ( Person .name Str .age Num ) ;\n'' A person.\n.Human ( Person ) -\n\n.older ( Human -- Human ) [ 37 >>age ] ::\n";
         let at = at(source, "Human --");
         let hovered = hover(source, Path::new("M.ply"), at.0, at.1).unwrap();
         assert_eq!(hovered.contents, "```ply\n.Human ( Person ) -\n```\n\nA person.");
@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn shows_the_doc_between_the_declared_scheme_and_this_use() {
-        let source = "// Copy the top value.\n// It becomes the new top.\n.double ( Int -- Int ) [ dup drop ] ::\n\n.use ( Int -- Int ) [ double ] ::\n";
+        let source = "'' Copy the top value.\n'' It becomes the new top.\n.double ( Int -- Int ) [ dup drop ] ::\n\n.use ( Int -- Int ) [ double ] ::\n";
         let name = at(source, ".double");
         let hovered = hover(source, Path::new("M.ply"), name.0, name.1).unwrap();
         assert_eq!(
@@ -764,15 +764,15 @@ mod tests {
             hovered.contents,
             "```ply\n.double ( Int -- Int ) ::\n```\n\nCopy the top value.\nIt becomes the new top.\n\n```ply\nInt\nInt\n```"
         );
-        let plain = "/ not the doc\n.id ( Int -- Int ) [ dup drop ] ::\n";
+        let plain = "' not the doc\n.id ( Int -- Int ) [ dup drop ] ::\n";
         let id = at(plain, ".id");
         let hovered = hover(plain, Path::new("M.ply"), id.0, id.1).unwrap();
         assert_eq!(hovered.contents, "```ply\n.id ( Int -- Int ) ::\n```");
-        let detached = "// gone\n\n.id ( Int -- Int ) [ dup drop ] ::\n";
+        let detached = "'' gone\n\n.id ( Int -- Int ) [ dup drop ] ::\n";
         let id = at(detached, ".id");
         let hovered = hover(detached, Path::new("M.ply"), id.0, id.1).unwrap();
         assert_eq!(hovered.contents, "```ply\n.id ( Int -- Int ) ::\n```");
-        let data = "// A value that may be missing.\n.Maybe ( a. Nothing | Just a ) ;\n";
+        let data = "'' A value that may be missing.\n.Maybe ( a. Nothing | Just a ) ;\n";
         let nothing = at(data, "Nothing");
         let hovered = hover(data, Path::new("M.ply"), nothing.0, nothing.1).unwrap();
         assert_eq!(
@@ -784,7 +784,7 @@ mod tests {
     #[test]
     fn hovers_a_foreign_type() {
         let source =
-            "// A listener list.\n.Hub ( a. ) *\n\n.keep ( (Hub a) -- (Hub a) ) [ .hub : hub ] ::\n";
+            "'' A listener list.\n.Hub ( a. ) *\n\n.keep ( (Hub a) -- (Hub a) ) [ .hub : hub ] ::\n";
         let declared = at(source, ".Hub");
         let hovered = hover(source, Path::new("M.ply"), declared.0, declared.1).unwrap();
         assert_eq!(
@@ -1208,7 +1208,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("src/Data/Num.ply"),
-            "( add ) @\n\n// Add two integers.\n.add ( Int Int -- Int ) [ drop ] ::\n",
+            "( add ) @\n\n'' Add two integers.\n.add ( Int Int -- Int ) [ drop ] ::\n",
         )
         .unwrap();
         let app_source = "( twice ) @\n\"Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [\n  dup add\n] ::\n";
@@ -1225,7 +1225,7 @@ mod tests {
 
     #[test]
     fn hovers_a_constructor_unpack() {
-        let source = "// Additive wrapper.\n.Sum ( a. Sum a ) ==\n\n.unwrap ( (Sum Num) -- Num ) [ Sum>> ] ::\n";
+        let source = "'' Additive wrapper.\n.Sum ( a. Sum a ) ==\n\n.unwrap ( (Sum Num) -- Num ) [ Sum>> ] ::\n";
         let unpack = at(source, "Sum>>");
         let hovered = hover(source, Path::new("M.ply"), unpack.0, unpack.1).unwrap();
         assert_eq!(

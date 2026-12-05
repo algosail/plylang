@@ -69,9 +69,9 @@ fn parses_named_constructor_fields_and_errors() {
 #[test]
 fn parses_classes_and_instances_with_inline_quotes_and_newtype_forward() {
     let source = "\
-// Equality.
+'' Equality.
 .Eq ( a.
-  // Two values match.
+  '' Two values match.
   .eq ( a a -- Bool )
 ) &
 
@@ -212,7 +212,7 @@ fn parses_imports_exports_and_unpack() {
         "duplicate definition @"
     );
     assert_eq!(
-        err("// bad\n() @", ParseMode::Source),
+        err("'' bad\n() @", ParseMode::Source),
         "doc comment must sit above a declaration"
     );
     assert_eq!(

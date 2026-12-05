@@ -109,9 +109,9 @@ Fix: use a compiler that supports that version, or set the version to `1`.
 
 `doc comment must sit above a declaration`
 
-A column-0 `..` block belongs on the next `:`, `;`, `-`, `&`, or `=`. It is sitting on an import or on something that is not a declaration.
+A `''` doc comment block belongs on the next declaration (`;`, `==`, `-`, `*`, `&`, `::`, `**`, `:`, or `?`). It is sitting on an import, export list, or something that is not a declaration.
 
-Fix: move the block so it touches that declaration, with a single newline between them. A `.` line comment can sit anywhere.
+Fix: move the block so it touches that declaration, with a single newline between them. A `'` line comment can sit anywhere.
 
 ## PL0012
 

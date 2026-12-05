@@ -473,7 +473,7 @@ fn import_path(package_name: Option<&str>, module_path: &str) -> String {
     }
 }
 
-/// A leading `//` block with a blank line after it. A block glued to the
+/// A leading `''` block with a blank line after it. A block glued to the
 /// next declaration stays on that declaration.
 fn module_description(source: &str) -> Result<String, crate::diagnostic::Diagnostic> {
     let mut lines = Vec::new();
@@ -487,7 +487,7 @@ fn module_description(source: &str) -> Result<String, crate::diagnostic::Diagnos
     }
     while let Some(line) = iter.peek() {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("//") {
+        if let Some(rest) = trimmed.strip_prefix("''") {
             let text = rest.strip_prefix(' ').unwrap_or(rest);
             lines.push(text.to_string());
             iter.next();
@@ -825,23 +825,23 @@ mod tests {
         temp.write("package.json", &package_json("shelf"));
         temp.write(
             "src/Age.ply",
-            "// An age in years.\n\n( Age, older, zero ) @\n\n// A wrapper.\n.Age ( Age Num ) ==\n\n// One year older.\n.older ( Age -- Age ) [ Age>> 1 add Age ] ::\n\n// True when the number is zero.\n.zero ( Num -- Bool ) **\n\n// Hidden.\n.step ( Num -- Num ) [ 1 add ] ::\n",
+            "'' An age in years.\n\n( Age, older, zero ) @\n\n'' A wrapper.\n.Age ( Age Num ) ==\n\n'' One year older.\n.older ( Age -- Age ) [ Age>> 1 add Age ] ::\n\n'' True when the number is zero.\n.zero ( Num -- Bool ) **\n\n'' Hidden.\n.step ( Num -- Num ) [ 1 add ] ::\n",
         );
         temp.write(
             "src/Equal.ply",
-            "// Sameness of two values.\n\n( Equal, eq ) @\n\n.Equal ( a. .eq ( a a -- Bool ) ) &\n\n( Equal Num ) [ .eq eqNum ] #\n\n( Equal, Sortable Int ) [ .eq eqInt .compare compareInt ] #\n",
+            "'' Sameness of two values.\n\n( Equal, eq ) @\n\n.Equal ( a. .eq ( a a -- Bool ) ) &\n\n( Equal Num ) [ .eq eqNum ] #\n\n( Equal, Sortable Int ) [ .eq eqInt .compare compareInt ] #\n",
         );
         temp.write(
             "src/Data/List.ply",
-            "// Finite sequences.\n\n( List, Nil, Cons, nil, length ) @\n\n.List ( a. Nil | Cons .head a .tail (List a) ) ;\n\n.nil ( -- (List a) ) [ Nil ] ::\n\n// How many elements.\n.length ( (List a) -- Num ) **\n",
+            "'' Finite sequences.\n\n( List, Nil, Cons, nil, length ) @\n\n.List ( a. Nil | Cons .head a .tail (List a) ) ;\n\n.nil ( -- (List a) ) [ Nil ] ::\n\n'' How many elements.\n.length ( (List a) -- Num ) **\n",
         );
         temp.write(
             "src/Data/Maybe.ply",
-            "( Maybe, Nothing, Just, fromMaybe ) @\n\n// Nothing is absence. Just carries one field.\n//\n// The type name is not a constructor.\n.Maybe ( a. Nothing | Just a ) ;\n\n// The spare value stays.\n.fromMaybe ( a (Maybe a) -- a ) [ _ Nothing -> drop, _ Just -> nip Just>> ] ::\n\n( Equal (Maybe a) ) [ .eq eqMaybe ] #\n",
+            "( Maybe, Nothing, Just, fromMaybe ) @\n\n'' Nothing is absence. Just carries one field.\n''\n'' The type name is not a constructor.\n.Maybe ( a. Nothing | Just a ) ;\n\n'' The spare value stays.\n.fromMaybe ( a (Maybe a) -- a ) [ _ Nothing -> drop, _ Just -> nip Just>> ] ::\n\n( Equal (Maybe a) ) [ .eq eqMaybe ] #\n",
         );
         temp.write(
             "src/Data/List/NonEmpty.ply",
-            "// At least one element.\n\n( NonEmpty, head ) @\n\n.NonEmpty ( a. NonEmpty .head a .tail (List a) ) ;\n\n// The first element.\n.head ( (NonEmpty a) -- a ) [ head>> ] ::\n",
+            "'' At least one element.\n\n( NonEmpty, head ) @\n\n.NonEmpty ( a. NonEmpty .head a .tail (List a) ) ;\n\n'' The first element.\n.head ( (NonEmpty a) -- a ) [ head>> ] ::\n",
         );
         write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
@@ -858,11 +858,11 @@ mod tests {
         temp.write("package.json", &package_json("door"));
         temp.write(
             "src/Lib.ply",
-            "( answer, extra ) @\n\n// A number.\n.answer ( -- Num ) [ 1 ] ::\n\n.extra ( -- Num ) [ 2 ] ::\n",
+            "( answer, extra ) @\n\n'' A number.\n.answer ( -- Num ) [ 1 ] ::\n\n.extra ( -- Num ) [ 2 ] ::\n",
         );
         temp.write(
             "src/Door.ply",
-            "// The door.\n\n( answer, extra ) @\n\n\"Lib\" ( answer, extra ) ~\n",
+            "'' The door.\n\n( answer, extra ) @\n\n\"Lib\" ( answer, extra ) ~\n",
         );
         write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
         let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
@@ -934,19 +934,19 @@ mod tests {
         temp.write(
             "src/Divisible.ply",
             concat!(
-                "// Division.\n\n",
+                "'' Division.\n\n",
                 "( Divisible, divide, modulo, degree, both ) @\n\n",
                 ".Divisible (\n",
                 "  a. Subtractable a =>\n",
-                "  // The lower value divided by the upper one.\n",
-                "  //\n",
-                "  // Zero throws.\n",
+                "  '' The lower value divided by the upper one.\n",
+                "  ''\n",
+                "  '' Zero throws.\n",
                 "  .divide ( a a -- a )\n",
-                "  // The remainder. Zero throws.\n",
+                "  '' The remainder. Zero throws.\n",
                 "  .modulo ( a a -- a )\n",
                 "  .degree ( a -- Int )\n",
                 ") &\n\n",
-                "// Multiple constraints.\n",
+                "'' Multiple constraints.\n",
                 ".both ( Filterable f, Functor f => ( f ( Maybe a ) ) -- ( f a ) ) **\n",
             ),
         );

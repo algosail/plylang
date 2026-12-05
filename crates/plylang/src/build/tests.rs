@@ -1104,7 +1104,7 @@ fn local_import_is_checked_and_called() {
     );
     temp.write(
         "src/Data/Num.ply",
-        "( add ) @\n\n// Add two integers.\n.add ( (Int) (Int) -- Int ) [ iadd ] ::\n\n.iadd ( Int Int -- Int ) **\n\n// secret\n.hidden ( Int -- Int ) [ dup drop ] ::\n",
+        "( add ) @\n\n'' Add two integers.\n.add ( (Int) (Int) -- Int ) [ iadd ] ::\n\n.iadd ( Int Int -- Int ) **\n\n'' secret\n.hidden ( Int -- Int ) [ dup drop ] ::\n",
     );
     temp.write(
         "foreign/Data/Num.js",
@@ -1124,10 +1124,10 @@ fn local_import_is_checked_and_called() {
     assert!(num.contains("from \"../../foreign/Data/Num.js\""), "{num}");
     let iface = fs::read_to_string(temp.0.join("dist/Data/Num.d.ply")).unwrap();
     assert!(!iface.contains("hidden"), "{iface}");
-    assert!(!iface.contains("// secret\n"), "{iface}");
+    assert!(!iface.contains("'' secret\n"), "{iface}");
     assert!(!num.contains("export function hidden"), "{num}");
     assert!(num.contains("function hidden"), "{num}");
-    assert!(iface.contains("// Add two integers.\n"), "{iface}");
+    assert!(iface.contains("'' Add two integers.\n"), "{iface}");
     assert!(iface.contains(".add ( Int Int -- Int ) ::"), "{iface}");
     let module = crate::parse(&iface, crate::ParseMode::Interface)
         .unwrap_or_else(|error| panic!("{}", error.render("Data/Num.d.ply", &iface)));
@@ -1774,12 +1774,12 @@ fn public_import_publishes_the_word_and_the_instance() {
     let lib = "\
 ( Eq, eq, Box, answer ) @
 
-// Two numbers.
+'' Two numbers.
 .Eq ( a. .eq ( a a -- Bool ) ) &
 
 .Box ( a. Box a ) ;
 
-// Equal numbers.
+'' Equal numbers.
 .eqNum ( Num Num -- Bool ) [ drop drop true ] ::
 
 .eqBox ( a. (Box a) (Box a) -- Bool ) [ drop drop true ] ::
@@ -1788,7 +1788,7 @@ fn public_import_publishes_the_word_and_the_instance() {
 
 ( Eq (Box a) ) [ .eq eqBox ] #
 
-// A number.
+'' A number.
 .answer ( -- Num ) [ 1 ] ::
 
 .hidden ( -- Num ) [ 0 ] ::
