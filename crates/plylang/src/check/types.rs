@@ -145,6 +145,7 @@ pub(super) struct DeferredQuote {
     pub(super) effect: EffectId,
     pub(super) locals: Vec<HashMap<String, SemScheme>>,
     pub(super) local_vars: Vec<HashMap<String, TyId>>,
+    pub(super) type_scope: Option<LocalTypeScope>,
     pub(super) checked: bool,
 }
 
@@ -353,10 +354,20 @@ pub(super) struct CtorWord {
     pub(super) fields: usize,
 }
 
+/// Lexical type/constructor name tables captured by a deferred or pending quotation.
+#[derive(Clone)]
+pub(super) struct LocalTypeScope {
+    pub(super) type_arity: HashMap<String, usize>,
+    pub(super) synonyms: HashMap<String, SynBody>,
+    pub(super) local_type_names: HashMap<String, String>,
+    pub(super) ctor_words: HashMap<String, CtorWord>,
+}
+
 /// Snapshot of type/constructor tables on entry to a local scope, restored on exit.
+/// Nominal local `datas` entries (`Name$id`) stay registered until module end so
+/// deferred field lookups and lowering passes can still resolve them after scope exit.
 pub(super) struct LocalScopeMark {
     pub(super) saved_type_arity: HashMap<String, usize>,
-    pub(super) saved_datas: HashMap<String, DataType>,
     pub(super) saved_synonyms: HashMap<String, SynBody>,
     pub(super) saved_local_type_names: HashMap<String, String>,
     pub(super) saved_ctor_words: HashMap<String, CtorWord>,

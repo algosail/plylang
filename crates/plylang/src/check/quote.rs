@@ -100,6 +100,7 @@ impl Checker {
                     effect,
                     locals: self.locals.clone(),
                     local_vars: self.local_vars.clone(),
+                    type_scope: self.capture_local_type_scope(),
                     checked: false,
                 });
             }
@@ -217,6 +218,7 @@ impl Checker {
                     effect,
                     locals: self.locals.clone(),
                     local_vars: self.local_vars.clone(),
+                    type_scope: self.capture_local_type_scope(),
                     checked: false,
                 });
             }
@@ -273,6 +275,7 @@ impl Checker {
         let saved_ambient = self.ambient.replace(dq.effect);
         let saved_locals = std::mem::replace(&mut self.locals, dq.locals);
         let saved_local_vars = std::mem::replace(&mut self.local_vars, dq.local_vars);
+        let saved_type_scope = dq.type_scope.map(|ts| self.swap_local_type_scope(ts));
 
         self.recording = true;
         self.saw_quote_skolem_fail = false;
@@ -290,6 +293,9 @@ impl Checker {
                     .map_err(|message| self.error(dq.span, message))
             })
         };
+        if let Some(ts) = saved_type_scope {
+            let _ = self.swap_local_type_scope(ts);
+        }
         self.locals = saved_locals;
         self.local_vars = saved_local_vars;
         self.ambient = saved_ambient;
@@ -1010,7 +1016,7 @@ impl Checker {
                 return Err(self.error(
                     span,
                     Error::NoSuchField {
-                        type_name: data_name,
+                        type_name: self.display_ctor_name(&data_name),
                         name: name.to_string(),
                     },
                 ));

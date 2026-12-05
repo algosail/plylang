@@ -1193,6 +1193,27 @@ impl Checker {
             .unwrap_or_else(|| name.to_string())
     }
 
+    pub(super) fn capture_local_type_scope(&self) -> Option<LocalTypeScope> {
+        if self.next_local_type == 0 {
+            return None;
+        }
+        Some(LocalTypeScope {
+            type_arity: self.type_arity.clone(),
+            synonyms: self.synonyms.clone(),
+            local_type_names: self.local_type_names.clone(),
+            ctor_words: self.ctor_words.clone(),
+        })
+    }
+
+    pub(super) fn swap_local_type_scope(&mut self, scope: LocalTypeScope) -> LocalTypeScope {
+        LocalTypeScope {
+            type_arity: std::mem::replace(&mut self.type_arity, scope.type_arity),
+            synonyms: std::mem::replace(&mut self.synonyms, scope.synonyms),
+            local_type_names: std::mem::replace(&mut self.local_type_names, scope.local_type_names),
+            ctor_words: std::mem::replace(&mut self.ctor_words, scope.ctor_words),
+        }
+    }
+
     pub(super) fn enter_local_scope(
         &mut self,
         initial_locals: HashMap<String, SemScheme>,
@@ -1201,7 +1222,6 @@ impl Checker {
         self.local_vars.push(HashMap::new());
         LocalScopeMark {
             saved_type_arity: self.type_arity.clone(),
-            saved_datas: self.datas.clone(),
             saved_synonyms: self.synonyms.clone(),
             saved_local_type_names: self.local_type_names.clone(),
             saved_ctor_words: self.ctor_words.clone(),
@@ -1228,7 +1248,6 @@ impl Checker {
         };
         if introduced_local_types {
             self.type_arity = mark.saved_type_arity;
-            self.datas = mark.saved_datas;
             self.synonyms = mark.saved_synonyms;
             self.local_type_names = mark.saved_local_type_names;
             self.ctor_words = mark.saved_ctor_words;

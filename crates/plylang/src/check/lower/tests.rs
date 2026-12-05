@@ -3073,3 +3073,48 @@ if (a2 !== arr2 || v2 !== 7) throw new Error("keepPairArray fallback");
 "#,
     );
 }
+
+#[test]
+fn javascript_runs_local_data_deferred_fields_and_closed_quotes() {
+    run(
+        r#"
+.foldArr ( a b. (Array a) b (b a -- b) -- b ) **
+.appendArr ( a. (Array a) a -- (Array a) ) **
+.nadd ( Num Num -- Num ) **
+
+.extractItems ( a. (Array a) -- (Array a) ) [
+  .Keyed ( a. Keyed .idx Num .item a ) ;
+  <> [ 0 swap Keyed appendArr ] foldArr
+  <> [ item>> appendArr ] foldArr
+] ::
+
+.bumpField ( (Array Num) -- Num ) [
+  .Box ( Box .val Num .tag Num ) ;
+  <> [ 0 Box appendArr ] foldArr
+  0 [ 10 >>val val>> nadd ] foldArr
+] ::
+
+.closedOverLocalData ( -- Num Num ) [
+  [ .Box ( Box .val Num .tag Num ) ; [ 42 0 Box val>> ] ] call call
+  [ .Wrap ( Wrap Num ) ; [ 7 Wrap Wrap>> ] ] call call
+] ::
+"#,
+        r#"
+function foldArr(arr, init, f) {
+  let acc = init;
+  for (const x of arr) acc = f(acc, x);
+  return acc;
+}
+function appendArr(arr, x) { return [...arr, x]; }
+function nadd(a, b) { return a + b; }
+
+const items = extractItems(["red", "blue", "green"]);
+if (JSON.stringify(items) !== JSON.stringify(["red", "blue", "green"])) {
+  throw new Error("extractItems: " + JSON.stringify(items));
+}
+if (bumpField([1, 2, 3]) !== 30) throw new Error("bumpField");
+const [c1, c2] = closedOverLocalData();
+if (c1 !== 42 || c2 !== 7) throw new Error("closedOverLocalData: " + [c1, c2]);
+"#,
+    );
+}

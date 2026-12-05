@@ -3180,3 +3180,54 @@ fn flexible_and_freeze_respect_quantified_fun_tails_and_shared_dags() {
     let printed = checker.show_ty(dag);
     assert!(printed.len() < 4096, "show_ty must bound DAG output: {}", printed.len());
 }
+
+#[test]
+fn local_data_deferred_fields_and_closed_quotes() {
+    // Deferred field projection/update on a local data type inside a quotation
+    // passed to a higher-order word, and closed-over quotes returning non-escaping types.
+    ok(r#"
+.foldArr ( a b. (Array a) b (b a -- b) -- b ) **
+.appendArr ( a. (Array a) a -- (Array a) ) **
+.nadd ( Num Num -- Num ) **
+
+.extractItems ( a. (Array a) -- (Array a) ) [
+  .Keyed ( a. Keyed .idx Num .item a ) ;
+  <> [ 0 swap Keyed appendArr ] foldArr
+  <> [ item>> appendArr ] foldArr
+] ::
+
+.bumpField ( (Array Num) -- Num ) [
+  .Box ( Box .val Num .tag Num ) ;
+  <> [ 0 Box appendArr ] foldArr
+  0 [ 10 >>val val>> nadd ] foldArr
+] ::
+
+.closedOverLocalData ( -- Num Num ) [
+  [ .Box ( Box .val Num .tag Num ) ; [ 42 0 Box val>> ] ] call call
+  [ .Wrap ( Wrap Num ) ; [ 7 Wrap Wrap>> ] ] call call
+] ::
+"#);
+
+    // Local type still cannot escape its defining scope.
+    err(
+        r#"
+.leak ( -- ( -- Num ) ) [
+  .Wrap ( Wrap Num ) ;
+  1 Wrap
+] ::
+"#,
+        "local type Wrap escapes its scope",
+    );
+
+    // Local type stays out of scope in sibling definitions.
+    err(
+        r#"
+.usesLocal ( -- Num ) [
+  .Wrap ( Wrap Num ) ;
+  1 Wrap Wrap>>
+] ::
+.outside ( Wrap -- Num ) [ Wrap>> ] ::
+"#,
+        "undefined type Wrap",
+    );
+}

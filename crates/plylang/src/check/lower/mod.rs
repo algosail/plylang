@@ -72,6 +72,7 @@ pub(super) struct PendingForm {
     /// so a name closed over by the body is still a word.
     locals: Vec<HashMap<String, super::SemScheme>>,
     local_vars: Vec<HashMap<String, TyId>>,
+    type_scope: Option<super::LocalTypeScope>,
     /// Current polymorphic function type of this quotation (after any `cons`).
     fun_ty: TyId,
     effect: EffectId,
@@ -721,6 +722,7 @@ impl Checker {
                     env: frame.env.clone(),
                     locals: self.locals.clone(),
                     local_vars: self.local_vars.clone(),
+                    type_scope: self.capture_local_type_scope(),
                     fun_ty,
                     effect,
                     captures: Vec::new(),
@@ -741,6 +743,7 @@ impl Checker {
                     env: frame.env.clone(),
                     locals: self.locals.clone(),
                     local_vars: self.local_vars.clone(),
+                    type_scope: self.capture_local_type_scope(),
                     fun_ty,
                     effect,
                     captures: Vec::new(),
@@ -1234,6 +1237,9 @@ impl Checker {
         let saved_ambient = self.ambient.replace(pending.effect);
         let saved_locals = std::mem::replace(&mut self.locals, pending.locals);
         let saved_local_vars = std::mem::replace(&mut self.local_vars, pending.local_vars);
+        let saved_type_scope = pending
+            .type_scope
+            .map(|ts| self.swap_local_type_scope(ts));
         let mut env = pending.env;
         env.push(HashMap::new());
         let mut frame = Frame {
@@ -1252,6 +1258,9 @@ impl Checker {
         };
         let scope_ok =
             self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), pending.span);
+        if let Some(ts) = saved_type_scope {
+            let _ = self.swap_local_type_scope(ts);
+        }
         self.locals = saved_locals;
         self.local_vars = saved_local_vars;
         self.ambient = saved_ambient;
@@ -1282,6 +1291,9 @@ impl Checker {
                 let saved_ambient = self.ambient.replace(pending.effect);
                 let saved_locals = std::mem::replace(&mut self.locals, pending.locals);
                 let saved_local_vars = std::mem::replace(&mut self.local_vars, pending.local_vars);
+                let saved_type_scope = pending
+                    .type_scope
+                    .map(|ts| self.swap_local_type_scope(ts));
                 let saved_env = std::mem::replace(&mut frame.env, pending.env);
                 frame.env.push(HashMap::new());
                 let scope_mark = self.enter_local_scope(HashMap::new());
@@ -1299,6 +1311,9 @@ impl Checker {
                 let scope_ok =
                     self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), pending.span);
                 frame.env.pop();
+                if let Some(ts) = saved_type_scope {
+                    let _ = self.swap_local_type_scope(ts);
+                }
                 self.locals = saved_locals;
                 self.local_vars = saved_local_vars;
                 self.ambient = saved_ambient;
@@ -1575,6 +1590,7 @@ impl Checker {
         self.unify_stack_ltr(stack, input)
             .map_err(|message| self.error(span, message))?;
         self.carry_refinements(stack, input);
+        self.settle_ready_fields()?;
         self.generalize_output_funs(output, own_out, self.pending_arity.len());
         self.paint_refine(output, &aligned);
         self.join_effect(effect, span)?;
@@ -1594,6 +1610,7 @@ impl Checker {
         let (input, output, effect, _) = self.instantiate_scheme(&scheme, false);
         self.unify_stack(stack, input)
             .map_err(|message| self.error(span, message))?;
+        self.settle_ready_fields()?;
         self.join_effect(effect, span)?;
         Ok((input, output))
     }
