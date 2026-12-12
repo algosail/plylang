@@ -2095,7 +2095,8 @@ fn an_imported_place_opens_its_writer_and_binder() {
     check_import("\"Lib\" ( base .floor ) ~\n\n.use ( Num -- Num ) [ .floor = floor ] ::\n")
         .unwrap();
     check_import("\"Lib\" .Box ~\n\n.use ( Num -- Num ) [ .Box:base = Box:base ] ::\n").unwrap();
-    let missing = check_import("\"Lib\" ~\n\n.use ( Num -- ) [ .base = ] ::\n").unwrap_err();
+    check_import("\"Lib\" ~\n\n.use ( Num -- Num ) [ .base = base ] ::\n").unwrap();
+    let missing = check_import("\"Lib\" () ~\n\n.use ( Num -- ) [ .base = ] ::\n").unwrap_err();
     assert_eq!(missing.message, "no variable base");
 }
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::ast::{Exports, Item, MethodImpl, Module, Term, TermNode};
+use crate::ast::{ImportKind, Item, MethodImpl, Module, Term, TermNode};
 use crate::check::{check_with_imports_key, KnownModule, ResolvedImport};
 use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
@@ -1042,7 +1042,7 @@ impl Session {
             })
             .collect();
         let module = self.units[id].module.clone();
-        if self.unit_needs_public(id) && matches!(module.exports, Exports::Closed) {
+        if self.unit_needs_public(id) && !module.has_exports() {
             return Err(self.fail(id, module.span, Error::MissingPublicList));
         }
         let key = module_key_of(
@@ -1262,36 +1262,57 @@ pub(super) fn import_carries_value(
     import: &crate::ast::Import,
     target: &Module,
 ) -> bool {
-    if let Some(alias) = &import.alias {
-        let prefix = format!("{alias}:");
-        for remote in published_names(target) {
-            let local = format!("{prefix}{remote}");
-            if name_is_value(&local, used, exported, bound_kind(target, &remote)) {
+    if import.reexport {
+        return match &import.kind {
+            ImportKind::All => {
+                target.has_reexports()
+                    || published_names(target)
+                        .iter()
+                        .any(|remote| !matches!(bound_kind(target, remote), BoundKind::TypeOnly))
+            }
+            ImportKind::List(names) => names
+                .iter()
+                .any(|name| !matches!(bound_kind(target, &name.remote), BoundKind::TypeOnly)),
+            ImportKind::Alias { .. } => false,
+        };
+    }
+    match &import.kind {
+        ImportKind::All => {
+            if target.has_reexports() && (!used.is_empty() || !exported.is_empty()) {
                 return true;
             }
+            published_names(target).iter().any(|remote| {
+                name_is_value(remote, used, exported, bound_kind(target, remote))
+            })
         }
-        for word in used {
-            if let Some(remote) = word.strip_prefix(&prefix) {
-                if !published_names(target).iter().any(|name| name == remote)
-                    && name_is_value(word, used, exported, BoundKind::Unknown)
-                {
+        ImportKind::Alias { name: alias, .. } => {
+            let prefix = format!("{alias}:");
+            for remote in published_names(target) {
+                let local = format!("{prefix}{remote}");
+                if name_is_value(&local, used, exported, bound_kind(target, &remote)) {
                     return true;
                 }
             }
+            for word in used {
+                if let Some(remote) = word.strip_prefix(&prefix) {
+                    if !published_names(target).iter().any(|name| name == remote)
+                        && name_is_value(word, used, exported, BoundKind::Unknown)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
         }
-        return false;
+        ImportKind::List(names) => names.iter().any(|name| {
+            name_is_value(
+                &name.local,
+                used,
+                exported,
+                bound_kind(target, &name.remote),
+            )
+        }),
     }
-    for name in &import.names {
-        if name_is_value(
-            &name.local,
-            used,
-            exported,
-            bound_kind(target, &name.remote),
-        ) {
-            return true;
-        }
-    }
-    false
 }
 
 fn name_is_value(

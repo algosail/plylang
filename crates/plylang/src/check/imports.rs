@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
-    Class, Exports, Import, ImportedName, Item, Module, Scheme, Stack, StackEffect, Synonym, Term,
-    TermNode, Type, Var,
+    Class, Exports, Import, ImportKind, ImportedName, Item, Module, Scheme, Stack, StackEffect,
+    Synonym, Term, TermNode, Type, Var,
 };
 use crate::codes::Error;
 use crate::diagnostic::{Diagnostic, Related};
@@ -445,8 +445,8 @@ impl Checker {
             .unwrap_or("");
         let surface = surface_names(origin, known);
         let mut noted = Vec::new();
-        if import.alias.is_none() {
-            for imported in &import.names {
+        if let ImportKind::List(names) = &import.kind {
+            for imported in names {
                 if surface.iter().any(|have| have == &imported.remote) {
                     continue;
                 }
@@ -461,10 +461,36 @@ impl Checker {
                 noted.push(error);
             }
         }
+        if import.reexport {
+            for (_remote, exported) in import.bindings(&surface) {
+                let span = import
+                    .names()
+                    .iter()
+                    .find(|item| item.local == exported)
+                    .map(|item| item.span)
+                    .unwrap_or(import.span);
+                if self.reexported_names.contains_key(&exported) {
+                    let error = self.error(span, Error::DuplicateDefinition(exported));
+                    if !noting {
+                        return Err(error);
+                    }
+                    noted.push(error);
+                } else {
+                    self.reexported_names.insert(exported, span);
+                }
+            }
+            return Ok(noted);
+        }
         for (remote, local) in import.bindings(&surface) {
-            if let Err(error) =
-                self.export_surface_name(origin, &remote, &local, &remote, import, known)
-            {
+            if let Err(error) = self.export_surface_name(
+                origin,
+                &remote,
+                &local,
+                &remote,
+                import,
+                known,
+                &mut HashSet::new(),
+            ) {
                 let error = if noting {
                     self.pin_missing(error, import, &local, &remote, origin, known)
                 } else {
@@ -551,7 +577,8 @@ impl Checker {
 
     /// Bring one published name into scope. `name` is what `origin` publishes.
     /// `local` is the spelling in the module being checked. A provider that
-    /// renamed the name on its own import is followed by that import's remote.
+    /// renamed the name on its own import or re-export is followed by that remote.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn export_surface_name(
         &mut self,
         origin: &str,
@@ -560,25 +587,49 @@ impl Checker {
         asked: &str,
         import: &Import,
         known: &[KnownModule],
+        seen: &mut HashSet<(String, String)>,
     ) -> Result<(), Diagnostic> {
+        if !seen.insert((origin.to_string(), name.to_string())) {
+            return Err(self.import_missing(import, asked));
+        }
         let Some(known_module) = known_at(known, origin) else {
             return Err(self.import_missing(import, asked));
         };
         let module = &known_module.module;
-        if !name_on_surface(module, name) {
-            return Err(self.import_missing(import, asked));
-        }
         if module_has_public(module, name) {
             return self.export_imported(module, name, local, import, origin);
         }
         for (index, child) in module.imports.iter().enumerate() {
+            if !child.reexport {
+                continue;
+            }
             let Some(dep) = known_module.deps.get(index) else {
                 continue;
             };
             let Some(remote) = child.remote_of(name) else {
                 continue;
             };
-            return self.export_surface_name(dep, remote, local, asked, import, known);
+            if !surface_names(dep, known).iter().any(|have| have == remote) {
+                continue;
+            }
+            return self.export_surface_name(dep, remote, local, asked, import, known, seen);
+        }
+        if name_on_surface(module, name) {
+            for (index, child) in module.imports.iter().enumerate() {
+                if child.reexport {
+                    continue;
+                }
+                let Some(dep) = known_module.deps.get(index) else {
+                    continue;
+                };
+                let Some(remote) = child.remote_of(name) else {
+                    continue;
+                };
+                if !surface_names(dep, known).iter().any(|have| have == remote) {
+                    continue;
+                }
+                return self.export_surface_name(dep, remote, local, asked, import, known, seen);
+            }
         }
         Err(self.import_missing(import, asked))
     }
@@ -623,7 +674,7 @@ impl Checker {
         origin: &str,
         known: &[KnownModule],
     ) -> Diagnostic {
-        if let Some(name) = import.names.iter().find(|item| item.local == local) {
+        if let Some(name) = import.names().iter().find(|item| item.local == local) {
             error.span = name.span;
         }
         if error.code == "PL0091" {
@@ -663,10 +714,33 @@ impl Checker {
             span: public_mark(module),
             message: format!("does not export {asked}"),
         };
-        if !name_on_surface(module, name) || module_has_public(module, name) {
+        if module_has_public(module, name) {
             return Some(here);
         }
         for (index, child) in module.imports.iter().enumerate() {
+            if !child.reexport {
+                continue;
+            }
+            if child.is_all() {
+                continue;
+            }
+            let Some(dep) = known_module.deps.get(index) else {
+                continue;
+            };
+            let Some(remote) = child.remote_of(name) else {
+                continue;
+            };
+            if let Some(found) = self.export_break_seen(dep, remote, asked, known, seen) {
+                return Some(found);
+            }
+        }
+        if !name_on_surface(module, name) {
+            return Some(here);
+        }
+        for (index, child) in module.imports.iter().enumerate() {
+            if child.reexport || child.is_all() {
+                continue;
+            }
             let Some(dep) = known_module.deps.get(index) else {
                 continue;
             };
@@ -712,7 +786,7 @@ impl Checker {
         };
         let mut seen = HashSet::new();
         for item in &list.names {
-            if !seen.insert(item.name.clone()) {
+            if !seen.insert(item.name.clone()) || self.reexported_names.contains_key(&item.name) {
                 return Err(self.error(item.span, Error::DuplicateDefinition(item.name.clone())));
             }
             if crate::surface::defines(module, &item.name) || self.imported_name(&item.name) {
@@ -1258,6 +1332,22 @@ pub(super) fn collect_surface(
             }
         }
         Exports::Closed => {}
+    }
+    for (index, child) in known_module.module.imports.iter().enumerate() {
+        if !child.reexport {
+            continue;
+        }
+        let Some(dep) = known_module.deps.get(index) else {
+            continue;
+        };
+        let mut dep_names = Vec::new();
+        let mut dep_seen = HashSet::new();
+        collect_surface(dep, known, &mut dep_names, &mut dep_seen, stack);
+        for (_, exported) in child.bindings(&dep_names) {
+            if seen.insert(exported.clone()) {
+                names.push(exported);
+            }
+        }
     }
     stack.remove(origin);
 }

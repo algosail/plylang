@@ -261,11 +261,15 @@ fn public_modules(units: &[Unit]) -> Vec<String> {
     names
 }
 
-/// A name in `@`, or an instance whose head an importer can name.
-/// A bare `@` with only helpers stays out. A head kept off `@` stays out.
+/// A name in `@`, a re-export, or an instance whose head an importer can name.
+/// A bare `() @` with only helpers stays out. A head kept off `@` stays out.
 fn publishes(module: &Module) -> bool {
     let named = matches!(&module.exports, Exports::List(list) if !list.names.is_empty());
-    named || !crate::surface::own_method_words(module).is_empty()
+    let reexports = module.imports.iter().any(|import| {
+        import.reexport
+            && !matches!(&import.kind, crate::ast::ImportKind::List(names) if names.is_empty())
+    });
+    named || reexports || !crate::surface::own_method_words(module).is_empty()
 }
 
 /// `.js` is a program or a module that publishes a JavaScript value.

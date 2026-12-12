@@ -52,6 +52,7 @@ pub fn defines(module: &Module, name: &str) -> bool {
 pub(crate) fn js_exports_def(module: &Module, def: &Def) -> bool {
     match &module.exports {
         Exports::List(list) => list.has(&def.name) || local_instance_word(module, &def.name),
+        Exports::Closed if module.has_reexports() => local_instance_word(module, &def.name),
         Exports::Closed => true,
     }
 }
@@ -211,6 +212,49 @@ pub fn public_names(module: &Module) -> Vec<String> {
     }
 }
 
+/// All names published by this module, including names from `"Mod" @` and `"Mod" ( ... ) @` re-exports.
+pub fn public_names_deep(module: &Module, from: &Path, load: &mut Load<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = HashSet::new();
+    collect_public_names(module, from, load, &mut names, &mut seen, &mut stack);
+    names
+}
+
+fn collect_public_names(
+    module: &Module,
+    from: &Path,
+    load: &mut Load<'_>,
+    names: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    stack: &mut HashSet<String>,
+) {
+    let key = from.to_string_lossy().to_string();
+    if !stack.insert(key.clone()) {
+        return;
+    }
+    if let Exports::List(list) = &module.exports {
+        for item in &list.names {
+            push(names, seen, item.name.clone());
+        }
+    }
+    for import in &module.imports {
+        if !import.reexport {
+            continue;
+        }
+        let Some((file, provider)) = load(from, &import.path) else {
+            continue;
+        };
+        let mut dep_names = Vec::new();
+        let mut dep_seen = HashSet::new();
+        collect_public_names(&provider, &file, load, &mut dep_names, &mut dep_seen, stack);
+        for (_, exported) in import.bindings(&dep_names) {
+            push(names, seen, exported);
+        }
+    }
+    stack.remove(&key);
+}
+
 /// The file that publishes `name`. An unlisted definition is not a result.
 pub fn lookup(
     module: &Module,
@@ -237,15 +281,15 @@ fn lookup_in(
         stack.remove(&key);
         return Some((from.to_path_buf(), found));
     }
-    if !may_reexport(module, name) {
-        stack.remove(&key);
-        return None;
-    }
+    let listed = may_reexport(module, name);
     for import in &module.imports {
-        let Some((file, provider)) = load(from, &import.path) else {
+        if !import.reexport && !listed {
+            continue;
+        }
+        let Some(remote) = import.remote_of(name) else {
             continue;
         };
-        let Some(remote) = import.remote_of(name) else {
+        let Some((file, provider)) = load(from, &import.path) else {
             continue;
         };
         if let Some(found) = lookup_in(&provider, &file, remote, load, stack) {
@@ -342,6 +386,12 @@ fn def_published(module: &Module, def: &Def) -> bool {
 pub(crate) fn surface_key(module: &Module) -> String {
     let names = public_names(module);
     let mut out = names.join(",");
+    for import in &module.imports {
+        if import.reexport {
+            out.push('\n');
+            out.push_str(&import.to_string());
+        }
+    }
     for name in &names {
         if let Some(detail) = published_detail(module, name) {
             out.push('\n');

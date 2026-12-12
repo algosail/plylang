@@ -34,9 +34,12 @@ fn fade_import(
     uses: &HashSet<String>,
     hints: &mut Vec<Hint>,
 ) {
-    if let Some(alias) = &import.alias {
+    if import.reexport {
+        return;
+    }
+    if let Some(alias) = import.alias() {
         if !alias_is_used(alias, uses) {
-            if let Some(span) = import.alias_span {
+            if let Some(span) = import.alias_span() {
                 hints.push(Hint {
                     span,
                     message: format!("unused import {alias}"),
@@ -48,7 +51,7 @@ fn fade_import(
         return;
     }
     let mut seen = HashSet::new();
-    for name in &import.names {
+    for name in import.names() {
         if !seen.insert(name.local.clone()) || uses.contains(&name.local) {
             continue;
         }
@@ -104,20 +107,25 @@ fn kind_of(
     }
     let known_module = known.iter().find(|item| item.origin == origin)?;
     let module = &known_module.module;
-    if !on_surface(module, name) {
-        return None;
-    }
-    if let Some(kind) = defined_kind(module, name) {
-        return Some(kind);
+    let listed = on_surface(module, name);
+    if listed {
+        if let Some(kind) = defined_kind(module, name) {
+            return Some(kind);
+        }
     }
     for (index, child) in module.imports.iter().enumerate() {
+        if !child.reexport && !listed {
+            continue;
+        }
         let Some(remote) = child.remote_of(name) else {
             continue;
         };
         let Some(dep) = known_module.deps.get(index) else {
             continue;
         };
-        return kind_of(dep, remote, known, stack);
+        if let Some(kind) = kind_of(dep, remote, known, stack) {
+            return Some(kind);
+        }
     }
     None
 }
@@ -445,6 +453,7 @@ mod tests {
 ( answer ) @
 \"Host\" ( answer, spare, base, Just ) ~
 \"Host\" .Host ~
+\"Host\" ( Age ) @
 
 .write ( Num -- ) [ .base = ] ::
 .build ( -- Num ) [ Just drop Host:answer ] ::

@@ -144,16 +144,16 @@ pub(super) fn export_names(
         }
     }
     for import in &module.imports {
-        if import.alias.is_some() {
+        if import.reexport || import.alias().is_some() {
             continue;
         }
-        for imported in &import.names {
-            if listed(&imported.local) {
+        for (remote, local) in selected_names(from, import) {
+            if listed(&local) {
                 continue;
             }
             push(
                 &mut items,
-                imported_export(from, import, &imported.local, &imported.remote, replace),
+                imported_export(from, import, &local, &remote, replace),
             );
         }
     }
@@ -194,7 +194,8 @@ pub(super) fn import_names(
     let mut items = Vec::new();
     if let Some(file) = provider_file(from, import) {
         if let Some(module) = read_module(&file) {
-            let names = surface::public_names(&module);
+            let mut load_names = |start: &Path, path: &str| load_surface(start, path);
+            let names = surface::public_names_deep(&module, &file, &mut load_names);
             for name in names {
                 if seen.iter().any(|have| have == &name) {
                     continue;
@@ -296,6 +297,9 @@ fn classes_in(from: &Path, module: &Module) -> Vec<(String, Class)> {
         }
     }
     for import in &module.imports {
+        if import.reexport {
+            continue;
+        }
         let Some(file) = provider_file(from, &import.path) else {
             continue;
         };
@@ -584,7 +588,8 @@ pub(super) fn complete_alias(path: &Path, offset: usize, tokens: &[Token]) -> Op
     let Some(provider) = read_module(&file) else {
         return Some(Vec::new());
     };
-    let surface = surface::public_names(&provider);
+    let mut load_names = |start: &Path, path: &str| load_surface(start, path);
+    let surface = surface::public_names_deep(&provider, &file, &mut load_names);
     let mut items = Vec::new();
     for remote in &surface {
         let mut load = |start: &Path, path: &str| load_surface(start, path);
@@ -701,13 +706,16 @@ struct AliasCursor {
 fn imported_words(from: &Path, module: &Module) -> Vec<Named> {
     let mut names = Vec::new();
     for import in &module.imports {
+        if import.reexport {
+            continue;
+        }
         let Some(file) = provider_file(from, &import.path) else {
             continue;
         };
         let Some(provider) = read_module(&file) else {
             continue;
         };
-        for (local, remote) in selected_names(from, import) {
+        for (remote, local) in selected_names(from, import) {
             let mut load = |start: &Path, path: &str| load_surface(start, path);
             let Some((_, found)) = surface::lookup(&provider, &file, &remote, &mut load) else {
                 continue;
@@ -760,13 +768,16 @@ fn imported_words(from: &Path, module: &Module) -> Vec<Named> {
 fn imported_types(from: &Path, module: &Module) -> Vec<Named> {
     let mut names = Vec::new();
     for import in &module.imports {
+        if import.reexport {
+            continue;
+        }
         let Some(file) = provider_file(from, &import.path) else {
             continue;
         };
         let Some(provider) = read_module(&file) else {
             continue;
         };
-        for (local, remote) in selected_names(from, import) {
+        for (remote, local) in selected_names(from, import) {
             let mut load = |start: &Path, path: &str| load_surface(start, path);
             let Some((_, found)) = surface::lookup(&provider, &file, &remote, &mut load) else {
                 continue;
@@ -801,17 +812,18 @@ fn imported_types(from: &Path, module: &Module) -> Vec<Named> {
 }
 
 fn selected_names(from: &Path, import: &Import) -> Vec<(String, String)> {
-    let surface = if import.alias.is_some() {
+    let surface = if import.alias().is_some() || import.is_all() {
         let Some(file) = provider_file(from, &import.path) else {
             return Vec::new();
         };
         let Some(module) = read_module(&file) else {
             return Vec::new();
         };
-        surface::public_names(&module)
+        let mut load = |start: &Path, path: &str| load_surface(start, path);
+        surface::public_names_deep(&module, &file, &mut load)
     } else {
         import
-            .names
+            .names()
             .iter()
             .map(|imported| imported.remote.clone())
             .collect()

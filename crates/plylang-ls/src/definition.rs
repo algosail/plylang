@@ -158,6 +158,9 @@ fn here(path: &Path, span: Span) -> Definition {
 
 fn imported(from: &Path, module: &Module, name: &str, target: Target) -> Option<Definition> {
     for import in &module.imports {
+        if import.reexport {
+            continue;
+        }
         let Some(file) = provider_file(from, &import.path) else {
             continue;
         };
@@ -635,7 +638,12 @@ mod tests {
         assert_eq!(hub_def.path, found.path);
         assert_eq!(hub_def.span, anchor.span);
 
-        let empty = "\"Data/Num\" ~\n\n.use ( Int -- Int ) [\n  add\n] ::\n";
+        let wildcard = "\"Data/Num\" ~\n\n.use ( Int -- Int ) [\n  add\n] ::\n";
+        let wild_found = definition(&wildcard, &app, 3, 2).unwrap();
+        assert_eq!(wild_found.path, found.path);
+        assert_eq!(slice(provider, wild_found.span), ".add");
+
+        let empty = "\"Data/Num\" () ~\n\n.use ( Int -- Int ) [\n  add\n] ::\n";
         assert!(definition(&empty, &app, 3, 2).is_none());
     }
 

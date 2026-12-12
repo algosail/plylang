@@ -386,6 +386,27 @@ fn completes_an_import_from_the_package() {
     let names = complete(source, &path, line, character);
     assert!(names.iter().any(|item| item.label == "add"), "{names:?}");
     assert!(!names.iter().any(|item| item.label == "Just"), "{names:?}");
+
+    // Bare wildcard import completes all published words and types.
+    let source = "\"Data/Maybe\" ~\n\n.use ( Int -- Int ) [\n  J\n] ::\n";
+    let (line, character) = at(source, "  J");
+    let names = complete(source, &path, line, character);
+    assert!(names.iter().any(|item| item.label == "Just"), "{names:?}");
+    assert!(names.iter().any(|item| item.label == "Nothing"), "{names:?}");
+
+    // Barrel re-export `"Data/Maybe" @` propagates to import/re-export/alias completion.
+    fs::write(root.join("src/Barrel.ply"), "\"Data/Maybe\" @\n\"Data/Num\" @\n").unwrap();
+    let source = "\"Barrel\" ( J ) @";
+    let (line, character) = at(source, "Barrel\" ( J");
+    let names = complete(source, &path, line, character);
+    assert!(names.iter().any(|item| item.label == "Just"), "{names:?}");
+    assert!(names.iter().any(|item| item.label == "add"), "{names:?}");
+
+    let source = "\"Barrel\" .B ~\n\n.use ( Int -- Int ) [\n  B:a\n] ::\n";
+    let (line, character) = at(source, "B:a");
+    let names = complete(source, &path, line, character);
+    assert!(names.iter().any(|item| item.label == "add"), "{names:?}");
+    assert!(names.iter().any(|item| item.label == "Just"), "{names:?}");
 }
 
 #[test]

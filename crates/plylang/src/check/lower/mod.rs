@@ -1812,6 +1812,7 @@ pub(super) fn force_all_as(
 fn var_is_exported(module: &crate::ast::Module, name: &str) -> bool {
     match &module.exports {
         crate::ast::Exports::List(list) => list.has(name),
+        crate::ast::Exports::Closed if module.has_reexports() => false,
         crate::ast::Exports::Closed => true,
     }
 }

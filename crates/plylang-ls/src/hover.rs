@@ -357,6 +357,9 @@ fn declared_def(def: &Def) -> Declared {
 
 fn imported_scheme(path: &Path, module: &Module, name: &str) -> Option<Declared> {
     for import in &module.imports {
+        if import.reexport {
+            continue;
+        }
         let Some(remote) = import.remote_of(name) else {
             continue;
         };

@@ -46,13 +46,18 @@ pub(crate) fn is_import_path(tokens: &[Token], index: usize) -> bool {
         return false;
     }
     match tokens.get(index + 1).map(|t| &t.kind) {
-        Some(TokenKind::Import) => true,
+        Some(TokenKind::Import | TokenKind::Export) => true,
         Some(TokenKind::Sym(_)) => matches!(
             tokens.get(index + 2).map(|t| &t.kind),
             Some(TokenKind::Import)
         ),
         Some(TokenKind::LParen) => skip_balanced(tokens, index + 1, &TokenKind::LParen, &TokenKind::RParen)
-            .is_some_and(|after| matches!(tokens.get(after).map(|t| &t.kind), Some(TokenKind::Import))),
+            .is_some_and(|after| {
+                matches!(
+                    tokens.get(after).map(|t| &t.kind),
+                    Some(TokenKind::Import | TokenKind::Export)
+                )
+            }),
         _ => false,
     }
 }

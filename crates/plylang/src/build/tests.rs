@@ -1857,7 +1857,7 @@ fn public_import_publishes_the_word_and_the_instance() {
     again.write("src/Door.ply", "( answer ) @\n\"Lib\" ( answer ) ~\n");
     again.write(
         "src/App.ply",
-        "( use ) @\n\"Door\" ~\n\"Lib\" ~\n\"Lib\" ( Eq, eq ) ~\n\n.use ( Num Num -- Bool ) [ eq ] ::\n",
+        "( use ) @\n\"Door\" () ~\n\"Lib\" () ~\n\"Lib\" ( Eq, eq ) ~\n\n.use ( Num Num -- Bool ) [ eq ] ::\n",
     );
     build(&again.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
@@ -3669,6 +3669,236 @@ import { check } from \"./dist/Use.js\";
 if (check(true, true) !== true || check(true, false) !== false) throw new Error(\"pkg\");
 ",
     );
+}
+
+#[test]
+fn inline_higher_order_and_shadowed_var_instances_roundtrip_via_interface() {
+    let lib = Temp::new("inline-ho-lib");
+    lib.write(
+        "package.json",
+        r#"{
+  "name": "@demo/ho",
+  "type": "module",
+  "ply": { "source": "src", "out": "dist", "language": 2 }
+}"#,
+    );
+    lib.write(
+        "src/Either.ply",
+        "\
+( Functor, map, Either, Left, Right ) @
+
+.Functor ( f.
+  .map ( (f a) (a -- b) -- (f b) )
+) &
+
+.Either ( a b. Left a | Right b ) ;
+
+( Functor (Either a) ) [
+  .map [
+    Right _ -> [ Right>> ] dip call Right,
+    Left _ -> drop Left>> Left
+  ]
+] #
+",
+    );
+    build(&lib.0).unwrap_or_else(|error| panic!("{}", error.render()));
+    let iface = fs::read_to_string(lib.0.join("dist/Either.d.ply")).unwrap();
+    assert!(!iface.contains(".._"), "interface must not contain .._:\n{iface}");
+
+    let consumer = Temp::new("inline-ho-consumer");
+    consumer.write(
+        "package.json",
+        r#"{
+  "name": "consumer",
+  "type": "module",
+  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "dependencies": { "@demo/ho": "1.0.0" }
+}"#,
+    );
+    let dep = consumer.0.join("node_modules/@demo/ho");
+    fs::create_dir_all(dep.join("dist")).unwrap();
+    fs::write(
+        dep.join("package.json"),
+        r#"{
+  "name": "@demo/ho",
+  "type": "module",
+  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "exports": {
+    "./Either": { "ply": "./dist/Either.d.ply", "import": "./dist/Either.js" }
+  }
+}"#,
+    )
+    .unwrap();
+    for file in ["Either.d.ply", "Either.js"] {
+        fs::copy(lib.0.join("dist").join(file), dep.join("dist").join(file)).unwrap();
+    }
+    consumer.write(
+        "src/Use.ply",
+        "\
+( bumpRight ) @
+\"@demo/ho/Either\" ( map, Either, Left, Right ) ~
+
+.bumpRight ( (Either Str Bool) -- (Either Str Bool) ) [
+  [ [ false ] [ true ] if ] map
+] ::
+",
+    );
+    build(&consumer.0).unwrap_or_else(|error| panic!("{}", error.render()));
+    node(
+        &consumer.0,
+        "\
+import { bumpRight } from \"./dist/Use.js\";
+import { Left, Right } from \"@demo/ho/Either\";
+const r = bumpRight(Right(true));
+if (r.$$tag !== \"Right\" || r.value !== false) throw new Error(\"right\");
+const l = bumpRight(Left(\"no\"));
+if (l.$$tag !== \"Left\" || l.value !== \"no\") throw new Error(\"left\");
+",
+    );
+}
+
+#[test]
+fn wildcard_and_selective_reexports_and_bare_wildcard_imports_work_end_to_end() {
+    let temp = Temp::new("reexport-wildcard");
+    temp.write(
+        "package.json",
+        &package_json(
+            r#"
+    "./Alpha": { "ply": "./dist/Alpha.d.ply", "import": "./dist/Alpha.js" },
+    "./Beta": { "ply": "./dist/Beta.d.ply", "import": "./dist/Beta.js" },
+    "./Barrel": { "ply": "./dist/Barrel.d.ply", "import": "./dist/Barrel.js" },
+    "./Selective": { "ply": "./dist/Selective.d.ply", "import": "./dist/Selective.js" },
+    "./App": { "ply": "./dist/App.d.ply", "import": "./dist/App.js" }
+"#,
+        ),
+    );
+    temp.write(
+        "src/Alpha.ply",
+        "\
+( Box, unbox, Eq, eq, unusedWord ) @
+
+.Box ( a. Box a ) ;
+.unbox ( (Box a) -- a ) [ Box>> ] ::
+.unusedWord ( -- Num ) [ 99 ] ::
+.Eq ( a. .eq ( a a -- Bool ) ) &
+.eqNum ( Num Num -- Bool ) [ drop drop true ] ::
+( Eq Num ) [ .eq eqNum ] #
+",
+    );
+    temp.write(
+        "src/Beta.ply",
+        "\
+( pair, counter ) @
+
+.pair ( a -- a a ) [ dup ] ::
+7 .counter ( Num ) :
+",
+    );
+    // Pure barrel module with NO local `( ... ) @` list.
+    temp.write(
+        "src/Barrel.ply",
+        "\
+\"Alpha\" @
+\"Beta\" @
+",
+    );
+    // Selective re-export with rename + local word that uses a private import.
+    temp.write(
+        "src/Selective.ply",
+        "\
+( localWrap ) @
+\"Alpha\" ( Box ) ~
+\"Alpha\" ( unbox .openBox ) @
+\"Beta\" ( pair ) @
+
+.localWrap ( a -- (Box a) ) [ Box ] ::
+",
+    );
+    // Consumer using bare wildcard import `"Barrel" ~`.
+    temp.write(
+        "src/App.ply",
+        "\
+( run, checkSelective ) @
+\"Barrel\" ~
+\"Selective\" ( openBox, localWrap ) ~
+
+.run ( -- Num Bool ) [
+  counter Box unbox
+  pair eq
+  counter swap
+] ::
+
+.checkSelective ( -- Num ) [
+  42 localWrap openBox
+] ::
+",
+    );
+    build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
+
+    // Barrel interface preserves wildcard re-exports; App drops unusedWord from JS import.
+    let barrel_iface = fs::read_to_string(temp.0.join("dist/Barrel.d.ply")).unwrap();
+    assert!(barrel_iface.contains("\"Alpha\" @"), "{barrel_iface}");
+    assert!(barrel_iface.contains("\"Beta\" @"), "{barrel_iface}");
+    let app_js = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
+    assert!(!app_js.contains("unusedWord"), "unused word leaked:\n{app_js}");
+
+    node(
+        &temp.0,
+        "\
+import { run, checkSelective } from \"./dist/App.js\";
+const [n, ok] = run();
+if (n !== 7 || ok !== true) throw new Error(`unexpected ${n} ${ok}`);
+if (checkSelective() !== 42) throw new Error(\"selective\");
+",
+    );
+
+    // Re-export does NOT bind into local scope.
+    let leak = Temp::new("reexport-no-local");
+    leak.write("package.json", &package_json(""));
+    leak.write("src/Alpha.ply", "( answer ) @\n.answer ( -- Num ) [ 1 ] ::\n");
+    leak.write(
+        "src/Bad.ply",
+        "\"Alpha\" @\n.use ( -- Num ) [ answer ] ::\n",
+    );
+    let err = build(&leak.0).unwrap_err();
+    assert!(err.message.contains("answer"), "{}", err.message);
+
+    // Duplicate export collision between two `"Mod" @` re-exports.
+    let collide = Temp::new("reexport-collide");
+    collide.write("package.json", &package_json(""));
+    collide.write("src/A.ply", "( same ) @\n.same ( -- Num ) [ 1 ] ::\n");
+    collide.write("src/B.ply", "( same ) @\n.same ( -- Num ) [ 2 ] ::\n");
+    collide.write("src/Both.ply", "\"A\" @\n\"B\" @\n");
+    let err = build(&collide.0).unwrap_err();
+    assert_eq!(err.code, "PL0053", "{}", err.render());
+
+    // Duplicate export collision between local `( same ) @` and `"A" @`.
+    let collide_local = Temp::new("reexport-collide-local");
+    collide_local.write("package.json", &package_json(""));
+    collide_local.write("src/A.ply", "( same ) @\n.same ( -- Num ) [ 1 ] ::\n");
+    collide_local.write(
+        "src/Both.ply",
+        "( same ) @\n\"A\" @\n.same ( -- Num ) [ 2 ] ::\n",
+    );
+    let err = build(&collide_local.0).unwrap_err();
+    assert_eq!(err.code, "PL0053", "{}", err.render());
+
+    // `--exports --all` includes a pure `"Mod" @` barrel module.
+    let barrel_pkg = Temp::new("reexport-exports-all");
+    barrel_pkg.write("package.json", &package_json(""));
+    barrel_pkg.write("src/A.ply", "( one ) @\n.one ( -- Num ) [ 1 ] ::\n");
+    barrel_pkg.write("src/Barrel.ply", "\"A\" @\n");
+    build_with(
+        &barrel_pkg.0,
+        &BuildFlags {
+            exports: true,
+            export_all: true,
+            ..BuildFlags::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("{}", error.render()));
+    let pkg = fs::read_to_string(barrel_pkg.0.join("package.json")).unwrap();
+    assert!(pkg.contains("\"./Barrel\""), "{pkg}");
 }
 
 fn node(dir: &std::path::Path, script: &str) {

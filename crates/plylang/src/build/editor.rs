@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::ast::{Exports, Module};
+use crate::ast::Module;
 use crate::check::{
     check_and_note, collect_sites, collect_sites_with_imports_key, module_notes, KnownModule,
     ResolvedImport, StackAt,
@@ -626,7 +626,7 @@ impl<'a> OpenDoc<'a> {
             .surface_ready
             .then(|| crate::surface::surface_key(&self.units[0].module));
         let mut errors = noted.errors;
-        if self.buffer_needs_public() && matches!(self.units[0].module.exports, Exports::Closed) {
+        if self.buffer_needs_public() && !self.units[0].module.has_exports() {
             errors.insert(
                 0,
                 Diagnostic::new(self.units[0].module.span, Error::MissingPublicList),

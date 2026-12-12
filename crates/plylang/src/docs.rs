@@ -176,7 +176,7 @@ fn render_page(out: &mut String, title: &str, page: &Page, page_index: &PageInde
             Item::Class(class) if docs_class(&page.module, class) => {
                 push_class(&mut classes, class);
             }
-            Item::Instance(instance) if !matches!(page.module.exports, Exports::Closed) => {
+            Item::Instance(instance) if page.module.has_exports() => {
                 push_instance(&mut instances, instance);
             }
             Item::Def(def) if docs_def(&page.module, def) => {
@@ -208,7 +208,7 @@ fn render_page(out: &mut String, title: &str, page: &Page, page_index: &PageInde
             _ => {}
         }
     }
-    if matches!(page.module.exports, Exports::List(_)) {
+    if page.module.has_exports() {
         append_published(
             &page.file,
             &page.module,
@@ -261,7 +261,8 @@ fn append_published(
     words: &mut Vec<(String, String, String)>,
     reexports: &mut Vec<(String, String, Vec<String>)>,
 ) {
-    let names = crate::surface::public_names(module);
+    let mut load_names = |from: &Path, path: &str| crate::build::load_surface(from, path);
+    let names = crate::surface::public_names_deep(module, file, &mut load_names);
     let mut seen = HashSet::new();
     for (name, _, _) in types.iter().chain(words.iter()) {
         seen.insert(name.clone());

@@ -417,6 +417,8 @@ struct Checker {
     /// Constructor a cons cell is narrowed to, recursively tracking narrowed fields.
     /// Shuffles and combinators propagate this into outputs and inline quotations.
     refinements: HashMap<u32, Refinement>,
+    /// Names published directly by `"Mod" @` / `"Mod" ( ... ) @` re-exports in this module.
+    reexported_names: HashMap<String, Span>,
 }
 
 impl Checker {
@@ -493,6 +495,7 @@ impl Checker {
             at_module_top: false,
             seen_instances: HashSet::new(),
             refinements: HashMap::new(),
+            reexported_names: HashMap::new(),
         };
         checker.preload();
         checker
@@ -570,6 +573,7 @@ impl Checker {
         self.at_module_top = false;
         self.seen_instances.clear();
         self.refinements.clear();
+        self.reexported_names.clear();
         self.preload();
     }
 
@@ -1557,7 +1561,38 @@ impl Checker {
 
     fn show_sem_scheme(&self, scheme: &SemScheme) -> String {
         let mut out = String::new();
-        let names = &scheme.tys;
+        let mut names: Vec<(String, TyId)> = Vec::with_capacity(scheme.tys.len());
+        let mut used: HashSet<String> = HashSet::new();
+        for (raw_name, id) in &scheme.tys {
+            let resolved = self.find_ty(*id);
+            if names.iter().any(|(_, existing)| *existing == resolved) {
+                continue;
+            }
+            let mut name = raw_name.clone();
+            if used.contains(&name) {
+                let mut suffix = 1usize;
+                while used.contains(&format!("{raw_name}{suffix}")) {
+                    suffix += 1;
+                }
+                name = format!("{raw_name}{suffix}");
+            }
+            used.insert(name.clone());
+            names.push((name, resolved));
+        }
+        let names = &names;
+        let mut tails: Vec<(String, StackId)> = Vec::with_capacity(scheme.tails.len());
+        let mut next_tail = 0usize;
+        for qt in &scheme.tails {
+            let resolved = self.find_stack(qt.id);
+            let label = if qt.name.is_empty() {
+                let l = format!("s{next_tail}");
+                next_tail += 1;
+                l
+            } else {
+                qt.name.clone()
+            };
+            tails.push((label, resolved));
+        }
         if !names.is_empty() {
             for (index, (name, _)) in names.iter().enumerate() {
                 if index > 0 {
@@ -1572,12 +1607,21 @@ impl Checker {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(&self.show_constraint_named(c, names));
+                out.push_str(&self.show_constraint_named(c, names, &tails));
             }
             out.push_str(" => ");
         }
-        let in_str = self.show_stack_named(scheme.input, names);
-        let out_str = self.show_stack_named(scheme.output, names);
+        let in_tail = self.stack_tail(scheme.input);
+        let out_tail = self.stack_tail(scheme.output);
+        let omit_tail = (in_tail == out_tail
+            && scheme
+                .tails
+                .iter()
+                .find(|qt| self.find_stack(qt.id) == in_tail)
+                .is_none_or(|qt| qt.name.is_empty()))
+        .then_some(in_tail);
+        let in_str = self.show_stack_named(scheme.input, names, &tails, omit_tail);
+        let out_str = self.show_stack_named(scheme.output, names, &tails, omit_tail);
         match (in_str.is_empty(), out_str.is_empty()) {
             (true, true) => out.push_str("--"),
             (true, false) => {
@@ -1594,23 +1638,54 @@ impl Checker {
                 out.push_str(&out_str);
             }
         }
+        out.push_str(&self.effect_suffix(scheme.effect));
         out
     }
 
-    fn show_stack_named(&self, stack: StackId, names: &[(String, TyId)]) -> String {
+    pub(super) fn stack_tail(&self, stack: StackId) -> StackId {
+        let mut cur = self.find_stack(stack);
+        while let StackNode::Cons(rest, _) = self.stacks[cur.0 as usize] {
+            cur = self.find_stack(rest);
+        }
+        cur
+    }
+
+    pub(super) fn show_stack_named(
+        &self,
+        stack: StackId,
+        names: &[(String, TyId)],
+        tails: &[(String, StackId)],
+        omit_tail: Option<StackId>,
+    ) -> String {
         let mut items = Vec::new();
         let mut cur = self.find_stack(stack);
         loop {
             match self.stacks[cur.0 as usize].clone() {
                 StackNode::Cons(rest, ty) => {
-                    items.push(self.show_ty_named(ty, names));
+                    items.push(self.show_ty_named(ty, names, tails));
                     cur = self.find_stack(rest);
                 }
                 StackNode::Empty => {
                     items.push(".".to_string());
                     break;
                 }
-                _ => break,
+                StackNode::Rigid { name, hidden, .. } => {
+                    if !hidden && !name.is_empty() {
+                        items.push(format!("..{name}"));
+                    }
+                    break;
+                }
+                StackNode::Var | StackNode::Template => {
+                    if Some(cur) != omit_tail {
+                        if let Some((label, _)) = tails.iter().find(|(_, id)| *id == cur) {
+                            items.push(format!("..{label}"));
+                        }
+                    }
+                    break;
+                }
+                StackNode::Link(next) => {
+                    cur = self.find_stack(next);
+                }
             }
         }
         items.reverse();

@@ -6,10 +6,22 @@ use crate::span::Span;
 pub struct Module {
     pub span: Span,
     pub language: Option<u32>,
-    /// What leaves this module. A source file with [`Exports::Closed`] publishes nothing.
+    /// What leaves this module. A source file with [`Exports::Closed`] and no re-exports publishes nothing.
     pub exports: Exports,
     pub imports: Vec<Import>,
     pub items: Vec<Item>,
+}
+
+impl Module {
+    /// `true` when this module declares at least one direct re-export (`"Mod" @` or `"Mod" ( ... ) @`).
+    pub fn has_reexports(&self) -> bool {
+        self.imports.iter().any(|import| import.reexport)
+    }
+
+    /// `true` when this module has an explicit `@` list or at least one direct re-export.
+    pub fn has_exports(&self) -> bool {
+        matches!(self.exports, Exports::List(_)) || self.has_reexports()
+    }
 }
 
 /// The names another module can import.
@@ -59,45 +71,84 @@ pub struct ImportedName {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum ImportKind {
+    /// `"Mod" ~` or `"Mod" @`: every published name from the target module.
+    All,
+    /// `"Mod" ( a, b .c ) ~` / `"Mod" () ~` / `"Mod" ( a, b .c ) @` / `"Mod" () @`.
+    List(Vec<ImportedName>),
+    /// `"Mod" .Alias ~`: every published name qualified as `Alias:name`.
+    Alias { name: String, span: Span },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Import {
     pub span: Span,
     pub path: String,
-    /// Chosen names. Empty when the import is an alias or only instances.
-    pub names: Vec<ImportedName>,
-    /// `.Alias ~` opens every published name as `Alias:name`.
-    pub alias: Option<String>,
-    /// The alias symbol. Set only together with `alias`.
-    pub alias_span: Option<Span>,
+    pub kind: ImportKind,
+    /// `true` for `"Mod" @` and `"Mod" ( ... ) @`: publishes names directly without binding locally.
+    pub reexport: bool,
 }
 
 impl Import {
-    /// The published name behind a spelling in this file.
-    /// An alias answers only `Alias:name`.
-    pub fn remote_of<'a>(&'a self, local: &'a str) -> Option<&'a str> {
-        if let Some(alias) = &self.alias {
-            let mut prefix = String::from(alias);
-            prefix.push(':');
-            return local.strip_prefix(&prefix).filter(|rest| !rest.is_empty());
+    pub fn names(&self) -> &[ImportedName] {
+        match &self.kind {
+            ImportKind::List(names) => names,
+            ImportKind::All | ImportKind::Alias { .. } => &[],
         }
-        self.names
-            .iter()
-            .find(|imported| imported.local == local)
-            .map(|imported| imported.remote.as_str())
     }
 
-    /// `(remote, local)` pairs this import binds from `surface`.
-    pub fn bindings(&self, surface: &[String]) -> Vec<(String, String)> {
-        if let Some(alias) = &self.alias {
-            return surface
-                .iter()
-                .map(|remote| (remote.clone(), format!("{alias}:{remote}")))
-                .collect();
+    pub fn alias(&self) -> Option<&str> {
+        match &self.kind {
+            ImportKind::Alias { name, .. } => Some(name.as_str()),
+            ImportKind::All | ImportKind::List(_) => None,
         }
-        self.names
-            .iter()
-            .filter(|imported| surface.iter().any(|have| have == &imported.remote))
-            .map(|imported| (imported.remote.clone(), imported.local.clone()))
-            .collect()
+    }
+
+    pub fn alias_span(&self) -> Option<Span> {
+        match &self.kind {
+            ImportKind::Alias { span, .. } => Some(*span),
+            ImportKind::All | ImportKind::List(_) => None,
+        }
+    }
+
+    pub fn is_all(&self) -> bool {
+        matches!(self.kind, ImportKind::All)
+    }
+
+    /// The published name behind a spelling in this file (or on the re-export surface).
+    /// An alias answers only `Alias:name`. Bare wildcard (`All`) answers any `local`.
+    pub fn remote_of<'a>(&'a self, local: &'a str) -> Option<&'a str> {
+        match &self.kind {
+            ImportKind::All => Some(local),
+            ImportKind::Alias { name, .. } => {
+                let mut prefix = String::from(name);
+                prefix.push(':');
+                local.strip_prefix(&prefix).filter(|rest| !rest.is_empty())
+            }
+            ImportKind::List(names) => names
+                .iter()
+                .find(|imported| imported.local == local)
+                .map(|imported| imported.remote.as_str()),
+        }
+    }
+
+    /// `(remote, local)` pairs this import or re-export binds from `surface`.
+    pub fn bindings(&self, surface: &[String]) -> Vec<(String, String)> {
+        match &self.kind {
+            ImportKind::All => surface
+                .iter()
+                .map(|remote| (remote.clone(), remote.clone()))
+                .collect(),
+            ImportKind::Alias { name, .. } => surface
+                .iter()
+                .map(|remote| (remote.clone(), format!("{name}:{remote}")))
+                .collect(),
+            ImportKind::List(names) => names
+                .iter()
+                .filter(|imported| surface.iter().any(|have| have == &imported.remote))
+                .map(|imported| (imported.remote.clone(), imported.local.clone()))
+                .collect(),
+        }
     }
 }
 
@@ -498,26 +549,27 @@ impl fmt::Display for PublicList {
 
 impl fmt::Display for Import {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rune = if self.reexport { "@" } else { "~" };
         write!(formatter, "\"{}\"", escape_string(&self.path))?;
-        if let Some(alias) = &self.alias {
-            return write!(formatter, " .{alias} ~");
+        match &self.kind {
+            ImportKind::All => write!(formatter, " {rune}"),
+            ImportKind::Alias { name, .. } => write!(formatter, " .{name} {rune}"),
+            ImportKind::List(names) if names.is_empty() => write!(formatter, " () {rune}"),
+            ImportKind::List(names) => {
+                let parts = names
+                    .iter()
+                    .map(|imported| {
+                        if imported.local == imported.remote {
+                            imported.remote.clone()
+                        } else {
+                            format!("{} .{}", imported.remote, imported.local)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(formatter, " ( {parts} ) {rune}")
+            }
         }
-        if self.names.is_empty() {
-            return write!(formatter, " ~");
-        }
-        let parts = self
-            .names
-            .iter()
-            .map(|imported| {
-                if imported.local == imported.remote {
-                    imported.remote.clone()
-                } else {
-                    format!("{} .{}", imported.remote, imported.local)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(formatter, " ( {parts} ) ~")
     }
 }
 

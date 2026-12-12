@@ -504,7 +504,7 @@ impl Checker {
                             instance.span,
                             Error::NoInstance {
                                 constraint: self
-                                    .show_constraint_named(&target, &scope.quantified_tys),
+                                    .show_constraint_named(&target, &scope.quantified_tys, &[]),
                                 needed_by: head_text.clone(),
                             },
                         )
@@ -570,6 +570,7 @@ impl Checker {
                                                 constraint: self.show_constraint_named(
                                                     mc,
                                                     &scope.quantified_tys,
+                                                    &[],
                                                 ),
                                                 needed_by: String::new(),
                                             },
@@ -1720,7 +1721,7 @@ impl Checker {
                 return Err(self.error(
                     span,
                     Error::NoInstance {
-                        constraint: self.show_constraint_named(constraint, names),
+                        constraint: self.show_constraint_named(constraint, names, &[]),
                         needed_by: head.to_string(),
                     },
                 ));
@@ -1865,16 +1866,22 @@ impl Checker {
         &self,
         constraint: &SemConstraint,
         names: &[(String, TyId)],
+        tails: &[(String, StackId)],
     ) -> String {
         let mut out = constraint.class_name.clone();
         for arg in &constraint.args {
             out.push(' ');
-            out.push_str(&self.show_ty_named(*arg, names));
+            out.push_str(&self.show_ty_named(*arg, names, tails));
         }
         out
     }
 
-    pub(super) fn show_ty_named(&self, id: TyId, names: &[(String, TyId)]) -> String {
+    pub(super) fn show_ty_named(
+        &self,
+        id: TyId,
+        names: &[(String, TyId)],
+        tails: &[(String, StackId)],
+    ) -> String {
         let id = self.find_ty(id);
         if let Some((name, _)) = names.iter().find(|(_, var)| self.find_ty(*var) == id) {
             if matches!(
@@ -1885,29 +1892,50 @@ impl Checker {
             }
         }
         match self.tys[id.0 as usize].clone() {
-            TyNode::Ctor(name, args) if args.is_empty() => name,
+            TyNode::Ctor(name, args) if args.is_empty() => self.display_ctor_name(&name),
             TyNode::Ctor(name, args) => {
-                let mut out = format!("({name}");
+                let mut out = format!("({}", self.display_ctor_name(&name));
                 for arg in args {
                     out.push(' ');
-                    out.push_str(&self.show_ty_named(arg, names));
+                    out.push_str(&self.show_ty_named(arg, names, tails));
                 }
                 out.push(')');
                 out
             }
             TyNode::App(head, args) => {
-                let mut out = format!("({}", self.show_ty_named(head, names));
+                let mut out = format!("({}", self.show_ty_named(head, names, tails));
                 for arg in args {
                     out.push(' ');
-                    out.push_str(&self.show_ty_named(arg, names));
+                    out.push_str(&self.show_ty_named(arg, names, tails));
                 }
                 out.push(')');
                 out
             }
-            TyNode::Alias { body, .. } => self.show_ty_named(body, names),
-            TyNode::Link(next) => self.show_ty_named(next, names),
+            TyNode::Fun {
+                input,
+                output,
+                effect,
+                ..
+            } => {
+                let in_tail = self.stack_tail(input);
+                let out_tail = self.stack_tail(output);
+                let omit_tail = (in_tail == out_tail
+                    && !tails.iter().any(|(_, tid)| *tid == in_tail))
+                .then_some(in_tail);
+                let in_str = self.show_stack_named(input, names, tails, omit_tail);
+                let out_str = self.show_stack_named(output, names, tails, omit_tail);
+                let body = match (in_str.is_empty(), out_str.is_empty()) {
+                    (true, true) => "--".to_string(),
+                    (true, false) => format!("-- {out_str}"),
+                    (false, true) => format!("{in_str} --"),
+                    (false, false) => format!("{in_str} -- {out_str}"),
+                };
+                format!("({body}{})", self.effect_suffix(effect))
+            }
+            TyNode::Alias { body, .. } => self.show_ty_named(body, names, tails),
+            TyNode::Link(next) => self.show_ty_named(next, names, tails),
             TyNode::Rigid(name) => name,
-            TyNode::Fun { .. } | TyNode::Var | TyNode::Template => self.show_ty(id),
+            TyNode::Var | TyNode::Template => self.show_ty(id),
         }
     }
 

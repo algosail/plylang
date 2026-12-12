@@ -198,14 +198,22 @@ fn parses_imports_exports_and_unpack() {
     let text = ok("\
 () @
 \"Data/Bus\" ( Bus, send .busSend ) ~
+\"Data/Bus\" () ~
 \"Data/Bus\" .Bus ~
 \"Data/Bus\" ~
+\"Data/Bus\" @
+\"Data/Bus\" ( Bus, send .busSend ) @
+\"Data/Bus\" () @
 .use ( (Sum Num) -- Num ) [ Sum>> Mod:Sum>> name>> >>age ] ::
 ");
     assert!(text.contains("() @"), "{text}");
     assert!(text.contains("\"Data/Bus\" ( Bus, send .busSend ) ~"), "{text}");
+    assert!(text.contains("\"Data/Bus\" () ~"), "{text}");
     assert!(text.contains("\"Data/Bus\" .Bus ~"), "{text}");
     assert!(text.contains("\"Data/Bus\" ~"), "{text}");
+    assert!(text.contains("\"Data/Bus\" @"), "{text}");
+    assert!(text.contains("\"Data/Bus\" ( Bus, send .busSend ) @"), "{text}");
+    assert!(text.contains("\"Data/Bus\" () @"), "{text}");
     assert!(text.contains("Sum>> Mod:Sum>> name>> >>age"), "{text}");
     assert_eq!(
         err("() @ () @", ParseMode::Source),

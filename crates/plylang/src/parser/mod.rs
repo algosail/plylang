@@ -441,7 +441,7 @@ impl Parser {
         }
         let next = self.pos + 1;
         match self.tokens.get(next).map(|t| &t.kind) {
-            Some(TokenKind::Import) => true,
+            Some(TokenKind::Import | TokenKind::Export) => true,
             Some(TokenKind::Sym(_)) => matches!(
                 self.tokens.get(next + 1).map(|t| &t.kind),
                 Some(TokenKind::Import)
@@ -451,7 +451,7 @@ impl Parser {
                 .is_some_and(|after| {
                     matches!(
                         self.tokens.get(after).map(|t| &t.kind),
-                        Some(TokenKind::Import)
+                        Some(TokenKind::Import | TokenKind::Export)
                     )
                 }),
             _ => false,
@@ -617,7 +617,9 @@ impl Parser {
         })
     }
 
-    /// `"Data/Maybe" ( Maybe, fromMaybe .unwrap ) ~` · `"Data/Maybe" .M ~` · `"Data/Maybe" ~`.
+    /// `"Data/Maybe" ( Maybe, fromMaybe .unwrap ) ~` · `"Data/Maybe" () ~` ·
+    /// `"Data/Maybe" .M ~` · `"Data/Maybe" ~` ·
+    /// `"Data/Maybe" @` · `"Data/Maybe" ( Maybe, fromMaybe .unwrap ) @`.
     fn parse_import(&mut self) -> Result<Import, Diagnostic> {
         let start = self.cur().span;
         let path = match self.cur().kind.clone() {
@@ -627,10 +629,8 @@ impl Parser {
             }
             _ => return Err(self.error(Error::ExpectedImportPath)),
         };
-        let mut names = Vec::new();
-        let mut alias = None;
-        let mut alias_span = None;
-        if self.eat(&TokenKind::LParen) {
+        let (kind, allow_reexport) = if self.eat(&TokenKind::LParen) {
+            let mut names = Vec::new();
             let mut seen = HashSet::new();
             while !self.is(TokenKind::RParen) && !self.is_eof() {
                 let remote_span = self.cur().span;
@@ -654,21 +654,27 @@ impl Parser {
                 }
             }
             self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
+            (ImportKind::List(names), true)
         } else if matches!(self.cur().kind, TokenKind::Sym(_)) {
             let (span, name) = self.expect_sym(Error::ExpectedTypeName)?;
             if !is_upper(&name) {
                 return Err(self.error_at(span, Error::ModuleSegment(name)));
             }
-            alias = Some(name);
-            alias_span = Some(span);
-        }
-        self.expect(&TokenKind::Import, Error::ExpectedDeclaration)?;
+            (ImportKind::Alias { name, span }, false)
+        } else {
+            (ImportKind::All, true)
+        };
+        let reexport = if allow_reexport && self.eat(&TokenKind::Export) {
+            true
+        } else {
+            self.expect(&TokenKind::Import, Error::ExpectedDeclaration)?;
+            false
+        };
         Ok(Import {
             span: start.merge(self.last_span),
             path,
-            names,
-            alias,
-            alias_span,
+            kind,
+            reexport,
         })
     }
 

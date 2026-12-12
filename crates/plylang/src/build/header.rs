@@ -13,7 +13,7 @@ use super::{classify, module_key_of, Session, Spec};
 
 impl Session {
     pub(super) fn js_header(&self, id: usize, from_js: &Path, anf: &AnfModule) -> String {
-        if matches!(self.units[id].module.exports, Exports::List(_)) {
+        if self.units[id].module.has_exports() {
             return self.list_js_header(id, from_js, anf);
         }
         self.closed_js_header(id, from_js, anf)
@@ -43,6 +43,10 @@ impl Session {
             let mut local_names = Vec::new();
             let mut reexport_names = Vec::new();
             for (remote, local_name) in brought {
+                if import.reexport {
+                    reexport_names.push((remote, local_name));
+                    continue;
+                }
                 let exported = publish.contains(&local_name);
                 if exported && !referenced.contains(&local_name) {
                     reexport_names.push((remote, local_name));
@@ -112,6 +116,9 @@ impl Session {
             return self.unit_js_spec(home, from_js);
         }
         for (import, dep) in imports.iter().zip(deps) {
+            if import.reexport {
+                continue;
+            }
             let surface = self.value_surface(*dep);
             if import
                 .bindings(surface)
@@ -239,7 +246,7 @@ impl Session {
     pub(super) fn javascript_deps(&self, id: usize, anf: &AnfModule) -> Vec<usize> {
         let referenced: HashSet<String> = referenced_words(anf).into_iter().collect();
         let publish = publish_names(&self.units[id].module);
-        let closed = self.units[id].module.exports.list().is_none();
+        let closed = !self.units[id].module.has_exports();
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let mut push = |dep: usize| {
@@ -254,6 +261,10 @@ impl Session {
             .zip(&self.units[id].deps)
         {
             for (_, local_name) in self.imported_values(*dep, import) {
+                if import.reexport {
+                    push(*dep);
+                    continue;
+                }
                 let mentioned = referenced.contains(&local_name);
                 let reexport = !closed && publish.contains(&local_name) && !mentioned;
                 if mentioned || reexport {
@@ -301,23 +312,22 @@ impl Session {
     }
 
     pub(super) fn surface_of(&self, id: usize) -> Vec<String> {
-        let Exports::List(list) = &self.units[id].module.exports else {
+        let module = &self.units[id].module;
+        if !module.has_exports() {
             return Vec::new();
-        };
+        }
         let mut names = Vec::new();
         let mut seen = HashSet::new();
-        let listed: HashSet<&str> = list.names.iter().map(|item| item.name.as_str()).collect();
-        for name in crate::surface::own_public_values(&self.units[id].module) {
+        let listed: HashSet<&str> = match &module.exports {
+            Exports::List(list) => list.names.iter().map(|item| item.name.as_str()).collect(),
+            Exports::Closed => HashSet::new(),
+        };
+        for name in crate::surface::own_public_values(module) {
             push_unique(&mut names, &mut seen, name);
         }
-        for (import, dep) in self.units[id]
-            .module
-            .imports
-            .iter()
-            .zip(&self.units[id].deps)
-        {
+        for (import, dep) in module.imports.iter().zip(&self.units[id].deps) {
             for (_, local_name) in import.bindings(&self.surfaces[*dep]) {
-                if listed.contains(local_name.as_str()) {
+                if import.reexport || listed.contains(local_name.as_str()) {
                     push_unique(&mut names, &mut seen, local_name);
                 }
             }
@@ -334,13 +344,14 @@ impl Session {
     fn place_helper(&self, id: usize, name: &str) -> Option<(usize, String)> {
         let local = name.strip_prefix("ply_set_")?;
         let mut seen = HashSet::new();
-        self.place_defining(id, local, &mut seen)
+        self.place_defining(id, local, true, &mut seen)
     }
 
     fn place_defining(
         &self,
         id: usize,
         local: &str,
+        at_root: bool,
         seen: &mut HashSet<usize>,
     ) -> Option<(usize, String)> {
         if !seen.insert(id) {
@@ -356,11 +367,22 @@ impl Session {
         }
         let imports = self.units[id].module.imports.clone();
         let deps = self.units[id].deps.clone();
+        let listed = self.units[id]
+            .module
+            .exports
+            .list()
+            .is_some_and(|list| list.has(local));
         for (import, dep) in imports.iter().zip(deps) {
+            if at_root && import.reexport {
+                continue;
+            }
+            if !at_root && !import.reexport && !listed {
+                continue;
+            }
             let Some(remote) = import.remote_of(local) else {
                 continue;
             };
-            if let Some(found) = self.place_defining(dep, remote, seen) {
+            if let Some(found) = self.place_defining(dep, remote, false, seen) {
                 return Some(found);
             }
         }
@@ -385,6 +407,9 @@ impl Session {
             return (format!("ply_set_{canon}"), name.to_string());
         }
         for (import, dep) in imports.iter().zip(deps) {
+            if import.reexport {
+                continue;
+            }
             if let Some((remote, _)) = import
                 .bindings(self.value_surface(*dep))
                 .into_iter()
@@ -467,14 +492,16 @@ fn npm_name(root: &Path) -> Option<String> {
 }
 
 /// Names `@` lists, plus words a visible instance binds.
-/// A file with no list re-exports nothing.
+/// A file with no list re-exports nothing via `~`.
 fn publish_names(module: &Module) -> HashSet<String> {
-    let Some(list) = module.exports.list() else {
-        return HashSet::new();
+    let mut names: HashSet<String> = match module.exports.list() {
+        Some(list) => list.names.iter().map(|item| item.name.clone()).collect(),
+        None => HashSet::new(),
     };
-    let mut names: HashSet<String> = list.names.iter().map(|item| item.name.clone()).collect();
-    for name in crate::surface::own_method_words(module) {
-        names.insert(name);
+    if module.has_exports() {
+        for name in crate::surface::own_method_words(module) {
+            names.insert(name);
+        }
     }
     names
 }

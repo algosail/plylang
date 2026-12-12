@@ -1,8 +1,8 @@
 //! Text of a generated `.d.ply` interface.
 
 use crate::ast::{
-    push_doc, scheme_string, type_string, Data, Def, Exports, Instance, Item, MethodBind,
-    MethodImpl, Module, TermNode, Type, Var,
+    push_doc, scheme_string, type_string, Data, Def, Instance, Item, MethodBind, MethodImpl,
+    Module, TermNode, Type, Var,
 };
 use crate::LANGUAGE_VERSION;
 
@@ -11,12 +11,16 @@ pub(super) fn interface_text(
     var_types: &[(String, String)],
     synth_sigs: &[(String, String)],
 ) -> String {
-    let Exports::List(list) = &module.exports else {
+    if !module.has_exports() {
         return closed_interface(module, var_types, synth_sigs);
-    };
-    let mut out = format!("language {LANGUAGE_VERSION}\n\n");
-    out.push_str(&list.to_string());
-    out.push('\n');
+    }
+    let list = module.exports.list();
+    let mut out = format!("language {LANGUAGE_VERSION}\n");
+    if let Some(list) = list {
+        out.push('\n');
+        out.push_str(&list.to_string());
+        out.push('\n');
+    }
     for import in &module.imports {
         out.push('\n');
         out.push_str(&import.to_string());
@@ -45,7 +49,9 @@ pub(super) fn interface_text(
                             out.push('\n');
                             push_interface_def(&mut out, def);
                         }
-                        TermNode::VarDecl { name, ty, .. } if list.has(name) => {
+                        TermNode::VarDecl { name, ty, .. }
+                            if list.is_some_and(|list| list.has(name)) =>
+                        {
                             if emitted_vars.insert(name.clone()) {
                                 let ty_str = ty.as_ref().map(type_string).or_else(|| {
                                     var_types
@@ -82,23 +88,22 @@ pub(super) fn interface_text(
 }
 
 fn interface_keeps(module: &Module, item: &Item) -> bool {
-    let Some(list) = module.exports.list() else {
+    if !module.has_exports() {
         return true;
-    };
+    }
+    let has = |name: &str| module.exports.list().is_some_and(|list| list.has(name));
     match item {
-        Item::Data(data) => {
-            list.has(&data.name) || data.ctors.iter().any(|ctor| list.has(&ctor.name))
-        }
-        Item::Synonym(synonym) => list.has(&synonym.name),
+        Item::Data(data) => has(&data.name) || data.ctors.iter().any(|ctor| has(&ctor.name)),
+        Item::Synonym(synonym) => has(&synonym.name),
         Item::Def(def) => crate::surface::js_exports_def(module, def),
-        Item::Var(var) => list.has(&var.name),
+        Item::Var(var) => has(&var.name),
         Item::Exec(terms) => terms.iter().any(|term| match &term.node {
-            TermNode::VarDecl { name, .. } => list.has(name),
+            TermNode::VarDecl { name, .. } => has(name),
             TermNode::LocalDef(def) => crate::surface::js_exports_def(module, def),
             _ => false,
         }),
         Item::Class(class) => {
-            list.has(&class.name) || class.methods.iter().any(|method| list.has(&method.name))
+            has(&class.name) || class.methods.iter().any(|method| has(&method.name))
         }
         Item::Instance(instance) => !instance_mentions_unlisted(module, instance),
         Item::Probe(_) => false,
