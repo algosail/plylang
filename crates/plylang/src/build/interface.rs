@@ -106,7 +106,7 @@ fn interface_keeps(module: &Module, item: &Item) -> bool {
             has(&class.name) || class.methods.iter().any(|method| has(&method.name))
         }
         Item::Instance(instance) => !instance_mentions_unlisted(module, instance),
-        Item::Probe(_) => false,
+        Item::Probe(probe) => probe.example,
     }
 }
 
@@ -291,6 +291,11 @@ fn closed_interface(
             }
             Item::Instance(instance) => {
                 push_interface_instance(&mut out, item_index, instance, synth_sigs);
+            }
+            Item::Probe(probe) if probe.example => {
+                out.push('\n');
+                out.push_str(&probe.to_string());
+                out.push('\n');
             }
             Item::Probe(_) => {}
         }

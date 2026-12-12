@@ -87,6 +87,7 @@ pub fn hover_with_sites(
 struct Declared {
     line: String,
     doc: String,
+    examples: String,
 }
 
 fn word_hover(
@@ -100,7 +101,12 @@ fn word_hover(
     let site = sites.iter().find(|site| site.span == span);
     match (declared, site) {
         (Some(declared), Some(site)) => Some(with_context(&declared, site)),
-        (Some(declared), None) => Some(hover_text(&declared.line, &declared.doc, None)),
+        (Some(declared), None) => Some(hover_text(
+            &declared.line,
+            &declared.doc,
+            &declared.examples,
+            None,
+        )),
         (None, Some(site)) => Some(context_only(site)),
         (None, None) => None,
     }
@@ -108,13 +114,16 @@ fn word_hover(
 
 fn with_context(declared: &Declared, site: &StackAt) -> String {
     let context = site.here.as_deref().or(Some(site.before.as_str()));
-    hover_text(&declared.line, &declared.doc, context)
+    hover_text(&declared.line, &declared.doc, &declared.examples, context)
 }
 
-fn hover_text(line: &str, doc: &str, here: Option<&str>) -> String {
+fn hover_text(line: &str, doc: &str, examples: &str, here: Option<&str>) -> String {
     let mut parts = vec![fence(line)];
     if !doc.is_empty() {
         parts.push(doc.replace("```", "\\`\\`\\`"));
+    }
+    if !examples.is_empty() {
+        parts.push(fence(examples));
     }
     if let Some(here) = here {
         parts.push(fence(here));
@@ -151,6 +160,7 @@ fn declared_line(path: &Path, module: &Module, name: &str) -> Option<Declared> {
             builtin::word(name).map(|word| Declared {
                 line: format!(".{name} ( {} ) ::", word.scheme),
                 doc: word.doc.to_string(),
+                examples: String::new(),
             })
         })
 }
@@ -308,16 +318,40 @@ fn line_end(source: &str, offset: u32) -> u32 {
         .unwrap_or(source.len()) as u32
 }
 
+fn module_examples(module: Option<&Module>, name: &str) -> String {
+    let Some(module) = module else {
+        return String::new();
+    };
+    let probes = plylang::examples::examples_for(module, name);
+    if probes.is_empty() {
+        String::new()
+    } else {
+        plylang::examples::format_examples_block(&probes)
+    }
+}
+
+fn module_method_examples(module: Option<&Module>, class_name: &str, method_name: &str) -> String {
+    let Some(module) = module else {
+        return String::new();
+    };
+    let probes = plylang::examples::examples_for_method(module, class_name, method_name);
+    if probes.is_empty() {
+        String::new()
+    } else {
+        plylang::examples::format_examples_block(&probes)
+    }
+}
+
 fn local_scheme(module: &Module, name: &str) -> Option<Declared> {
     for item in &module.items {
         match item {
-            Item::Def(def) if def.name == name => return Some(declared_def(def)),
-            Item::Var(var) if var.name == name => return Some(declared_var(var)),
+            Item::Def(def) if def.name == name => return Some(declared_def(def, Some(module))),
+            Item::Var(var) if var.name == name => return Some(declared_var(var, Some(module))),
             Item::Exec(terms) => {
                 for term in terms {
                     match &term.node {
                         TermNode::LocalDef(def) if def.name == name => {
-                            return Some(declared_def(def));
+                            return Some(declared_def(def, Some(module)));
                         }
                         TermNode::VarDecl {
                             name: vname,
@@ -328,6 +362,7 @@ fn local_scheme(module: &Module, name: &str) -> Option<Declared> {
                             return Some(Declared {
                                 line: format!(".{vname} ( {} ) :", type_string(ty)),
                                 doc: doc.clone(),
+                                examples: module_examples(Some(module), vname),
                             });
                         }
                         _ => {}
@@ -340,18 +375,20 @@ fn local_scheme(module: &Module, name: &str) -> Option<Declared> {
     synonym_or_ctor(module, name)
 }
 
-fn declared_var(var: &Var) -> Declared {
+fn declared_var(var: &Var, module: Option<&Module>) -> Declared {
     Declared {
         line: format!(".{} ( {} ) :", var.name, type_string(&var.ty)),
         doc: var.doc.clone(),
+        examples: module_examples(module, &var.name),
     }
 }
 
-fn declared_def(def: &Def) -> Declared {
+fn declared_def(def: &Def, module: Option<&Module>) -> Declared {
     let rune = if def.vis.is_foreign() { "**" } else { "::" };
     Declared {
         line: format!(".{} ( {} ) {rune}", def.name, scheme_string(&def.scheme)),
         doc: def.doc.clone(),
+        examples: module_examples(module, &def.name),
     }
 }
 
@@ -367,26 +404,38 @@ fn imported_scheme(path: &Path, module: &Module, name: &str) -> Option<Declared>
             continue;
         };
         let mut load = |from: &Path, import_path: &str| load_surface(from, import_path);
-        let Some((_, found)) = surface::lookup(&provider, &file, remote, &mut load) else {
+        let Some((provider_file, found)) = surface::lookup(&provider, &file, remote, &mut load)
+        else {
             continue;
         };
-        if let Some(declared) = declared_found(&found, remote) {
+        let owned_provider = if provider_file == file {
+            None
+        } else {
+            plylang::read_module(&provider_file)
+        };
+        let provider_mod = if provider_file == file {
+            Some(&provider)
+        } else {
+            owned_provider.as_ref()
+        };
+        if let Some(declared) = declared_found(provider_mod, &found, remote) {
             return Some(declared);
         }
     }
     None
 }
 
-fn declared_found(found: &Found, name: &str) -> Option<Declared> {
+fn declared_found(module: Option<&Module>, found: &Found, name: &str) -> Option<Declared> {
     match found {
-        Found::Def(def) if def.name == name => Some(declared_def(def)),
-        Found::Var(var) if var.name == name => Some(declared_var(var)),
+        Found::Def(def) if def.name == name => Some(declared_def(def, module)),
+        Found::Var(var) if var.name == name => Some(declared_var(var, module)),
         Found::Data(data) => {
             for ctor in &data.ctors {
                 if ctor.name == name {
                     return Some(Declared {
                         line: ctor_scheme(data, ctor),
                         doc: data.doc.clone(),
+                        examples: module_examples(module, &data.name),
                     });
                 }
             }
@@ -394,14 +443,16 @@ fn declared_found(found: &Found, name: &str) -> Option<Declared> {
                 return Some(Declared {
                     line: foreign_type_line(data),
                     doc: data.doc.clone(),
+                    examples: module_examples(module, &data.name),
                 });
             }
             None
         }
-        Found::Synonym(synonym) if synonym.name == name => Some(declared_synonym(synonym)),
+        Found::Synonym(synonym) if synonym.name == name => Some(declared_synonym(synonym, module)),
         Found::Class(class) if class.name == name => Some(Declared {
             line: class_head_line(class),
             doc: class.doc.clone(),
+            examples: module_examples(module, &class.name),
         }),
         Found::Class(class) => {
             class
@@ -411,6 +462,7 @@ fn declared_found(found: &Found, name: &str) -> Option<Declared> {
                 .map(|method| Declared {
                     line: method_line(class, method),
                     doc: method_doc(class, method).to_string(),
+                    examples: module_method_examples(module, &class.name, &method.name),
                 })
         }
         Found::Def(_) | Found::Synonym(_) | Found::Var(_) => None,
@@ -425,6 +477,7 @@ fn synonym_or_ctor(module: &Module, name: &str) -> Option<Declared> {
                     return Some(Declared {
                         line: ctor_scheme(data, ctor),
                         doc: data.doc.clone(),
+                        examples: module_examples(Some(module), &data.name),
                     });
                 }
             }
@@ -436,6 +489,7 @@ fn synonym_or_ctor(module: &Module, name: &str) -> Option<Declared> {
                 return Some(Declared {
                     line: foreign_type_line(data),
                     doc: data.doc.clone(),
+                    examples: module_examples(Some(module), &data.name),
                 });
             }
         }
@@ -443,7 +497,7 @@ fn synonym_or_ctor(module: &Module, name: &str) -> Option<Declared> {
     for item in &module.items {
         if let Item::Synonym(synonym) = item {
             if synonym.name == name {
-                return Some(declared_synonym(synonym));
+                return Some(declared_synonym(synonym, Some(module)));
             }
         }
     }
@@ -458,10 +512,11 @@ fn foreign_type_line(data: &Data) -> String {
     }
 }
 
-fn declared_synonym(synonym: &Synonym) -> Declared {
+fn declared_synonym(synonym: &Synonym, module: Option<&Module>) -> Declared {
     Declared {
         line: synonym_line(synonym),
         doc: synonym.doc.clone(),
+        examples: module_examples(module, &synonym.name),
     }
 }
 
@@ -493,12 +548,14 @@ fn class_scheme(module: &Module, name: &str) -> Option<Declared> {
                 return Some(Declared {
                     line: class_head_line(class),
                     doc: class.doc.clone(),
+                    examples: module_examples(Some(module), &class.name),
                 });
             }
             if let Some(method) = class.methods.iter().find(|method| method.name == name) {
                 return Some(Declared {
                     line: method_line(class, method),
                     doc: method_doc(class, method).to_string(),
+                    examples: module_method_examples(Some(module), &class.name, &method.name),
                 });
             }
         }
@@ -1367,6 +1424,31 @@ mod tests {
         assert!(
             hovered.contents.contains("Int Int\nInt"),
             "expected hover after broken local def, got:\n{}",
+            hovered.contents
+        );
+    }
+
+    #[test]
+    fn hovers_example_probes_for_words_and_class_methods() {
+        let source = concat!(
+            "( double ) @\n",
+            "'' Doubles a number.\n",
+            ".double ( Int -- Int ) [ dup ] ::\n",
+            "\"one\" < 2n 2n > [ 2n double ] ??\n",
+            "\"hidden\" < 0n 0n > [ 0n double ] ?\n",
+            ".use ( Int -- Int ) [ double ] ::\n",
+        );
+        let use_at = source.rfind("double").unwrap();
+        let (line, character) = at_offset(source, use_at);
+        let hovered = hover(source, Path::new("M.ply"), line, character).unwrap();
+        assert!(
+            hovered.contents.contains("```ply\n2n double  ' => 2n 2n\n```"),
+            "expected ?? example in hover, got:\n{}",
+            hovered.contents
+        );
+        assert!(
+            !hovered.contents.contains("0n double"),
+            "plain ? probe must not appear in hover:\n{}",
             hovered.contents
         );
     }

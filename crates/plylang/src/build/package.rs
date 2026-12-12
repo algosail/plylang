@@ -20,10 +20,10 @@ pub(crate) struct Package {
     /// Hand-written JavaScript for `foreign` words. `None` when the package has none.
     pub(super) foreign: Option<PathBuf>,
     pub(crate) out: PathBuf,
-    pub(super) out_rel: String,
-    pub(super) exports: HashMap<String, String>,
+    pub(crate) out_rel: String,
+    pub(crate) exports: HashMap<String, String>,
     /// Module opened by a pathless package import and the `exports` key `.`.
-    pub(super) entry: Option<String>,
+    pub(crate) entry: Option<String>,
     pub(super) dependencies: HashSet<String>,
     pub(super) dev_dependencies: HashSet<String>,
     pub(super) optional_dependencies: HashSet<String>,

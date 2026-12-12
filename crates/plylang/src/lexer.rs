@@ -172,6 +172,10 @@ impl<'a> Lexer<'a> {
             ';' => TokenKind::Data,
             '&' => TokenKind::Class,
             '#' => TokenKind::Instance,
+            '?' if self.peek() == Some('?') => {
+                self.bump();
+                TokenKind::ExampleProbe
+            }
             '?' => TokenKind::Probe,
             '\'' => return self.doc_line(start),
             '.' => return self.dot(start),

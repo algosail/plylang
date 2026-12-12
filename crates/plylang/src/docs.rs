@@ -17,9 +17,17 @@ use crate::parser::parse;
 use crate::paths::ParseMode;
 
 /// Write `DOCS.md` in the package root, or `out` when it is set.
+/// When `package.json` defines `"exports"`, only exported modules are included;
+/// use [`write_docs_with`] with `all = true` to include internal modules too.
 pub fn write_docs(dir: &Path, out: Option<&Path>) -> Result<(), BuildError> {
+    write_docs_with(dir, out, false)
+}
+
+/// Like [`write_docs`], with `all = true` documenting every source module even
+/// when `package.json` defines `"exports"`.
+pub fn write_docs_with(dir: &Path, out: Option<&Path>, all: bool) -> Result<(), BuildError> {
     let package = open_package(dir)?;
-    let markdown = render(&package)?;
+    let markdown = render(&package, all)?;
     let dest = match out {
         Some(path) => path.to_path_buf(),
         None => package.root.join("DOCS.md"),
@@ -32,19 +40,55 @@ pub fn write_docs(dir: &Path, out: Option<&Path>) -> Result<(), BuildError> {
     fs::write(&dest, markdown).map_err(|error| os_error(&dest, error))
 }
 
-fn render(package: &crate::build::Package) -> Result<String, BuildError> {
+/// Extract a source module path from a `package.json` `exports` ply target like
+/// `./dist/Html/Document.d.ply` -> `Html/Document`.
+fn exported_module_path(out_rel: &str, target: &str) -> Option<String> {
+    let target = target.strip_prefix("./").unwrap_or(target);
+    let out = out_rel.trim_start_matches("./").trim_end_matches('/');
+    let rest = if out.is_empty() || out == "." {
+        target
+    } else {
+        target.strip_prefix(out)?.strip_prefix('/')?
+    };
+    let module = rest
+        .strip_suffix(".d.ply")
+        .or_else(|| rest.strip_suffix(".ply"))?;
+    if module.is_empty() {
+        None
+    } else {
+        Some(module.to_string())
+    }
+}
+
+fn render(package: &crate::build::Package, all: bool) -> Result<String, BuildError> {
     if !package.source.is_dir() {
         return Err(io_error(&package.source, Error::SourceDirectoryNotFound));
     }
+    let mut exported_modules: HashSet<String> = HashSet::new();
+    let mut root_from_exports: Option<String> = None;
+    for (key, target) in &package.exports {
+        if let Some(mod_path) = exported_module_path(&package.out_rel, target) {
+            if key == "." {
+                root_from_exports = Some(mod_path.clone());
+            }
+            exported_modules.insert(mod_path);
+        }
+    }
+    let entry_module = root_from_exports.or_else(|| package.entry.clone());
+    let filter_exports = !all && !exported_modules.is_empty();
+
     let mut files = Vec::new();
     walk_ply(&package.source, &package.out, &mut files)
         .map_err(|error| os_error(&package.source, error))?;
     let mut pages = Vec::new();
     for file in files {
+        let module_path = module_path_of(&package.source, &file);
+        if filter_exports && !exported_modules.contains(&module_path) {
+            continue;
+        }
         let source = fs::read_to_string(&file).map_err(|error| os_error(&file, error))?;
         let module =
             parse(&source, ParseMode::Source).map_err(|error| located(&file, &source, error))?;
-        let module_path = module_path_of(&package.source, &file);
         if let Err(message) = crate::paths::module_name_from_path(&format!("{module_path}.ply")) {
             return Err(located(
                 &file,
@@ -54,17 +98,20 @@ fn render(package: &crate::build::Package) -> Result<String, BuildError> {
         }
         let description =
             module_description(&source).map_err(|error| located(&file, &source, error))?;
+        let is_entry = entry_module.as_deref() == Some(module_path.as_str());
         pages.push(Page {
             path: module_path,
             file,
             description,
             module,
+            is_entry,
         });
     }
     pages.sort_by(|left, right| {
         let depth = |path: &str| path.matches('/').count();
-        depth(&left.path)
-            .cmp(&depth(&right.path))
+        (!left.is_entry)
+            .cmp(&(!right.is_entry))
+            .then_with(|| depth(&left.path).cmp(&depth(&right.path)))
             .then_with(|| left.path.cmp(&right.path))
     });
     Ok(render_pages(package.name.as_deref(), &pages))
@@ -75,6 +122,14 @@ struct Page {
     file: PathBuf,
     description: String,
     module: Module,
+    is_entry: bool,
+}
+
+struct ItemDoc {
+    name: String,
+    signature: String,
+    doc: String,
+    examples: String,
 }
 
 struct ClassDoc {
@@ -82,6 +137,7 @@ struct ClassDoc {
     head: String,
     doc: String,
     methods: Vec<MethodDoc>,
+    examples: String,
 }
 
 struct MethodDoc {
@@ -105,19 +161,29 @@ impl PageIndex {
 }
 
 fn render_pages(package_name: Option<&str>, pages: &[Page]) -> String {
+    let entry_under_root = package_name.is_some() && pages.first().is_some_and(|p| p.is_entry);
     let mut seen = HashMap::new();
     let headings: Vec<(String, String)> = pages
         .iter()
         .map(|page| {
-            let title = import_path(package_name, &page.path);
+            let title = if entry_under_root && page.is_entry {
+                package_name.unwrap().to_string()
+            } else {
+                import_path(package_name, &page.path)
+            };
             let anchor = anchor(&title, &mut seen);
             (title, anchor)
         })
         .collect();
 
     let mut by_file = HashMap::new();
-    for (page, (_, anchor)) in pages.iter().zip(&headings) {
-        let entry = (page.path.clone(), anchor.clone());
+    for (page, (title, anchor)) in pages.iter().zip(&headings) {
+        let label = if entry_under_root && page.is_entry {
+            title.clone()
+        } else {
+            page.path.clone()
+        };
+        let entry = (label, anchor.clone());
         by_file.insert(page.file.clone(), entry.clone());
         if let Ok(canon) = fs::canonicalize(&page.file) {
             by_file.insert(canon, entry);
@@ -131,6 +197,28 @@ fn render_pages(package_name: Option<&str>, pages: &[Page]) -> String {
         out.push_str(name);
         out.push_str("\n\n");
     }
+
+    if entry_under_root {
+        let entry_page = &pages[0];
+        push_prose(&mut out, &entry_page.description);
+        if pages.len() > 1 {
+            for (page, (_, anchor)) in pages[1..].iter().zip(&headings[1..]) {
+                out.push_str("- [");
+                out.push_str(&page.path);
+                out.push_str("](#");
+                out.push_str(anchor);
+                out.push_str(")\n");
+            }
+            out.push('\n');
+        }
+        render_page_body(&mut out, entry_page, &page_index);
+        for (page, (title, _)) in pages[1..].iter().zip(&headings[1..]) {
+            out.push_str("---\n\n");
+            render_page(&mut out, title, page, &page_index);
+        }
+        return out;
+    }
+
     // Omit a redundant single-module table of contents.
     if pages.len() > 1 {
         for (page, (_, anchor)) in pages.iter().zip(&headings) {
@@ -157,50 +245,80 @@ fn render_page(out: &mut String, title: &str, page: &Page, page_index: &PageInde
     out.push_str(title);
     out.push_str("\n\n");
     push_prose(out, &page.description);
-    let mut types = Vec::new();
+    render_page_body(out, page, page_index);
+}
+
+fn render_page_body(out: &mut String, page: &Page, page_index: &PageIndex) {
+    let mut types: Vec<ItemDoc> = Vec::new();
     let mut classes: Vec<ClassDoc> = Vec::new();
     let mut instances = Vec::new();
-    let mut words = Vec::new();
+    let mut words: Vec<ItemDoc> = Vec::new();
     let mut reexports: Vec<(String, String, Vec<String>)> = Vec::new();
+
+    let local_examples = crate::examples::collect_examples(&page.module);
+    let local_ex = |name: &str| -> String {
+        local_examples
+            .get(name)
+            .map(|probes| crate::examples::format_examples_block(probes))
+            .unwrap_or_default()
+    };
 
     for item in &page.module.items {
         match item {
-            Item::Data(data) if docs_data(&page.module, data) => {
-                types.push((data.name.clone(), format_data(data), data.doc.clone()))
+            Item::Data(data) if docs_data(&page.module, data) => types.push(ItemDoc {
+                examples: local_ex(&data.name),
+                name: data.name.clone(),
+                signature: format_data(data),
+                doc: data.doc.clone(),
+            }),
+            Item::Synonym(synonym) if docs_name(&page.module, &synonym.name) => {
+                types.push(ItemDoc {
+                    examples: local_ex(&synonym.name),
+                    name: synonym.name.clone(),
+                    signature: format_synonym(synonym),
+                    doc: synonym.doc.clone(),
+                })
             }
-            Item::Synonym(synonym) if docs_name(&page.module, &synonym.name) => types.push((
-                synonym.name.clone(),
-                format_synonym(synonym),
-                synonym.doc.clone(),
-            )),
             Item::Class(class) if docs_class(&page.module, class) => {
-                push_class(&mut classes, class);
+                push_class(&mut classes, class, local_ex(&class.name));
             }
             Item::Instance(instance) if page.module.has_exports() => {
                 push_instance(&mut instances, instance);
             }
-            Item::Def(def) if docs_def(&page.module, def) => {
-                words.push((def.name.clone(), format_word(def), def.doc.clone()))
-            }
-            Item::Var(var) if docs_name(&page.module, &var.name) => {
-                words.push((var.name.clone(), format_var(var), var.doc.clone()))
-            }
+            Item::Def(def) if docs_def(&page.module, def) => words.push(ItemDoc {
+                examples: local_ex(&def.name),
+                name: def.name.clone(),
+                signature: format_word(def),
+                doc: def.doc.clone(),
+            }),
+            Item::Var(var) if docs_name(&page.module, &var.name) => words.push(ItemDoc {
+                examples: local_ex(&var.name),
+                name: var.name.clone(),
+                signature: format_var(var),
+                doc: var.doc.clone(),
+            }),
             Item::Exec(terms) => {
                 for term in terms {
                     match &term.node {
                         TermNode::LocalDef(def) if docs_def(&page.module, def) => {
-                            words.push((def.name.clone(), format_word(def), def.doc.clone()))
+                            words.push(ItemDoc {
+                                examples: local_ex(&def.name),
+                                name: def.name.clone(),
+                                signature: format_word(def),
+                                doc: def.doc.clone(),
+                            })
                         }
                         TermNode::VarDecl {
                             name,
                             ty: Some(ty),
                             doc,
                             ..
-                        } if docs_name(&page.module, name) => words.push((
-                            name.clone(),
-                            format!(".{name} ( {} ) :", format_type(ty)),
-                            doc.clone(),
-                        )),
+                        } if docs_name(&page.module, name) => words.push(ItemDoc {
+                            examples: local_ex(name),
+                            name: name.clone(),
+                            signature: format!(".{name} ( {} ) :", format_type(ty)),
+                            doc: doc.clone(),
+                        }),
                         _ => {}
                     }
                 }
@@ -256,16 +374,16 @@ fn append_published(
     file: &Path,
     module: &Module,
     page_index: &PageIndex,
-    types: &mut Vec<(String, String, String)>,
+    types: &mut Vec<ItemDoc>,
     classes: &mut Vec<ClassDoc>,
-    words: &mut Vec<(String, String, String)>,
+    words: &mut Vec<ItemDoc>,
     reexports: &mut Vec<(String, String, Vec<String>)>,
 ) {
     let mut load_names = |from: &Path, path: &str| crate::build::load_surface(from, path);
     let names = crate::surface::public_names_deep(module, file, &mut load_names);
     let mut seen = HashSet::new();
-    for (name, _, _) in types.iter().chain(words.iter()) {
-        seen.insert(name.clone());
+    for item in types.iter().chain(words.iter()) {
+        seen.insert(item.name.clone());
     }
     for class in classes.iter() {
         seen.insert(class.name.clone());
@@ -286,6 +404,23 @@ fn append_published(
         }
     }
 
+    let mut provider_examples: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    let mut provider_ex = |provider_file: &Path, item_name: &str| -> String {
+        let entry = provider_examples
+            .entry(provider_file.to_path_buf())
+            .or_insert_with(|| {
+                crate::build::read_module(provider_file)
+                    .map(|m| {
+                        crate::examples::collect_examples(&m)
+                            .into_iter()
+                            .map(|(k, probes)| (k, crate::examples::format_examples_block(&probes)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+        entry.get(item_name).cloned().unwrap_or_default()
+    };
+
     let self_canon = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     for name in names {
         if !seen.insert(name.clone()) {
@@ -303,21 +438,33 @@ fn append_published(
                 push_reexport(reexports, mod_label, mod_anchor, &name);
                 continue;
             }
+            if let Some((mod_label, mod_anchor)) =
+                find_documented_reexport_source(file, module, &name, page_index)
+            {
+                push_reexport(reexports, mod_label, mod_anchor, &name);
+                continue;
+            }
         }
         match found {
             crate::surface::Found::Data(data) => {
-                if types.iter().any(|(have, _, _)| have == &data.name) {
+                if types.iter().any(|have| have.name == data.name) {
                     continue;
                 }
                 seen.insert(data.name.clone());
-                types.push((data.name.clone(), format_data(&data), data.doc.clone()));
+                types.push(ItemDoc {
+                    examples: provider_ex(&provider_file, &data.name),
+                    name: data.name.clone(),
+                    signature: format_data(&data),
+                    doc: data.doc.clone(),
+                });
             }
             crate::surface::Found::Synonym(synonym) => {
-                types.push((
-                    synonym.name.clone(),
-                    format_synonym(&synonym),
-                    synonym.doc.clone(),
-                ));
+                types.push(ItemDoc {
+                    examples: provider_ex(&provider_file, &synonym.name),
+                    name: synonym.name.clone(),
+                    signature: format_synonym(&synonym),
+                    doc: synonym.doc.clone(),
+                });
             }
             crate::surface::Found::Class(class) => {
                 if classes.iter().any(|have| have.name == class.name) {
@@ -327,16 +474,54 @@ fn append_published(
                 for method in &class.methods {
                     seen.insert(method.name.clone());
                 }
-                push_class(classes, &class);
+                let ex = provider_ex(&provider_file, &class.name);
+                push_class(classes, &class, ex);
             }
             crate::surface::Found::Def(def) => {
-                words.push((def.name.clone(), format_word(&def), def.doc.clone()));
+                words.push(ItemDoc {
+                    examples: provider_ex(&provider_file, &def.name),
+                    name: def.name.clone(),
+                    signature: format_word(&def),
+                    doc: def.doc.clone(),
+                });
             }
             crate::surface::Found::Var(var) => {
-                words.push((var.name.clone(), format_var(&var), var.doc.clone()));
+                words.push(ItemDoc {
+                    examples: provider_ex(&provider_file, &var.name),
+                    name: var.name.clone(),
+                    signature: format_var(&var),
+                    doc: var.doc.clone(),
+                });
             }
         }
     }
+}
+
+fn find_documented_reexport_source<'a>(
+    file: &Path,
+    module: &Module,
+    name: &str,
+    page_index: &'a PageIndex,
+) -> Option<&'a (String, String)> {
+    let listed = docs_name(module, name);
+    for import in &module.imports {
+        if !import.reexport && !listed {
+            continue;
+        }
+        let Some(remote) = import.remote_of(name) else {
+            continue;
+        };
+        let Some((dep_file, dep_mod)) = crate::build::load_surface(file, &import.path) else {
+            continue;
+        };
+        let mut load = |from: &Path, path: &str| crate::build::load_surface(from, path);
+        if crate::surface::lookup(&dep_mod, &dep_file, remote, &mut load).is_some() {
+            if let Some(hit) = page_index.lookup(&dep_file) {
+                return Some(hit);
+            }
+        }
+    }
+    None
 }
 
 fn push_reexport(
@@ -358,15 +543,15 @@ fn push_reexport(
     ));
 }
 
-fn render_group(out: &mut String, title: &str, items: &[(String, String, String)]) {
+fn render_group(out: &mut String, title: &str, items: &[ItemDoc]) {
     if items.is_empty() {
         return;
     }
     out.push_str("### ");
     out.push_str(title);
     out.push_str("\n\n");
-    for (name, signature, doc) in items {
-        render_item(out, name, signature, doc);
+    for item in items {
+        render_item(out, &item.name, &item.signature, &item.doc, &item.examples);
     }
 }
 
@@ -376,13 +561,14 @@ fn render_classes(out: &mut String, classes: &[ClassDoc]) {
     }
     out.push_str("### Classes\n\n");
     for class in classes {
-        render_item(out, &class.name, &class.head, &class.doc);
+        render_item(out, &class.name, &class.head, &class.doc, "");
         if !class.methods.is_empty() {
             for method in &class.methods {
                 render_method_bullet(out, method);
             }
             out.push('\n');
         }
+        render_examples(out, &class.examples);
     }
 }
 
@@ -444,7 +630,7 @@ fn render_reexports(out: &mut String, reexports: &[(String, String, Vec<String>)
     out.push('\n');
 }
 
-fn render_item(out: &mut String, name: &str, signature: &str, doc: &str) {
+fn render_item(out: &mut String, name: &str, signature: &str, doc: &str, examples: &str) {
     if signature.contains('\n') {
         out.push_str("#### ");
         out.push_str(name);
@@ -457,6 +643,16 @@ fn render_item(out: &mut String, name: &str, signature: &str, doc: &str) {
         out.push_str("`\n\n");
     }
     push_prose(out, doc);
+    render_examples(out, examples);
+}
+
+fn render_examples(out: &mut String, examples: &str) {
+    if examples.is_empty() {
+        return;
+    }
+    out.push_str("```ply\n");
+    out.push_str(examples);
+    out.push_str("\n```\n\n");
 }
 
 fn push_prose(out: &mut String, doc: &str) {
@@ -578,7 +774,7 @@ fn format_synonym(synonym: &Synonym) -> String {
     }
 }
 
-fn push_class(classes: &mut Vec<ClassDoc>, class: &Class) {
+fn push_class(classes: &mut Vec<ClassDoc>, class: &Class, examples: String) {
     if classes.iter().any(|have| have.name == class.name) {
         return;
     }
@@ -595,6 +791,7 @@ fn push_class(classes: &mut Vec<ClassDoc>, class: &Class) {
         head: format_class_head(class),
         doc: class.doc.clone(),
         methods,
+        examples,
     });
 }
 
@@ -778,7 +975,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::write_docs;
+    use super::{write_docs, write_docs_with};
 
     struct Temp(PathBuf);
 
@@ -968,6 +1165,158 @@ mod tests {
             ),
             "{page}"
         );
+    }
+
+    #[test]
+    fn entry_module_renders_under_package_heading_without_duplicate_section() {
+        let temp = Temp::new("entry-single");
+        temp.write(
+            "package.json",
+            r#"{
+  "name": "@demo/map",
+  "ply": { "source": "src", "out": "dist", "entry": "Map", "language": 2 },
+  "exports": {
+    ".": { "ply": "./dist/Map.d.ply", "import": "./dist/Map.js" },
+    "./Map": { "ply": "./dist/Map.d.ply", "import": "./dist/Map.js" }
+  }
+}"#,
+        );
+        temp.write(
+            "src/Map.ply",
+            "'' Ordered map.\n\n( Map, empty ) @\n\n'' Tree node.\n.Map ( k v. Tip ) ;\n\n'' Empty map.\n.empty ( -- (Map k v) ) [ Tip ] ::\n",
+        );
+        write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
+        let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
+        assert!(
+            page.starts_with("# @demo/map\n\nOrdered map.\n\n### Types\n"),
+            "{page}"
+        );
+        assert!(!page.contains("## @demo/map/Map"), "{page}");
+        assert!(!page.contains("- [Map]"), "{page}");
+    }
+
+    #[test]
+    fn exports_filters_internal_modules_and_inlines_reexported_items() {
+        let temp = Temp::new("exports-filter");
+        temp.write(
+            "package.json",
+            r#"{
+  "name": "@demo/css",
+  "ply": { "source": "src", "out": "dist", "entry": "Css", "language": 2 },
+  "exports": {
+    ".": { "ply": "./dist/Css.d.ply", "import": "./dist/Css.js" },
+    "./Sheet": { "ply": "./dist/Sheet.d.ply", "import": "./dist/Sheet.js" }
+  }
+}"#,
+        );
+        temp.write(
+            "src/Value.ply",
+            "'' Internal values.\n\n( px, hiddenHelper ) @\n\n'' Pixels.\n.px ( Num -- Str ) **\n\n'' Internal only.\n.hiddenHelper ( Num -- Str ) **\n",
+        );
+        temp.write(
+            "src/Sheet.ply",
+            "'' Stylesheet registry.\n\n( defineClass ) @\n\n'' Register class.\n.defineClass ( Str -- Str ) **\n",
+        );
+        temp.write(
+            "src/Css.ply",
+            "'' Typed CSS.\n\n\"Value\" ( px ) @\n\"Sheet\" ( defineClass ) @\n",
+        );
+        write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
+        let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
+        assert!(
+            page.starts_with("# @demo/css\n\nTyped CSS.\n\n- [Sheet](#democsssheet)\n\n### Words\n\n#### `.px ( Num -- Str ) **`\n\nPixels.\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains("### Re-exports\n\n- [Sheet](#democsssheet): `defineClass`\n"),
+            "{page}"
+        );
+        assert!(page.contains("## @demo/css/Sheet\n"), "{page}");
+        assert!(!page.contains("Value"), "{page}");
+        assert!(!page.contains("hiddenHelper"), "{page}");
+        assert!(!page.contains("## @demo/css/Css"), "{page}");
+
+        // `--all` includes internal modules again.
+        let full = temp.0.join("FULL.md");
+        write_docs_with(&temp.0, Some(&full), true)
+            .unwrap_or_else(|error| panic!("{}", error.render()));
+        let full_page = fs::read_to_string(&full).unwrap();
+        assert!(full_page.contains("## @demo/css/Value\n"), "{full_page}");
+        assert!(full_page.contains("hiddenHelper"), "{full_page}");
+    }
+
+    #[test]
+    fn transitive_reexport_links_to_exported_intermediate_module() {
+        let temp = Temp::new("transitive-reexport");
+        temp.write(
+            "package.json",
+            r#"{
+  "name": "@demo/kit",
+  "ply": { "source": "src", "out": "dist", "entry": "Kit", "language": 2 },
+  "exports": {
+    ".": { "ply": "./dist/Kit.d.ply", "import": "./dist/Kit.js" },
+    "./Live": { "ply": "./dist/Live.d.ply", "import": "./dist/Live.js" }
+  }
+}"#,
+        );
+        temp.write(
+            "src/Live/Event.ply",
+            "'' Internal event.\n\n( liveEvent ) @\n\n'' Build event.\n.liveEvent ( Str -- Str ) [ ] ::\n",
+        );
+        temp.write(
+            "src/Live.ply",
+            "'' Live channel.\n\n( liveRoute ) @\n\"Live/Event\" ( liveEvent ) @\n\n'' Mount route.\n.liveRoute ( -- Str ) [ \"/live\" ] ::\n",
+        );
+        temp.write(
+            "src/Kit.ply",
+            "'' Full kit.\n\n\"Live\" ( liveEvent, liveRoute ) @\n",
+        );
+        write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
+        let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
+        assert!(
+            page.contains("### Re-exports\n\n- [Live](#demokitlive): `liveEvent`, `liveRoute`\n"),
+            "{page}"
+        );
+        // `liveEvent` should be inlined under `Live`, not duplicated under `Kit`.
+        assert_eq!(page.matches("#### `.liveEvent").count(), 1, "{page}");
+        assert!(!page.contains("Live/Event"), "{page}");
+    }
+
+    #[test]
+    fn example_probes_render_under_their_declaration_and_ignore_plain_checks() {
+        let temp = Temp::new("doc-examples");
+        temp.write(
+            "package.json",
+            r#"{
+  "name": "@demo/arr",
+  "ply": { "source": "src", "out": "dist", "entry": "Arr", "language": 2 },
+  "exports": {
+    ".": { "ply": "./dist/Arr.d.ply", "import": "./dist/Arr.js" }
+  }
+}"#,
+        );
+        temp.write(
+            "src/Arr.ply",
+            concat!(
+                "'' Array helpers.\n\n",
+                "( head ) @\n\n",
+                "'' First element.\n",
+                ".head ( ( Array a ) -- a ) [ arr_head ] ::\n",
+                ".arr_head ( ( Array a ) -- a ) **\n",
+                "\"head non-empty\" < 1 > [ < 1 2 3 > head ] ??\n",
+                "\"head single\" < 9 > [ < 9 > head ] ??\n",
+                "\"edge case\" < 0 > [ < 0 > head ] ?\n",
+            ),
+        );
+        write_docs(&temp.0, None).unwrap_or_else(|error| panic!("{}", error.render()));
+        let page = fs::read_to_string(temp.0.join("DOCS.md")).unwrap();
+        assert!(
+            page.contains(
+                "First element.\n\n```ply\n< 1 2 3 > head  ' => 1\n< 9 > head      ' => 9\n```\n"
+            ),
+            "{page}"
+        );
+        assert!(!page.contains("< 0 > head"), "{page}");
     }
 
     const EXPECTED: &str = r#"# shelf

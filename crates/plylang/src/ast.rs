@@ -255,7 +255,7 @@ pub struct Def {
     pub doc: String,
 }
 
-/// `"name" < picture > [ program ] ?`. Both programs start from an empty stack.
+/// `"name" < picture > [ program ] ?` (or `??` for a doc example). Both programs start from an empty stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probe {
     pub span: Span,
@@ -269,7 +269,9 @@ pub struct Probe {
     pub body_span: Span,
     /// Terms inside the quotation. They run on an empty stack.
     pub body: Vec<Term>,
-    /// Text of the `//` lines directly above this check. Empty if there are none.
+    /// True when terminated by `??` (an executable documentation example).
+    pub example: bool,
+    /// Text of the `''` lines directly above this check. Empty if there are none.
     pub doc: String,
 }
 
@@ -619,7 +621,8 @@ impl fmt::Display for Probe {
             }
             write!(formatter, " ")?;
         }
-        write!(formatter, "] ?")
+        let rune = if self.example { "??" } else { "?" };
+        write!(formatter, "] {rune}")
     }
 }
 
@@ -1027,7 +1030,7 @@ fn inline_terms(terms: &[Term], indent: usize) -> String {
         .join(" ")
 }
 
-fn term_string(term: &Term, indent: usize) -> String {
+pub fn term_string(term: &Term, indent: usize) -> String {
     match &term.node {
         TermNode::Word(name) => name.clone(),
         TermNode::Field(name) => format!("{name}>>"),

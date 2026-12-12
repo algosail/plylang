@@ -7,7 +7,7 @@ use std::io::IsTerminal;
 
 use plylang::{
     build_watch, build_with, check_package, compile_with, javascript_file, mode_from_path,
-    module_name_from_path, parse, test_package, write_docs, BuildFlags, CompileFlags,
+    module_name_from_path, parse, test_package, write_docs_with, BuildFlags, CompileFlags,
 };
 
 const USAGE: &[&str] = &[
@@ -17,7 +17,7 @@ const USAGE: &[&str] = &[
     "       plylang build [dir] [--exports [--all] [--check] [<module>...]] [--watch] [--entry <module>] [--out <dir>] [--foreign <dir>]",
     "       plylang compile [dir] [--entry <module>] [--out <file>] [--foreign <dir>]",
     "       plylang test [pattern]",
-    "       plylang docs [dir] [--out <file>]",
+    "       plylang docs [dir] [--out <file>] [--all]",
 ];
 
 fn main() -> ExitCode {
@@ -50,10 +50,19 @@ fn main() -> ExitCode {
 fn docs_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut dir = None;
     let mut out = None;
+    let mut all = false;
     while let Some(arg) = args.next() {
         if is_help(&arg) {
             usage(false);
             return ExitCode::SUCCESS;
+        }
+        if arg == "--all" {
+            if all {
+                usage(true);
+                return ExitCode::from(2);
+            }
+            all = true;
+            continue;
         }
         if arg == "--out" {
             let Some(file) = args.next() else {
@@ -74,7 +83,11 @@ fn docs_command(mut args: impl Iterator<Item = String>) -> ExitCode {
         dir = Some(arg);
     }
     let dir = dir.unwrap_or_else(|| ".".to_string());
-    finish_package(write_docs(Path::new(&dir), out.as_deref().map(Path::new)))
+    finish_package(write_docs_with(
+        Path::new(&dir),
+        out.as_deref().map(Path::new),
+        all,
+    ))
 }
 
 fn test_command(mut args: impl Iterator<Item = String>) -> ExitCode {

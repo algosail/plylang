@@ -397,6 +397,7 @@ impl Parser {
                 | TokenKind::ColonColon
                 | TokenKind::StarStar
                 | TokenKind::Probe
+                | TokenKind::ExampleProbe
                     if depth == 0 =>
                 {
                     return;
@@ -520,7 +521,7 @@ impl Parser {
         };
         matches!(
             self.tokens.get(after_body).map(|t| &t.kind),
-            Some(TokenKind::Probe)
+            Some(TokenKind::Probe | TokenKind::ExampleProbe)
         )
     }
 
@@ -1109,7 +1110,12 @@ impl Parser {
                 node: other,
             }],
         };
-        self.expect(&TokenKind::Probe, Error::ExpectedDeclaration)?;
+        let example = if self.eat(&TokenKind::ExampleProbe) {
+            true
+        } else {
+            self.expect(&TokenKind::Probe, Error::ExpectedDeclaration)?;
+            false
+        };
         Ok(Probe {
             span: start.merge(self.last_span),
             name_span,
@@ -1118,6 +1124,7 @@ impl Parser {
             picture,
             body_span,
             body,
+            example,
             doc: String::new(),
         })
     }

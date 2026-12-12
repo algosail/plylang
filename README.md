@@ -50,7 +50,7 @@ Every top-level declaration is postfix and ends with its rune. A symbol starting
 | `::` | Word definition | `.inc ( Num -- Num ) [ 1 add ] ::` |
 | `**` | Foreign JS word | `.length ( (Array a) -- Num ) **` |
 | `:` / `=` | Mutable variable / assign | `0 .counter :`, `1 .counter =` |
-| `?` | Inline check (test) | `"one" < 2 > [ 1 inc ] ?` |
+| `?` / `??` | Inline check / doc example | `"one" < 2 > [ 1 inc ] ?`, `"ex" < 2 > [ 1 inc ] ??` |
 
 Comments start with `'` and run to the end of the line. Doc comments use `''` directly above a declaration (or at the top of a file separated by a blank line for the module description).
 
@@ -318,7 +318,7 @@ By default `source`, `foreign`, and `out` are `src`, `foreign`, and `dist` (conf
 
 ## Checks & CLI
 
-Inline checks end with `?` and compare the resulting stack structurally against `< expected >` (bottom to top). They are checked by `plylang check` and executed by `plylang test`, and stripped from `plylang build`:
+Inline checks end with `?` (or `??` to also include the check as a formatted example in `plylang docs` and editor hover) and compare the resulting stack structurally against `< expected >` (bottom to top). They are checked by `plylang check`, executed by `plylang test`, and stripped from compiled JavaScript:
 
 ```ply
 "double works" < 10 > [ 5 double ] ?

@@ -7,6 +7,7 @@ mod check;
 mod codes;
 mod diagnostic;
 mod docs;
+pub mod examples;
 pub mod lexer;
 mod parser;
 mod paths;
@@ -28,7 +29,7 @@ pub use build::{
 pub use check::{check, javascript, KnownModule, ResolvedImport, StackAt};
 pub use codes::Error;
 pub use diagnostic::{Diagnostic, Hint, Related};
-pub use docs::write_docs;
+pub use docs::{write_docs, write_docs_with};
 pub use parser::{is_lower, is_upper, parse, parse_recovering};
 pub use paths::{mode_from_path, module_name_from_path, ParseMode};
 pub use span::{byte_offset, utf16_position};

@@ -72,6 +72,8 @@ pub enum TokenKind {
     Instance,
     /// `?` declares a check.
     Probe,
+    /// `??` declares a doc-example check shown in docs and editor hover.
+    ExampleProbe,
     True,
     False,
     /// The one value of type `Unit`. JavaScript emits `undefined`.
