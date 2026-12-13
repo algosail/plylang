@@ -16,6 +16,8 @@ pub struct Diagnostic {
     /// `PL0001`. Taken from the [`Error`] that produced [`Self::message`].
     pub code: &'static str,
     pub message: String,
+    /// Optional contextual detail (e.g. stack contents or hint) shown below the message.
+    pub note: Option<String>,
     /// The file that explains this diagnostic. Absent for an error written here.
     pub related: Option<Related>,
 }
@@ -26,6 +28,7 @@ impl Diagnostic {
             span,
             code: error.code(),
             message: error.message(),
+            note: None,
             related: None,
         }
     }
@@ -36,8 +39,14 @@ impl Diagnostic {
             span,
             code,
             message: message.into(),
+            note: None,
             related: None,
         }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
     }
 
     pub fn relate(mut self, related: Related) -> Self {
@@ -45,9 +54,12 @@ impl Diagnostic {
         self
     }
 
-    /// `PLxxxx: message` and the link to that section of `docs/Errors.md`.
+    /// `PLxxxx: message`, optional note, and the link to that section of `docs/Errors.md`.
     pub fn reported(&self) -> String {
-        format!("{}: {}\n{}", self.code, self.message, self.url())
+        match &self.note {
+            Some(note) => format!("{}: {}\n  {note}\n{}", self.code, self.message, self.url()),
+            None => format!("{}: {}\n{}", self.code, self.message, self.url()),
+        }
     }
 
     pub fn url(&self) -> String {

@@ -110,6 +110,12 @@ fn terms_mention(terms: &[Term], name: &str) -> bool {
     terms.iter().any(|term| match &term.node {
         TermNode::Word(word) => word == name,
         TermNode::Quote(inner) | TermNode::Array(inner) => terms_mention(inner, name),
+        TermNode::RecordConstruct { ctor, fields, .. } => {
+            ctor == name || fields.iter().any(|f| terms_mention(&f.terms, name))
+        }
+        TermNode::RecordUpdate { fields } => {
+            fields.iter().any(|f| terms_mention(&f.terms, name))
+        }
         TermNode::Match(clauses) => clauses.iter().any(|c| terms_mention(&c.body, name)),
         TermNode::LocalDef(def) => terms_mention(&def.body, name),
         _ => false,

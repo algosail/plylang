@@ -14,10 +14,45 @@ use crate::ast::{
     Synonym, TermNode, Type, Var,
 };
 
+fn mangle_ident_part(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+}
+
+fn mangle_type_part(out: &mut String, ty: &Type) {
+    match ty {
+        Type::Var(name) | Type::Ctor(name) => mangle_ident_part(out, name),
+        Type::App(head, args) => {
+            mangle_type_part(out, head);
+            for arg in args {
+                out.push('_');
+                mangle_type_part(out, arg);
+            }
+        }
+        Type::Fun(_) => out.push_str("Fun"),
+    }
+}
+
 /// Deterministic synthetic word name for an inline `[ ... ]` method body inside
-/// the `#` instance at `item_index` in a module's `items`.
-pub(crate) fn inline_method_word(item_index: usize, method: &str) -> String {
-    format!("ply_inst_{item_index}_{method}")
+/// a `#` instance, derived from its class and head types rather than item order.
+pub(crate) fn inline_method_word(instance: &Instance, method: &str) -> String {
+    let mut out = String::from("ply_inst");
+    for class in &instance.class_names {
+        out.push('_');
+        mangle_ident_part(&mut out, class);
+    }
+    for arg in &instance.args {
+        out.push('_');
+        mangle_type_part(&mut out, arg);
+    }
+    out.push('_');
+    mangle_ident_part(&mut out, method);
+    out
 }
 
 pub enum Found {
@@ -129,7 +164,7 @@ pub(crate) fn own_public_values(module: &Module) -> Vec<String> {
 pub(crate) fn own_method_words(module: &Module) -> Vec<String> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
-    for (item_index, item) in module.items.iter().enumerate() {
+    for item in &module.items {
         if let Item::Instance(instance) = item {
             if instance_head_is_hidden(module, instance) {
                 continue;
@@ -141,7 +176,7 @@ pub(crate) fn own_method_words(module: &Module) -> Vec<String> {
                         push(
                             &mut names,
                             &mut seen,
-                            inline_method_word(item_index, &binding.name),
+                            inline_method_word(instance, &binding.name),
                         );
                     }
                 }

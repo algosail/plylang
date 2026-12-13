@@ -752,7 +752,7 @@ fn fields_read_a_product() {
     );
     err(
         ".bad ( -- Str ) [ { name: \"Ada\" } ] ::",
-        "unexpected character",
+        "expected term",
     );
     err(".bad ( Int -- Int ) [ +city ] ::", "unexpected character");
     err(
@@ -1627,11 +1627,82 @@ fn a_foreign_type_is_indexed_by_its_parameter() {
 
 #[test]
 fn braces_and_plus_are_not_syntax() {
-    err(".bad ( -- Str ) [ {} ] ::", "unexpected character");
+    err(".bad ( -- Str ) [ {} ] ::", "expected field name");
     err(".bad ( Int -- Int ) [ +name ] ::", "unexpected character");
     err(
         ".Person ( Person .name Str .age Num ) ;\n\n.bad ( Person -- Person ) [ \"Paris\" +city ] ::",
         "unexpected character",
+    );
+}
+
+#[test]
+fn record_construct_and_update_typecheck_and_reject_errors() {
+    ok("\
+.Person ( Person .name Str .age Num .city Str ) ;
+.mk ( -- Person ) [ { \"Paris\" .city 30 .age \"Ada\" .name } Person ] ::
+.mkFromStack ( Str Num -- Person ) [ { .age .name \"Lyon\" .city } Person ] ::
+.upd ( Person -- Person ) [ { \"Grace\" .name dup age>> .age } >> ] ::
+.updPoly ( Person -- Person ) [ [ { \"Berlin\" .city } >> ] call ] ::
+");
+    err(
+        ".Person ( Person .name Str .age Num ) ;\n.bad ( -- Person ) [ { \"Ada\" .name } Person ] ::",
+        "Person is missing field: age",
+    );
+    err(
+        ".Person ( Person .name Str .age Num ) ;\n.bad ( -- Person ) [ { \"Ada\" .name 1 .age 2 .extra } Person ] ::",
+        "Person has no field extra",
+    );
+    err(
+        ".Person ( Person .name Str .age Num ) ;\n.bad ( -- Person ) [ { \"Ada\" .name \"Bob\" .name } Person ] ::",
+        "duplicate field name",
+    );
+    err(
+        ".Person ( Person .name Str .age Num ) ;\n.bad ( -- Person ) [ { \"Ada\" .name \"notnum\" .age } Person ] ::",
+        "type mismatch: expected Num, found Str",
+    );
+    err(
+        ".Person ( Person .name Str .age Num ) ;\n.bad ( Person -- Person ) [ { \"notnum\" .age } >> ] ::",
+        "type mismatch: expected Num, found Str",
+    );
+    err(
+        ".bad ( -- Str ) [ { \"Ada\" .name } ] ::",
+        "expected constructor or '>>' after '}'",
+    );
+}
+
+#[test]
+fn named_signature_parameters_check_and_reject_errors() {
+    ok("\
+.Person ( Person .name Str .age Num ) ;
+.mk ( .name Str .age Num -- Person ) [ { name .name age .age } Person ] ::
+.mixed ( Str .age Num -- Person ) [ { .name age .age } Person ] ::
+.applyTwice ( a. .f ( a -- a ) a -- a ) [ f call f call ] ::
+.inQuote ( .x Num -- ( -- Num ) ) [ [ x ] ] ::
+.Maybe ( a. Nothing | Just a ) ;
+.withDefault ( a. .fallback a ( Maybe a ) -- a ) [
+  Just -> Just>>,
+  Nothing -> drop fallback
+] ::
+.outer ( Num -- Num ) [
+  .inner ( .x Num -- Num ) [ x ] ::
+  inner
+] ::
+");
+    err(
+        ".bad ( .x Num .x Str -- Num ) [ x ] ::",
+        "duplicate definition x",
+    );
+    err(
+        ".bad ( .dup Num -- Num ) [ dup ] ::",
+        "cannot redefine builtin dup",
+    );
+    err(
+        ".bad ( .x Num -- Num ) [ 2 .x = x ] ::",
+        "no variable x",
+    );
+    err(
+        ".bad ( .x Num -- Num ) [ drop x ] ::",
+        "stack underflow",
     );
 }
 

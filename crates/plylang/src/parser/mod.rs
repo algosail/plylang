@@ -383,7 +383,12 @@ impl Parser {
                         depth += 1;
                     }
                 }
-                TokenKind::RParen | TokenKind::RBrack | TokenKind::RAngle => {
+                TokenKind::LBrace => {
+                    if self.skip_balanced(open_pos, &TokenKind::LBrace, &TokenKind::RBrace).is_some() {
+                        depth += 1;
+                    }
+                }
+                TokenKind::RParen | TokenKind::RBrack | TokenKind::RAngle | TokenKind::RBrace => {
                     depth = (depth - 1).max(0);
                 }
                 TokenKind::Export
@@ -987,6 +992,7 @@ impl Parser {
             vis: Vis { foreign: true },
             name,
             scheme,
+            param_names: Vec::new(),
             body: Vec::new(),
             clauses: Vec::new(),
             from_stack: false,
@@ -1000,7 +1006,11 @@ impl Parser {
         let start = self.cur().span;
         let (name_span, name) = self.expect_sym(Error::ExpectedDefinitionName)?;
         self.expect(&TokenKind::LParen, Error::ExpectedLParen)?;
-        let scheme = self.parse_scheme()?;
+        let (scheme, param_names) = if has_body {
+            self.parse_scheme_with_params()?
+        } else {
+            (self.parse_scheme()?, Vec::new())
+        };
         self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
         let (body, clauses) = if has_body {
             let qstart = self.cur().span;
@@ -1020,6 +1030,7 @@ impl Parser {
             vis: Vis::PUBLIC,
             name,
             scheme,
+            param_names,
             body,
             clauses,
             from_stack: !has_body,
@@ -1039,7 +1050,7 @@ impl Parser {
         };
         let (name_span, name) = self.expect_sym(Error::ExpectedDefinitionName)?;
         self.expect(&TokenKind::LParen, Error::ExpectedLParen)?;
-        let scheme = self.parse_scheme()?;
+        let (scheme, param_names) = self.parse_scheme_with_params()?;
         self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
         self.expect(&TokenKind::ColonColon, Error::ExpectedDeclaration)?;
         Ok(Def {
@@ -1048,6 +1059,7 @@ impl Parser {
             vis: Vis::PUBLIC,
             name,
             scheme,
+            param_names,
             body,
             clauses,
             from_stack: false,

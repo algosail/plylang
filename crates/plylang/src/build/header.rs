@@ -508,7 +508,7 @@ fn publish_names(module: &Module) -> HashSet<String> {
 
 fn local_runtime_names(module: &Module) -> HashSet<String> {
     let mut names = HashSet::new();
-    for (item_index, item) in module.items.iter().enumerate() {
+    for item in &module.items {
         match item {
             Item::Data(data) => {
                 for ctor in &data.ctors {
@@ -540,7 +540,7 @@ fn local_runtime_names(module: &Module) -> HashSet<String> {
             Item::Instance(instance) => {
                 for method in &instance.methods {
                     if matches!(method.body, MethodImpl::Quote(_)) {
-                        names.insert(crate::surface::inline_method_word(item_index, &method.name));
+                        names.insert(crate::surface::inline_method_word(instance, &method.name));
                     }
                 }
             }

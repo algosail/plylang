@@ -3593,7 +3593,7 @@ fn inline_instance_method_quotations_work_across_modules_and_interfaces() {
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
-    let synth = crate::surface::inline_method_word(1, "eq");
+    let synth = "ply_inst_Eq_Bool_eq".to_string();
     let eq_js = fs::read_to_string(temp.0.join("dist/Eq.js")).unwrap();
     assert!(
         eq_js.contains(&format!("export function {synth}(")),
@@ -3899,6 +3899,131 @@ if (checkSelective() !== 42) throw new Error(\"selective\");
     .unwrap_or_else(|error| panic!("{}", error.render()));
     let pkg = fs::read_to_string(barrel_pkg.0.join("package.json")).unwrap();
     assert!(pkg.contains("\"./Barrel\""), "{pkg}");
+}
+
+#[test]
+fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_instance_names() {
+    // 1. Stack dump on PL0061 (mid-word) and PL0064 (underflow).
+    let diag = crate::check(
+        &crate::parse(
+            ".f ( Num Str -- Num ) [ drop ] ::\n.bad ( Str -- Num ) [ \"hi\" f ] ::\n",
+            crate::ParseMode::Source,
+        )
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(diag.code, "PL0061");
+    assert!(
+        diag.note
+            .as_deref()
+            .is_some_and(|n| n.contains("stack before term:") && n.contains("Str")),
+        "expected stack dump note, got: {:?}",
+        diag.note
+    );
+
+    let underflow = crate::check(
+        &crate::parse(".bad ( -- Num ) [ drop 1 ] ::\n", crate::ParseMode::Source).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(underflow.code, "PL0064");
+    assert!(
+        underflow
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("stack before term:")),
+        "expected stack dump note, got: {:?}",
+        underflow.note
+    );
+
+    // 2. Hint note on PL0132 (FieldsPrivate).
+    let priv_pkg = Temp::new("fields-private-hint");
+    priv_pkg.write("package.json", &package_json(""));
+    priv_pkg.write(
+        "src/User.ply",
+        "( User, make ) @\n.User ( MkUser .name Str .age Num ) ;\n.make ( -- User ) [ \"Ada\" 42 MkUser ] ::\n",
+    );
+    priv_pkg.write(
+        "src/App.ply",
+        "( read ) @\n\"User\" ( User, make ) ~\n.read ( -- Str ) [ make name>> ] ::\n",
+    );
+    let err = build(&priv_pkg.0).unwrap_err();
+    assert_eq!(err.code, "PL0132", "{}", err.render());
+    assert!(
+        err.render().contains("hint: import User (or its constructor MkUser)"),
+        "{}",
+        err.render()
+    );
+
+    // 3. Duplicate npm package detection (PL0151).
+    let dup = Temp::new("duplicate-npm-pkg");
+    dup.write(
+        "package.json",
+        "{\n  \"name\": \"app\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+    );
+    dup.write(
+        "node_modules/shared/package.json",
+        "{\n  \"name\": \"shared\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Shared.d.ply\", \"default\": \"./dist/Shared.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+    );
+    dup.write(
+        "node_modules/shared/dist/Shared.d.ply",
+        "language 2\n( Token ) @\n.Token ( Token ) ;\n",
+    );
+    dup.write(
+        "node_modules/shared/dist/Shared.js",
+        "export const Token = { $$tag: \"Token\" };\n",
+    );
+    dup.write(
+        "node_modules/dep/package.json",
+        "{\n  \"name\": \"dep\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Dep.d.ply\", \"default\": \"./dist/Dep.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+    );
+    dup.write(
+        "node_modules/dep/node_modules/shared/package.json",
+        "{\n  \"name\": \"shared\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Shared.d.ply\", \"default\": \"./dist/Shared.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+    );
+    dup.write(
+        "node_modules/dep/node_modules/shared/dist/Shared.d.ply",
+        "language 2\n( Token ) @\n.Token ( Token ) ;\n",
+    );
+    dup.write(
+        "node_modules/dep/node_modules/shared/dist/Shared.js",
+        "export const Token = { $$tag: \"Token\" };\n",
+    );
+    dup.write(
+        "node_modules/dep/dist/Dep.d.ply",
+        "language 2\n( make ) @\n\"shared\" ( Token ) ~\n.make ( -- Token ) ::\n",
+    );
+    dup.write(
+        "node_modules/dep/dist/Dep.js",
+        "import { Token } from \"shared\";\nexport function make() { return Token; }\n",
+    );
+    dup.write(
+        "src/Main.ply",
+        "( run ) @\n\"shared\" ( Token ) ~\n\"dep\" ( make ) ~\n.run ( -- Token ) [ make ] ::\n",
+    );
+    let dup_err = build(&dup.0).unwrap_err();
+    assert_eq!(dup_err.code, "PL0151", "{}", dup_err.render());
+    assert!(dup_err.render().contains("duplicate package shared:"), "{}", dup_err.render());
+
+    // 4. Deterministic inline instance method naming: inserting a probe above `#` does not change the exported JS name.
+    let stable = Temp::new("stable-inst-name");
+    stable.write("package.json", &package_json(""));
+    stable.write(
+        "src/Mod.ply",
+        "\
+( Eq, eq ) @
+.Eq ( a. .eq ( a a -- Bool ) ) &
+\"probe above\" < true > [ true ] ?
+( Eq Bool ) [
+  .eq [ drop drop true ]
+] #
+",
+    );
+    build(&stable.0).unwrap_or_else(|e| panic!("{}", e.render()));
+    let js = fs::read_to_string(stable.0.join("dist/Mod.js")).unwrap();
+    assert!(
+        js.contains("export function ply_inst_Eq_Bool_eq("),
+        "expected deterministic name, got:\n{js}"
+    );
 }
 
 fn node(dir: &std::path::Path, script: &str) {

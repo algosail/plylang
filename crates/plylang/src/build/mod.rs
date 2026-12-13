@@ -398,6 +398,7 @@ fn open_session_over(dir: &Path, over: &SessionOver) -> Result<Session, BuildErr
         by_path: HashMap::new(),
         by_module: HashMap::new(),
         exports_cache: HashMap::new(),
+        seen_packages: HashMap::new(),
         topo: Vec::new(),
         surfaces: Vec::new(),
         outputs: Vec::new(),

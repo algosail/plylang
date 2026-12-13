@@ -481,6 +481,7 @@ fn collect_local_completions(
     for item in &module.items {
         if let Item::Def(def) = item {
             if def.span.start <= offset && offset <= def.span.end {
+                collect_param_completions(def, replace, items);
                 collect_locals_in_terms(&def.body, offset, replace, items);
                 for clause in &def.clauses {
                     if clause.span.start <= offset && offset <= clause.span.end {
@@ -488,6 +489,25 @@ fn collect_local_completions(
                     }
                 }
             }
+        }
+    }
+}
+
+fn collect_param_completions(def: &Def, replace: Span, items: &mut Vec<Completion>) {
+    for (index, slot) in def.param_names.iter().enumerate() {
+        if let Some((name, _)) = slot {
+            let detail = def
+                .scheme
+                .effect
+                .input
+                .items
+                .get(index)
+                .map(|t| format!("-- {}", type_string(t)))
+                .unwrap_or_else(|| "parameter".to_string());
+            push(
+                items,
+                entry(name, name, CompletionKind::Word, &detail, "", "0", replace),
+            );
         }
     }
 }
@@ -516,6 +536,7 @@ fn collect_locals_in_terms(
             TermNode::LocalDef(def) => {
                 push(items, def_entry(def, "0", replace));
                 if def.span.start <= offset && offset <= def.span.end {
+                    collect_param_completions(def, replace, items);
                     collect_locals_in_terms(&def.body, offset, replace, items);
                     for clause in &def.clauses {
                         if clause.span.start <= offset && offset <= clause.span.end {
@@ -528,6 +549,13 @@ fn collect_locals_in_terms(
                 if term.span.start <= offset && offset <= term.span.end =>
             {
                 collect_locals_in_terms(inner, offset, replace, items);
+            }
+            TermNode::RecordConstruct { fields, .. } | TermNode::RecordUpdate { fields }
+                if term.span.start <= offset && offset <= term.span.end =>
+            {
+                for field in fields {
+                    collect_locals_in_terms(&field.terms, offset, replace, items);
+                }
             }
             TermNode::Match(clauses) if term.span.start <= offset && offset <= term.span.end => {
                 for clause in clauses {

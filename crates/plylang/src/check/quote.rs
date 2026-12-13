@@ -984,7 +984,11 @@ impl Checker {
         if let Some(ctor_name) = ctor {
             if let Some(ctor) = data.ctors.iter().find(|item| item.name == ctor_name) {
                 if self.constructor_open(&data_name, &ctor.name).is_err() {
-                    return Err(self.error(span, Error::FieldsPrivate(data_name)));
+                    let hint = format!(
+                        "hint: import {} (or its constructor {}) to access its fields",
+                        data_name, ctor.name
+                    );
+                    return Err(self.error(span, Error::FieldsPrivate(data_name)).with_note(hint));
                 }
                 let Some(index) = ctor
                     .names
@@ -1006,7 +1010,11 @@ impl Checker {
         if data.ctors.len() == 1 {
             let ctor = &data.ctors[0];
             if self.constructor_open(&data_name, &ctor.name).is_err() {
-                return Err(self.error(span, Error::FieldsPrivate(data_name)));
+                let hint = format!(
+                    "hint: import {} (or its constructor {}) to access its fields",
+                    data_name, ctor.name
+                );
+                return Err(self.error(span, Error::FieldsPrivate(data_name)).with_note(hint));
             }
             let Some(index) = ctor
                 .names
@@ -1030,7 +1038,11 @@ impl Checker {
         let mut shared = None;
         for ctor in &data.ctors {
             if self.constructor_open(&data_name, &ctor.name).is_err() {
-                return Err(self.error(span, Error::FieldsPrivate(data_name)));
+                let hint = format!(
+                    "hint: import {} (or its constructor {}) to access its fields",
+                    data_name, ctor.name
+                );
+                return Err(self.error(span, Error::FieldsPrivate(data_name)).with_note(hint));
             }
             let Some(index) = ctor
                 .names
@@ -1098,6 +1110,184 @@ impl Checker {
             None => self.effect_var(),
         };
         self.pending_here = Some((stack, output, effect));
+        Ok(output)
+    }
+
+    /// Resolve a constructor name for `{ ... } Ctor` construction.
+    pub(super) fn resolve_record_ctor(
+        &self,
+        ctor_span: Span,
+        name: &str,
+    ) -> Result<(String, super::DataType, super::CtorInfo), Diagnostic> {
+        let Some(word) = self.ctor_words.get(name) else {
+            return Err(self.error(ctor_span, Error::UndefinedWord(name.to_string())));
+        };
+        let data_name = word.type_name.clone();
+        let Some(data) = self.datas.get(&data_name).cloned() else {
+            return Err(self.error(ctor_span, Error::UndefinedWord(name.to_string())));
+        };
+        let canon = self.canonical(name);
+        let Some(ctor) = data.ctors.iter().find(|item| item.name == canon).cloned() else {
+            return Err(self.error(ctor_span, Error::UndefinedWord(name.to_string())));
+        };
+        if self.constructor_open(&data_name, &ctor.name).is_err() {
+            let hint = format!(
+                "hint: import {} (or its constructor {}) to access its fields",
+                data_name, ctor.name
+            );
+            return Err(self
+                .error(ctor_span, Error::FieldsPrivate(data_name))
+                .with_note(hint));
+        }
+        Ok((data_name, data, ctor))
+    }
+
+    /// Validate that `fields` cover every declared named field of `ctor` with no unknown fields.
+    pub(super) fn validate_record_ctor_fields(
+        &self,
+        ctor_span: Span,
+        ctor: &super::CtorInfo,
+        fields: &[crate::ast::RecordField],
+    ) -> Result<Vec<usize>, Diagnostic> {
+        let mut indices = Vec::with_capacity(fields.len());
+        let mut covered = vec![false; ctor.fields.len()];
+        for field in fields {
+            let Some(index) = ctor
+                .names
+                .iter()
+                .position(|declared| declared.as_deref() == Some(field.name.as_str()))
+            else {
+                return Err(self.error(
+                    field.name_span,
+                    Error::NoSuchField {
+                        type_name: ctor.name.clone(),
+                        name: field.name.clone(),
+                    },
+                ));
+            };
+            covered[index] = true;
+            indices.push(index);
+        }
+        let mut missing = Vec::new();
+        for (index, was_covered) in covered.iter().enumerate() {
+            if !was_covered {
+                let label = ctor
+                    .names
+                    .get(index)
+                    .and_then(|n| n.clone())
+                    .unwrap_or_else(|| format!("field#{index}"));
+                missing.push(label);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(self.error(
+                ctor_span,
+                Error::MissingRecordFields {
+                    ctor: ctor.name.clone(),
+                    fields: missing,
+                },
+            ));
+        }
+        Ok(indices)
+    }
+
+    /// `{ expr .field ... } Ctor` evaluates each field expression against the current stack,
+    /// pops its value, checks completeness and types, and pushes the constructed record.
+    pub(super) fn check_record_construct(
+        &mut self,
+        _span: Span,
+        ctor_name: &str,
+        ctor_span: Span,
+        fields: &[crate::ast::RecordField],
+        stack_in: StackId,
+    ) -> Result<StackId, Diagnostic> {
+        let (data_name, data, ctor) = self.resolve_record_ctor(ctor_span, ctor_name)?;
+        let indices = self.validate_record_ctor_fields(ctor_span, &ctor, fields)?;
+        let type_args: Vec<TyId> = data.params.iter().map(|_| self.ty_var()).collect();
+        let field_tys = self.instantiate_fields(&data.params, &type_args, &ctor.fields);
+        let mut stack = stack_in;
+        for (field, index) in fields.iter().zip(indices) {
+            stack = self.check_terms(&field.terms, stack)?;
+            let (rest, val_ty) = self.pop_slot(stack, field.name_span)?;
+            self.unify_ty(val_ty, field_tys[index])
+                .map_err(|message| self.error(field.name_span, message))?;
+            self.settle_ready_fields()?;
+            self.settle_deferred_quotes()?;
+            self.settle_ready_fields()?;
+            stack = rest;
+        }
+        let result_ty = self.ty_ctor(&data_name, type_args);
+        let output = self.stack_cons(stack, result_ty);
+        let effect = match self.ambient {
+            Some(effect) => effect,
+            None => self.effect_var(),
+        };
+        self.pending_here = Some((stack_in, output, effect));
+        Ok(output)
+    }
+
+    /// `{ expr .field ... } >>` evaluates each field expression against the current stack
+    /// (with the target record accessible on top), pops each field value, then updates the
+    /// target record in one shot.
+    pub(super) fn check_record_update(
+        &mut self,
+        span: Span,
+        fields: &[crate::ast::RecordField],
+        stack_in: StackId,
+    ) -> Result<StackId, Diagnostic> {
+        let mut stack = stack_in;
+        let mut evaluated = Vec::with_capacity(fields.len());
+        for field in fields {
+            stack = self.check_terms(&field.terms, stack)?;
+            let val_ref = self.refinement_of(stack);
+            let (rest, val_ty) = self.pop_slot(stack, field.name_span)?;
+            evaluated.push((field.name.clone(), field.name_span, val_ty, val_ref));
+            stack = rest;
+        }
+        let mut ctor = self.refinement_of(stack);
+        let (rest, base_ty) = self.pop_slot(stack, span)?;
+        let exposed = self.expose(base_ty);
+        if matches!(self.tys[exposed.0 as usize], TyNode::Var | TyNode::Template) {
+            for (name, name_span, val_ty, _) in evaluated {
+                self.deferred_fields.push(DeferredField {
+                    span: name_span,
+                    stack,
+                    output: None,
+                    base: base_ty,
+                    name,
+                    field: val_ty,
+                    ctor: ctor.clone(),
+                });
+            }
+        } else {
+            for (name, name_span, val_ty, val_ref) in evaluated {
+                let Some((field_ty, field_idx)) = self.product_field(
+                    base_ty,
+                    &name,
+                    name_span,
+                    ctor.as_ref().map(|r| r.tag.as_str()),
+                )?
+                else {
+                    return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
+                };
+                self.unify_ty(val_ty, field_ty)
+                    .map_err(|message| self.error(name_span, message))?;
+                if let (Some(ref mut r), Some(idx)) = (&mut ctor, field_idx) {
+                    if idx < r.fields.len() {
+                        r.fields[idx] = val_ref;
+                    }
+                }
+            }
+        }
+        let output = self.stack_cons(rest, base_ty);
+        if let Some(ctor) = ctor {
+            self.note_refine(output, ctor);
+        }
+        let effect = match self.ambient {
+            Some(effect) => effect,
+            None => self.effect_var(),
+        };
+        self.pending_here = Some((stack_in, output, effect));
         Ok(output)
     }
 

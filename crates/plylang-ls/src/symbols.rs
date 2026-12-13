@@ -259,6 +259,11 @@ fn collect_exec_symbols(source: &str, terms: &[Term], out: &mut Vec<serde_json::
             TermNode::Quote(inner) | TermNode::Array(inner) => {
                 collect_exec_symbols(source, inner, out);
             }
+            TermNode::RecordConstruct { fields, .. } | TermNode::RecordUpdate { fields } => {
+                for field in fields {
+                    collect_exec_symbols(source, &field.terms, out);
+                }
+            }
             TermNode::Match(clauses) => {
                 for clause in clauses {
                     collect_exec_symbols(source, &clause.body, out);

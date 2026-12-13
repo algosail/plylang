@@ -210,6 +210,11 @@ pub enum Value {
         name: String,
         value: LocalId,
     },
+    /// Update several named product fields in a single object spread.
+    SetProps {
+        base: LocalId,
+        fields: Vec<(String, LocalId)>,
+    },
     /// JavaScript array, index 0 at the left.
     Array(Vec<LocalId>),
     /// Class dictionary. A method is the implementing word, or a closure that
@@ -777,6 +782,13 @@ fn render_value(value: &Value) -> String {
             local_name(*base),
             local_name(*value)
         ),
+        Value::SetProps { base, fields } => {
+            let mut parts = vec![format!("...{}", local_name(*base))];
+            for (name, id) in fields {
+                parts.push(format!("{name}: {}", local_name(*id)));
+            }
+            format!("({{ {} }})", parts.join(", "))
+        }
         Value::Array(items) => {
             let list = items
                 .iter()
@@ -909,6 +921,7 @@ fn collect_value(value: &Value, names: &mut Vec<String>) {
         | Value::Index { .. }
         | Value::Prop { .. }
         | Value::SetProp { .. }
+        | Value::SetProps { .. }
         | Value::Array(_)
         | Value::Var(_)
         | Value::Read(_)
@@ -1184,6 +1197,13 @@ fn write_anf_value(
             local_name(*base),
             local_name(*value)
         ),
+        Value::SetProps { base, fields } => {
+            write!(formatter, "({{ ...{}", local_name(*base))?;
+            for (name, id) in fields {
+                write!(formatter, ", {name}: {}", local_name(*id))?;
+            }
+            write!(formatter, " }})")
+        }
         Value::Array(items) => {
             write!(formatter, "[")?;
             for (index, id) in items.iter().enumerate() {

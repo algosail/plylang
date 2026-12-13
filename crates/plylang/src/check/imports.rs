@@ -1162,6 +1162,13 @@ pub(super) fn unready_mention(
                     return Some(found);
                 }
             }
+            TermNode::RecordConstruct { fields, .. } | TermNode::RecordUpdate { fields } => {
+                for field in fields {
+                    if let Some(found) = unready_mention(&field.terms, unready, graph) {
+                        return Some(found);
+                    }
+                }
+            }
             TermNode::Match(clauses) => {
                 for clause in clauses {
                     if let Some(found) = unready_mention(&clause.body, unready, graph) {
@@ -1240,6 +1247,11 @@ pub(super) fn collect_var_uses(
             }
             TermNode::Quote(inner) | TermNode::Array(inner) => {
                 collect_var_uses(inner, var_names, vars, calls);
+            }
+            TermNode::RecordConstruct { fields, .. } | TermNode::RecordUpdate { fields } => {
+                for field in fields {
+                    collect_var_uses(&field.terms, var_names, vars, calls);
+                }
             }
             TermNode::Match(clauses) => {
                 for clause in clauses {

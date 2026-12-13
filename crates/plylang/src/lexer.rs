@@ -134,6 +134,8 @@ impl<'a> Lexer<'a> {
             ')' => TokenKind::RParen,
             '[' => TokenKind::LBrack,
             ']' => TokenKind::RBrack,
+            '{' => TokenKind::LBrace,
+            '}' => TokenKind::RBrace,
             ':' if self.peek() == Some(':') => {
                 self.bump();
                 TokenKind::ColonColon
@@ -572,19 +574,21 @@ mod tests {
                 "Field(\"Sum\")".to_string(),
             ]
         );
-        for source in [
-            "+city",
-            "+ city",
-            "+",
-            "+1",
-            "+=",
-            "++",
-            "{ name: 1 }",
-            "}",
-        ] {
+        for source in ["+city", "+ city", "+", "+1", "+=", "++"] {
             let error = tokenize(source).unwrap_err();
             assert_eq!(error.message, "unexpected character", "{source}");
         }
+        assert_eq!(
+            spell("{ 1 .a } >>"),
+            vec![
+                "LBrace".to_string(),
+                "Number(\"1\")".to_string(),
+                "Sym(\"a\")".to_string(),
+                "RBrace".to_string(),
+                "RAngle".to_string(),
+                "RAngle".to_string(),
+            ]
+        );
         assert!(kinds.iter().any(|kind| kind == "Dot"));
         assert!(kinds.iter().any(|kind| kind == "All"));
         assert_eq!(

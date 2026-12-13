@@ -1656,9 +1656,114 @@ if (pair[0] !== 21 || pair[1] !== 5) throw new Error("dip " + pair);
 fn javascript_rejects_a_record() {
     let braces =
         parse(".bad ( -- Str ) [ { name: \"Ada\" } ] ::\n", ParseMode::Source).unwrap_err();
-    assert_eq!(braces.message, "unexpected character");
+    assert_eq!(braces.message, "expected term");
     let plus = parse(".bad ( Int -- Int ) [ +city ] ::\n", ParseMode::Source).unwrap_err();
     assert_eq!(plus.message, "unexpected character");
+}
+
+#[test]
+fn record_construct_and_multi_field_update_run_under_node() {
+    let src = "\
+.User ( User .id Str .name Str .age Num .role Str ) ;
+.add ( Num Num -- Num ) **
+
+.makeUser ( Str -- User ) [
+  {
+    dup .id
+    \"Ada\" .name
+    42 .age
+    .role
+  } User
+] ::
+
+.reordered ( -- User ) [
+  {
+    \"admin\" .role
+    37 .age
+    \"Grace\" .name
+    \"u2\" .id
+  } User
+] ::
+
+.promote ( User -- User ) [
+  {
+    \"lead\" .role
+    dup age>> 1 add .age
+  } >>
+] ::
+
+.inQuote ( ( -- User ) -- User ) [
+  call { \"guest\" .role 10 .age } >>
+] ::
+";
+    let code = js(src);
+    assert!(
+        code.contains("{ ...v") && code.contains("role:") && code.contains("age:"),
+        "expected single object spread in JS:\n{code}"
+    );
+    run(
+        src,
+        r#"
+function add(a, b) { return a + b; }
+const u1 = makeUser("u1");
+if (u1.$$tag !== "User" || u1.id !== "u1" || u1.name !== "Ada" || u1.age !== 42 || u1.role !== "u1") {
+  throw new Error("u1: " + JSON.stringify(u1));
+}
+const u2 = reordered();
+if (u2.id !== "u2" || u2.name !== "Grace" || u2.age !== 37 || u2.role !== "admin") {
+  throw new Error("u2: " + JSON.stringify(u2));
+}
+const u3 = promote(u2);
+if (u3.id !== "u2" || u3.name !== "Grace" || u3.age !== 38 || u3.role !== "lead" || u2.age !== 37) {
+  throw new Error("u3: " + JSON.stringify(u3));
+}
+const u4 = inQuote(() => u2);
+if (u4.role !== "guest" || u4.age !== 10 || u4.name !== "Grace") {
+  throw new Error("u4: " + JSON.stringify(u4));
+}
+"#,
+    );
+}
+
+#[test]
+fn named_signature_parameters_lower_with_zero_overhead_and_run_under_node() {
+    let src = "\
+.Person ( Person .name Str .age Num ) ;
+.add ( Num Num -- Num ) **
+
+.mkPerson ( .name Str .age Num -- Person ) [
+  { name .name age .age } Person
+] ::
+
+.addBonus ( Num .bonus Num -- Num ) [
+  bonus add
+] ::
+
+.applyTwice ( a. .f ( a -- a ) a -- a ) [
+  f call f call
+] ::
+
+.makeAdder ( .base Num -- ( Num -- Num ) ) [
+  [ base add ]
+] ::
+";
+    let code = js(src);
+    assert!(
+        code.contains("export function mkPerson(v0, v1) {\n  const v2 = Person(v0, v1);\n  return v2;\n}"),
+        "expected zero-overhead parameter passing in JS:\n{code}"
+    );
+    run(
+        src,
+        r#"
+function add(a, b) { return a + b; }
+const p = mkPerson("Ada", 42);
+if (p.name !== "Ada" || p.age !== 42) throw new Error("mkPerson");
+if (addBonus(10, 5) !== 15) throw new Error("addBonus");
+if (applyTwice(x => x + 3, 10) !== 16) throw new Error("applyTwice");
+const add7 = makeAdder(7);
+if (add7(5) !== 12) throw new Error("makeAdder");
+"#,
+    );
 }
 
 #[test]

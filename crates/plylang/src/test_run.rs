@@ -51,6 +51,7 @@ function same(left, right) {
 
 function show(value) {
   if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "bigint") return String(value) + "n";
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (typeof value === "function") return "[quotation]";
   if (value === null || value === undefined) return String(value);
@@ -72,31 +73,48 @@ function showStack(values) {
   return "< " + values.map(show).join(" ") + " >";
 }
 
-const report = checks.map((check) => {
+function isThenable(value) {
+  return value !== null
+    && (typeof value === "object" || typeof value === "function")
+    && typeof value.then === "function";
+}
+
+const report = [];
+for (const check of checks) {
   const wantFn = mod[check.want];
   const bodyFn = mod[check.body];
   if (typeof wantFn !== "function" || typeof bodyFn !== "function") {
-    return { ok: false, name: check.name, text: "missing check" };
+    report.push({ ok: false, name: check.name, text: "missing check" });
+    continue;
   }
   let want;
   try {
     want = stack(wantFn(), check.arity);
   } catch (error) {
-    return { ok: false, name: check.name, text: detail(error) };
+    report.push({ ok: false, name: check.name, text: detail(error) });
+    continue;
   }
   let got;
   try {
-    got = stack(bodyFn(), check.arity);
+    let raw = bodyFn();
+    if (check.arity === 1 && isThenable(raw)) {
+      raw = await raw;
+    }
+    got = stack(raw, check.arity);
   } catch (error) {
-    return { ok: false, name: check.name, text: detail(error) };
+    report.push({ ok: false, name: check.name, text: detail(error) });
+    continue;
   }
-  if (same(got, want)) return { ok: true, name: check.name, text: "" };
-  return {
-    ok: false,
-    name: check.name,
-    text: "want " + showStack(want) + "\ngot " + showStack(got),
-  };
-});
+  if (same(got, want)) {
+    report.push({ ok: true, name: check.name, text: "" });
+  } else {
+    report.push({
+      ok: false,
+      name: check.name,
+      text: "want " + showStack(want) + "\ngot " + showStack(got),
+    });
+  }
+}
 writeFileSync(out, JSON.stringify(report));
 "##;
 
@@ -779,6 +797,60 @@ Time   12ms
                     .starts_with(".ply-test-")),
             "temp check directory was left behind"
         );
+    }
+
+    #[test]
+    fn async_promise_checks_await_resolved_and_rejected_values() {
+        let temp = Temp::new("async-checks");
+        temp.write(
+            "package.json",
+            "{\n  \"name\": \"async-checks\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"foreign\": \"foreign\", \"language\": 2 }\n}\n",
+        );
+        temp.write(
+            "foreign/Async.js",
+            "\
+export function later(v) {
+  return new Promise((resolve) => setTimeout(() => resolve(v), 5));
+}
+export function boom() {
+  return Promise.reject(new Error(\"boom!\"));
+}
+",
+        );
+        temp.write(
+            "src/Async.ply",
+            "\
+( Promise, later, boom ) @
+.Promise ( a. ) *
+.later ( a. a -- ( Promise a ) ) **
+.boom ( -- ( Promise Num ) ) **
+
+\"resolves\" < 42 > [ 42 later ] ?
+\"mismatch\" < 42 > [ 99 later ] ?
+\"rejects\" < 1 > [ boom ] ?
+",
+        );
+        let report = super::test_package(&temp.0, "**/*.ply").unwrap();
+        assert_eq!(report.files.len(), 1);
+        let file = &report.files[0];
+        assert!(file.failure.is_none(), "{file:?}");
+        assert_eq!(file.checks.len(), 3);
+        assert!(file.checks[0].ok, "{:?}", file.checks[0]);
+        assert!(!file.checks[1].ok);
+        assert!(file.checks[1].text.contains("want < 42 >\ngot < 99 >"), "{:?}", file.checks[1]);
+        assert!(!file.checks[2].ok);
+        assert!(file.checks[2].text.contains("boom!"), "{:?}", file.checks[2]);
+
+        // Inner type mismatch is rejected at compile time.
+        let bad_ty = crate::check(
+            &crate::parse(
+                ".Promise ( a. ) *\n.later ( a. a -- ( Promise a ) ) **\n\"bad\" < \"hi\" > [ 42 later ] ?\n",
+                crate::ParseMode::Source,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(bad_ty.code, "PL0061");
     }
 
     struct Temp(std::path::PathBuf);

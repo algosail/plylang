@@ -289,6 +289,17 @@ fn walk_terms(terms: &[Term], uses: &mut HashSet<String>) {
                 uses.insert(name.clone());
             }
             TermNode::Quote(inner) | TermNode::Array(inner) => walk_terms(inner, uses),
+            TermNode::RecordConstruct { ctor, fields, .. } => {
+                uses.insert(ctor.clone());
+                for field in fields {
+                    walk_terms(&field.terms, uses);
+                }
+            }
+            TermNode::RecordUpdate { fields } => {
+                for field in fields {
+                    walk_terms(&field.terms, uses);
+                }
+            }
             TermNode::Match(clauses) => {
                 for clause in clauses {
                     for pattern in &clause.patterns {

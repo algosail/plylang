@@ -322,7 +322,7 @@ impl Checker {
             };
             self.import_instance_surface(dep, known)?;
         }
-        for (item_index, item) in known_module.module.items.iter().enumerate() {
+        for item in &known_module.module.items {
             if let Item::Instance(instance) = item {
                 // A head this file kept off `@` is not a type the importer can
                 // name. The interface omits that instance. Importing it would
@@ -332,7 +332,6 @@ impl Checker {
                 }
                 self.declare_instance(
                     instance,
-                    item_index,
                     &known_module.module,
                     false,
                     &key,
@@ -347,7 +346,6 @@ impl Checker {
     pub(super) fn declare_instance(
         &mut self,
         instance: &Instance,
-        item_index: usize,
         module: &Module,
         local: bool,
         origin: &str,
@@ -404,7 +402,7 @@ impl Checker {
         }
         for (name, class) in instance.class_names.iter().zip(&classes) {
             self.declare_class_instance(
-                instance, item_index, module, local, name, class, origin, known, file,
+                instance, module, local, name, class, origin, known, file,
             )?;
         }
         Ok(())
@@ -416,7 +414,6 @@ impl Checker {
     fn declare_class_instance(
         &mut self,
         instance: &Instance,
-        item_index: usize,
         module: &Module,
         local: bool,
         class_name: &str,
@@ -592,7 +589,7 @@ impl Checker {
                     }
                     MethodImpl::Quote(quote_term) => {
                         let synth_name =
-                            crate::surface::inline_method_word(item_index, &method.name);
+                            crate::surface::inline_method_word(instance, &method.name);
                         let (synth_scheme, extra) = self.synthesize_inline_method_scheme(
                             class,
                             method,

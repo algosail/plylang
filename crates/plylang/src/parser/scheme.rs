@@ -1,12 +1,29 @@
+use std::collections::HashSet;
+
 use crate::ast::*;
 use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
+use crate::span::Span;
 use crate::token::TokenKind;
 
 use super::{is_lower, Parser};
 
 impl Parser {
     pub(super) fn parse_scheme(&mut self) -> Result<Scheme, Diagnostic> {
+        let (scheme, _) = self.parse_scheme_inner(false)?;
+        Ok(scheme)
+    }
+
+    pub(super) fn parse_scheme_with_params(
+        &mut self,
+    ) -> Result<(Scheme, Vec<Option<(String, Span)>>), Diagnostic> {
+        self.parse_scheme_inner(true)
+    }
+
+    fn parse_scheme_inner(
+        &mut self,
+        allow_param_names: bool,
+    ) -> Result<(Scheme, Vec<Option<(String, Span)>>), Diagnostic> {
         let vars = self.parse_opt_binders()?;
         let mut constraints = Vec::new();
         loop {
@@ -33,18 +50,21 @@ impl Parser {
             }
             self.expect(&TokenKind::FatArrow, Error::ExpectedFatArrow)?;
         }
-        let input = self.parse_input_stack()?;
+        let (input, param_names) = self.parse_input_stack_inner(allow_param_names)?;
         self.expect(&TokenKind::StackArrow, Error::ExpectedStackArrow)?;
         let output = self.parse_output_stack()?;
-        Ok(Scheme {
-            vars,
-            constraints,
-            effect: StackEffect {
-                input,
-                output,
-                effects: None,
+        Ok((
+            Scheme {
+                vars,
+                constraints,
+                effect: StackEffect {
+                    input,
+                    output,
+                    effects: None,
+                },
             },
-        })
+            param_names,
+        ))
     }
 
     /// Optional `a b.` binders at the start of a scheme, data, synonym, or class header.
@@ -104,18 +124,49 @@ impl Parser {
     }
 
     fn parse_input_stack(&mut self) -> Result<Stack, Diagnostic> {
+        let (stack, _) = self.parse_input_stack_inner(false)?;
+        Ok(stack)
+    }
+
+    fn parse_input_stack_inner(
+        &mut self,
+        allow_param_names: bool,
+    ) -> Result<(Stack, Vec<Option<(String, Span)>>), Diagnostic> {
         let tail = self.parse_tail()?;
         let mut items = Vec::new();
+        let mut param_names: Vec<Option<(String, Span)>> = Vec::new();
+        let mut seen = HashSet::new();
         loop {
             if self.is_tail_token() {
                 return Err(self.error(Error::StackTailNotBottom));
+            }
+            if allow_param_names && matches!(self.cur().kind, TokenKind::Sym(_)) {
+                let span = self.cur().span;
+                let TokenKind::Sym(name) = self.cur().kind.clone() else {
+                    unreachable!()
+                };
+                if name.contains(':') || !is_lower(&name) {
+                    return Err(self.error_at(span, Error::ExpectedDefinitionName));
+                }
+                self.bump();
+                if !seen.insert(name.clone()) {
+                    return Err(self.error_at(span, Error::DuplicateDefinition(name)));
+                }
+                let ty = self.parse_type_item()?;
+                items.push(ty);
+                param_names.push(Some((name, span)));
+                continue;
             }
             if !self.starts_type_item() {
                 break;
             }
             items.push(self.parse_type_item()?);
+            param_names.push(None);
         }
-        Ok(Stack { tail, items })
+        if !param_names.iter().any(|p| p.is_some()) {
+            param_names.clear();
+        }
+        Ok((Stack { tail, items }, param_names))
     }
 
     fn parse_output_stack(&mut self) -> Result<Stack, Diagnostic> {

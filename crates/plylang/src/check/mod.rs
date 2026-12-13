@@ -646,9 +646,9 @@ impl Checker {
             }
         }
         let origin = self.module_key.clone();
-        for (item_index, item) in module.items.iter().enumerate() {
+        for item in &module.items {
             if let Item::Instance(instance) = item {
-                self.declare_instance(instance, item_index, module, true, &origin, &[], "")?;
+                self.declare_instance(instance, module, true, &origin, &[], "")?;
             }
         }
         self.check_closed_surface(module)
@@ -750,10 +750,10 @@ impl Checker {
             }
         }
         let origin = self.module_key.clone();
-        for (item_index, item) in module.items.iter().enumerate() {
+        for item in &module.items {
             if let Item::Instance(instance) = item {
                 if let Err(error) =
-                    self.declare_instance(instance, item_index, module, true, &origin, &[], "")
+                    self.declare_instance(instance, module, true, &origin, &[], "")
                 {
                     errors.push(error);
                 }
@@ -916,9 +916,14 @@ impl Checker {
             }
         };
         if let Err(message) = self.unify_stack(final_stack, empty) {
+            let note = format!(
+                "stack at end of module: {}, expected: {}",
+                self.show_note(final_stack),
+                self.show_note(empty)
+            );
             self.abandon_word();
             self.ambient = saved_ambient;
-            return Err(self.error(last_span, message));
+            return Err(self.error(last_span, message).with_note(note));
         }
         let finished = self
             .finish_deferred_quotes()
@@ -931,13 +936,66 @@ impl Checker {
         Ok(())
     }
 
-    /// The picture and the program both start empty. Their stacks must agree.
+    /// The picture and the program both start empty. Their stacks must agree,
+    /// or a 1-slot `Promise a` body may agree with a 1-slot `a` picture (awaited by `plylang test`).
     fn check_probe(&mut self, probe: &crate::ast::Probe) -> Result<(), Diagnostic> {
         let picture = self.check_program(&probe.picture)?;
         let body = self.check_program(&probe.body)?;
-        self.unify_stack(body, picture)
-            .map_err(|message| self.error(probe.name_span, message))?;
+        if let Some((body_inner, pic_inner)) = self.promise_probe_pair(body, picture) {
+            if let Err(message) = self.unify_ty(body_inner, pic_inner) {
+                let note = format!(
+                    "check stack: {}, expected: {}",
+                    self.show_note(body),
+                    self.show_note(picture)
+                );
+                return Err(self.error(probe.name_span, message).with_note(note));
+            }
+            return Ok(());
+        }
+        if let Err(message) = self.unify_stack(body, picture) {
+            let note = format!(
+                "check stack: {}, expected: {}",
+                self.show_note(body),
+                self.show_note(picture)
+            );
+            return Err(self.error(probe.name_span, message).with_note(note));
+        }
         Ok(())
+    }
+
+    fn promise_probe_pair(&self, body: StackId, picture: StackId) -> Option<(TyId, TyId)> {
+        let (body_tail, body_tys) = self.split_stack_spine(body);
+        let (pic_tail, pic_tys) = self.split_stack_spine(picture);
+        if body_tys.len() != 1 || pic_tys.len() != 1 {
+            return None;
+        }
+        if !matches!(
+            (
+                &self.stacks[body_tail.0 as usize],
+                &self.stacks[pic_tail.0 as usize]
+            ),
+            (StackNode::Empty, StackNode::Empty)
+        ) {
+            return None;
+        }
+        let body_ty = self.expose(body_tys[0]);
+        let pic_ty = self.expose(pic_tys[0]);
+        let TyNode::Ctor(ref name, ref args) = self.tys[body_ty.0 as usize] else {
+            return None;
+        };
+        if args.len() != 1 || !Self::is_promise_ctor_name(name) {
+            return None;
+        }
+        if let TyNode::Ctor(ref pic_name, ref pic_args) = self.tys[pic_ty.0 as usize] {
+            if pic_args.len() == 1 && Self::is_promise_ctor_name(pic_name) {
+                return None;
+            }
+        }
+        Some((args[0], pic_ty))
+    }
+
+    fn is_promise_ctor_name(name: &str) -> bool {
+        name == "Promise" || name.ends_with(":Promise") || name.ends_with("/Promise")
     }
 
     /// Run `terms` from an empty stack. A check may perform effects.
@@ -1010,17 +1068,72 @@ impl Checker {
         let Some(scheme) = self.lookup(&def.name) else {
             return Ok(());
         };
-        self.check_body_with_scheme(def.name_span, &scheme, &def.body, &def.clauses)
+        self.check_body_with_scheme(
+            def.name_span,
+            &scheme,
+            &def.param_names,
+            &def.body,
+            &def.clauses,
+        )
     }
 
     fn check_synth_body(&mut self, synth: &SynthDef) -> Result<(), Diagnostic> {
-        self.check_body_with_scheme(synth.name_span, &synth.scheme, &synth.body, &synth.clauses)
+        self.check_body_with_scheme(
+            synth.name_span,
+            &synth.scheme,
+            &[],
+            &synth.body,
+            &synth.clauses,
+        )
+    }
+
+    pub(super) fn split_stack_spine(&self, stack: StackId) -> (StackId, Vec<TyId>) {
+        let mut items = Vec::new();
+        let mut current = self.find_stack(stack);
+        loop {
+            match self.stacks[current.0 as usize] {
+                StackNode::Cons(rest, ty) => {
+                    items.push(ty);
+                    current = self.find_stack(rest);
+                }
+                _ => break,
+            }
+        }
+        items.reverse();
+        (current, items)
+    }
+
+    pub(super) fn bind_named_params(
+        &mut self,
+        input: StackId,
+        param_names: &[Option<(String, Span)>],
+    ) -> Result<(StackId, HashMap<String, SemScheme>), Diagnostic> {
+        if !param_names.iter().any(|p| p.is_some()) {
+            return Ok((input, HashMap::new()));
+        }
+        let (tail, tys) = self.split_stack_spine(input);
+        let mut body_input = tail;
+        let mut locals = HashMap::new();
+        for (index, ty) in tys.into_iter().enumerate() {
+            if let Some(Some((name, span))) = param_names.get(index) {
+                if self.builtin_words.contains(name) {
+                    return Err(self.error(*span, Error::CannotRedefineBuiltin(name.clone())));
+                }
+                let scheme = self.binding_scheme(ty);
+                self.bind_tys.push((*span, name.clone(), ty));
+                locals.insert(name.clone(), scheme);
+            } else {
+                body_input = self.stack_cons(body_input, ty);
+            }
+        }
+        Ok((body_input, locals))
     }
 
     fn check_body_with_scheme(
         &mut self,
         name_span: Span,
         scheme: &SemScheme,
+        param_names: &[Option<(String, Span)>],
         body: &[Term],
         clauses: &[crate::ast::Clause],
     ) -> Result<(), Diagnostic> {
@@ -1038,11 +1151,20 @@ impl Checker {
         self.enclosing_stacks.clear();
         self.bind_tys.clear();
         self.scoped_ty_vars.push(bound_vars);
-        let scope_mark = self.enter_local_scope(HashMap::new());
+        let (body_input, param_locals) = match self.bind_named_params(input, param_names) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.scoped_ty_vars.pop();
+                self.abandon_word();
+                self.ambient = saved;
+                return Err(error);
+            }
+        };
+        let scope_mark = self.enter_local_scope(param_locals);
         let checked = if clauses.is_empty() {
-            self.check_terms(body, input)
+            self.check_terms(body, body_input)
         } else {
-            self.check_match_clauses(clauses, input, output, name_span)
+            self.check_match_clauses(clauses, body_input, output, name_span)
         };
         let scope_ok = self.leave_local_scope(scope_mark, checked.as_ref().ok().copied(), name_span);
         self.scoped_ty_vars.pop();
@@ -1058,12 +1180,17 @@ impl Checker {
             }
         };
         if let Err(message) = self.unify_stack(stack, output) {
+            let note = format!(
+                "stack at end of word: {}, expected: {}",
+                self.show_note(stack),
+                self.show_note(output)
+            );
             if self.recording_sites && !self.recording {
                 let _ = self.settle_deferred_quotes();
             }
             self.abandon_word();
             self.ambient = saved;
-            return Err(self.error(name_span, message));
+            return Err(self.error(name_span, message).with_note(note));
         }
         let finished = self
             .finish_deferred_quotes()
@@ -1102,6 +1229,12 @@ impl Checker {
             TermNode::Field(name) => self.project_field(term.span, name, stack),
             TermNode::Unpack(name) => self.unpack_ctor(term.span, name, stack),
             TermNode::FieldSet(name) => self.set_field(term.span, name, stack),
+            TermNode::RecordConstruct {
+                ctor,
+                ctor_span,
+                fields,
+            } => self.check_record_construct(term.span, ctor, *ctor_span, fields, stack),
+            TermNode::RecordUpdate { fields } => self.check_record_update(term.span, fields, stack),
             TermNode::Array(elements) => {
                 let ty = self.check_array(elements)?;
                 Ok(self.stack_cons(stack, ty))
@@ -1122,6 +1255,16 @@ impl Checker {
                 self.check_local_synonym(syn)?;
                 Ok(stack)
             }
+        };
+        let result = match result {
+            Err(diag)
+                if diag.note.is_none()
+                    && matches!(diag.code, "PL0061" | "PL0063" | "PL0064") =>
+            {
+                let stack_text = self.show_note(stack);
+                Err(diag.with_note(format!("stack before term: {stack_text}")))
+            }
+            other => other,
         };
         let (after, here) = match &result {
             Ok(after) => (Some(*after), self.pending_here.take()),
@@ -1413,11 +1556,21 @@ impl Checker {
         let saved_top = self.at_module_top;
         self.at_module_top = false;
         self.scoped_ty_vars.push(bound_vars);
-        let scope_mark = self.enter_local_scope(HashMap::new());
+        let (body_input, param_locals) = match self.bind_named_params(input, &def.param_names) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.scoped_ty_vars.pop();
+                self.at_module_top = saved_top;
+                self.ambient = saved_ambient;
+                self.assumptions = saved_assumptions;
+                return Err(error);
+            }
+        };
+        let scope_mark = self.enter_local_scope(param_locals);
         let checked = if def.clauses.is_empty() {
-            self.check_terms(&def.body, input)
+            self.check_terms(&def.body, body_input)
         } else {
-            self.check_match_clauses(&def.clauses, input, output, def.name_span)
+            self.check_match_clauses(&def.clauses, body_input, output, def.name_span)
         };
         let scope_ok =
             self.leave_local_scope(scope_mark, checked.as_ref().ok().copied(), def.name_span);

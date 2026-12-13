@@ -240,6 +240,21 @@ pub enum Error {
     LocalTypeEscapes(String),
     /// A polymorphic/constrained word requires a literal quotation `[ ... ]`.
     PolyWordNeedsQuote(String),
+    /// The same npm package name resolved to two distinct copies in `node_modules`.
+    DuplicatePackage {
+        name: String,
+        first: String,
+        second: String,
+    },
+    /// `{ ...` without a matching `}`.
+    UnterminatedRecord,
+    /// `{ ... }` not followed by a constructor name or `>>`.
+    ExpectedRecordTarget,
+    /// `{ ... } Ctor` omitted one or more fields declared on `Ctor`.
+    MissingRecordFields {
+        ctor: String,
+        fields: Vec<String>,
+    },
 }
 
 impl Error {
@@ -531,6 +546,26 @@ impl Error {
             PolyWordNeedsQuote(name) => (
                 "PL0150",
                 format!("polymorphic word {name} needs a literal quotation"),
+            ),
+            DuplicatePackage {
+                name,
+                first,
+                second,
+            } => (
+                "PL0151",
+                format!("duplicate package {name}: loaded from {first} and {second}"),
+            ),
+            UnterminatedRecord => static_text("PL0152", "unterminated record"),
+            ExpectedRecordTarget => {
+                static_text("PL0153", "expected constructor or '>>' after '}'")
+            }
+            MissingRecordFields { ctor, fields } => (
+                "PL0154",
+                format!(
+                    "{ctor} is missing {}: {}",
+                    noun(fields.len(), "field", "fields"),
+                    fields.join(", ")
+                ),
             ),
         }
     }
@@ -1174,8 +1209,31 @@ mod tests {
                 "polymorphic word addOne needs a literal quotation",
                 "PL0150",
             ),
+            (
+                Error::DuplicatePackage {
+                    name: "@plylang/effect".into(),
+                    first: "/a/node_modules/@plylang/effect".into(),
+                    second: "/b/node_modules/@plylang/effect".into(),
+                },
+                "duplicate package @plylang/effect: loaded from /a/node_modules/@plylang/effect and /b/node_modules/@plylang/effect",
+                "PL0151",
+            ),
+            (Error::UnterminatedRecord, "unterminated record", "PL0152"),
+            (
+                Error::ExpectedRecordTarget,
+                "expected constructor or '>>' after '}'",
+                "PL0153",
+            ),
+            (
+                Error::MissingRecordFields {
+                    ctor: "User".into(),
+                    fields: vec!["email".into(), "role".into()],
+                },
+                "User is missing fields: email, role",
+                "PL0154",
+            ),
         ];
-        assert_eq!(samples.len(), 144);
+        assert_eq!(samples.len(), 148);
         for (error, message, code) in samples {
             assert_eq!(error.code(), code, "{message}");
             assert_eq!(error.message(), message);

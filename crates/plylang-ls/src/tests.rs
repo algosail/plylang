@@ -137,7 +137,7 @@ fn publishes_the_type_diagnostic() {
         .unwrap();
     assert_eq!(
         message,
-        "PL0061: type mismatch: expected Int, found Str\nhttps://github.com/algosail/plylang/blob/main/docs/Errors.md#pl0061"
+        "PL0061: type mismatch: expected Int, found Str\n  stack at end of word: Str, expected: Int\nhttps://github.com/algosail/plylang/blob/main/docs/Errors.md#pl0061"
     );
 
     client

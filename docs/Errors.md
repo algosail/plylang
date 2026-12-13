@@ -1184,3 +1184,35 @@ Fix: unpack or convert the local value before leaving the scope, or declare the 
 A word whose signature carries class constraints (`=>`) must be given a literal quotation `[ ... ]` (either `.NAME ( ... ) [ ... ] ::` or `[ ... ] .NAME ( ... ) ::`) so the compiler can add hidden dictionary parameters.
 
 Fix: write the body as a literal quotation `[ ... ]`, or use a concrete type signature without `=>` when assembling a quotation on the stack.
+
+## PL0151
+
+`duplicate package NAME: loaded from PATH1 and PATH2`
+
+The same package name resolved to two different directories in `node_modules` during a build (for example, a hoisted copy and a nested copy installed at a different version). Loading both would duplicate its nominal types and instances.
+
+Fix: align the dependency version ranges so npm hoists a single copy of `NAME`, then reinstall `node_modules`.
+
+## PL0152
+
+`unterminated record`
+
+A `{` record block reached the end of the file without a matching `}`.
+
+Fix: close the record block with `}` followed by a constructor name (to construct) or `>>` (to update).
+
+## PL0153
+
+`expected constructor or '>>' after '}'`
+
+A `{ ... }` record block must be followed immediately by either a constructor name (e.g. `{ "Ada" .name 42 .age } User`) or `>>` (e.g. `{ 43 .age } >>`).
+
+Fix: write the target constructor name or `>>` directly after `}`.
+
+## PL0154
+
+`CTOR is missing field(s): FIELDS`
+
+A `{ ... } CTOR` record construction omitted one or more fields declared on `CTOR`.
+
+Fix: supply a value for every missing field inside `{ ... }`.

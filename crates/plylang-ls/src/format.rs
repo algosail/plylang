@@ -86,29 +86,73 @@ pub fn format_document(source: &str, options: FormatOptions) -> Option<String> {
         out.push('\n');
         wrote_any = true;
 
-        for piece in line {
-            if let Piece::Token { kind, .. } = piece {
+        let mut idx = 0;
+        while idx < line.len() {
+            if let Piece::Token { kind, span, .. } = &line[idx] {
+                if matches!(kind, TokenKind::RAngle)
+                    && is_record_update_gt_in_line(line, idx, *span)
+                {
+                    idx += 2;
+                    continue;
+                }
                 match kind {
-                    TokenKind::LParen | TokenKind::LBrack | TokenKind::LAngle => depth += 1,
-                    TokenKind::RParen | TokenKind::RBrack | TokenKind::RAngle => {
+                    TokenKind::LParen
+                    | TokenKind::LBrack
+                    | TokenKind::LAngle
+                    | TokenKind::LBrace => depth += 1,
+                    TokenKind::RParen
+                    | TokenKind::RBrack
+                    | TokenKind::RAngle
+                    | TokenKind::RBrace => {
                         depth = depth.saturating_sub(1);
                     }
                     _ => {}
                 }
             }
+            idx += 1;
         }
     }
 
     Some(out)
 }
 
+fn is_record_update_gt_in_line(line: &[Piece], idx: usize, span: Span) -> bool {
+    let prev_is_rbrace = line[..idx]
+        .iter()
+        .rev()
+        .find(|p| matches!(p, Piece::Token { .. }))
+        .is_some_and(|p| matches!(p, Piece::Token { kind: TokenKind::RBrace, .. }));
+    prev_is_rbrace
+        && matches!(
+            line.get(idx + 1),
+            Some(Piece::Token {
+                kind: TokenKind::RAngle,
+                span: nspan,
+                ..
+            }) if span.end == nspan.start
+        )
+}
+
 fn delimiters_balanced(tokens: &[Token]) -> bool {
     let mut stack: Vec<char> = Vec::new();
-    for token in tokens {
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.kind, TokenKind::RAngle)
+            && i > 0
+            && matches!(tokens[i - 1].kind, TokenKind::RBrace)
+            && tokens.get(i + 1).is_some_and(|next| {
+                matches!(next.kind, TokenKind::RAngle) && token.span.end == next.span.start
+            })
+        {
+            i += 2;
+            continue;
+        }
         match token.kind {
             TokenKind::LParen => stack.push('('),
             TokenKind::LBrack => stack.push('['),
             TokenKind::LAngle => stack.push('<'),
+            TokenKind::LBrace => stack.push('{'),
             TokenKind::RParen => {
                 if stack.pop() != Some('(') {
                     return false;
@@ -124,8 +168,14 @@ fn delimiters_balanced(tokens: &[Token]) -> bool {
                     return false;
                 }
             }
+            TokenKind::RBrace => {
+                if stack.pop() != Some('{') {
+                    return false;
+                }
+            }
             _ => {}
         }
+        i += 1;
     }
     stack.is_empty()
 }
@@ -213,7 +263,8 @@ fn count_leading_closers(line: &[Piece]) -> usize {
     for piece in line {
         match piece {
             Piece::Token {
-                kind: TokenKind::RParen | TokenKind::RBrack | TokenKind::RAngle,
+                kind:
+                    TokenKind::RParen | TokenKind::RBrack | TokenKind::RAngle | TokenKind::RBrace,
                 ..
             } => count += 1,
             _ => break,
@@ -251,13 +302,21 @@ fn needs_space(line: &[Piece], prev_idx: usize, curr_idx: usize) -> bool {
                 ..
             },
         ) => {
-            // Empty delimiters stay compact: `()`, `[]`, `<>`.
+            // Empty delimiters stay compact: `()`, `[]`, `<>`, `{}`.
             if matches!(
                 (pk, ck),
                 (TokenKind::LParen, TokenKind::RParen)
                     | (TokenKind::LBrack, TokenKind::RBrack)
                     | (TokenKind::LAngle, TokenKind::RAngle)
+                    | (TokenKind::LBrace, TokenKind::RBrace)
             ) {
+                return false;
+            }
+            // Keep `>>` glued after `}` for multi-field record update `{ ... } >>`.
+            if matches!((pk, ck), (TokenKind::RAngle, TokenKind::RAngle))
+                && pspan.end == cspan.start
+                && is_record_update_gt_in_line(line, prev_idx, *pspan)
+            {
                 return false;
             }
             // No space before comma, except right after `->` (`Just -> ,`).
@@ -333,6 +392,12 @@ mod tests {
         assert_eq!(got, expected);
         // Idempotent!
         assert_eq!(fmt(&got), got);
+
+        let rec = ".f ( User -- User ) [\n{\"Ada\" .name 42 .age} >>\n] ::\n";
+        assert_eq!(
+            fmt(rec),
+            ".f ( User -- User ) [\n  { \"Ada\" .name 42 .age } >>\n] ::\n"
+        );
     }
 
     #[test]

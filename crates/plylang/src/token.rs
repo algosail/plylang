@@ -53,6 +53,10 @@ pub enum TokenKind {
     LBrack,
     /// `]` closes a quotation or match block.
     RBrack,
+    /// `{` opens a record literal or multi-field update.
+    LBrace,
+    /// `}` closes a record literal or multi-field update.
+    RBrace,
     /// `<` opens an array or check picture.
     LAngle,
     /// `>` closes an array or check picture.

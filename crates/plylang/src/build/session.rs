@@ -96,6 +96,8 @@ pub(super) struct Session {
     pub(super) by_path: HashMap<PathBuf, usize>,
     pub(super) by_module: HashMap<String, usize>,
     pub(super) exports_cache: HashMap<PathBuf, HashMap<String, String>>,
+    /// Canonical package root seen for each external npm package name.
+    pub(super) seen_packages: HashMap<String, PathBuf>,
     pub(super) topo: Vec<usize>,
     /// Published JavaScript values of each unit. Empty until `fill_surfaces`.
     pub(super) surfaces: Vec<Vec<String>>,
@@ -938,6 +940,23 @@ impl Session {
                 Error::CannotResolveImport(import_path.to_string()),
             ));
         };
+        let canonical_root = fs::canonicalize(&pkg_root).unwrap_or_else(|_| pkg_root.clone());
+        if let Some(previous) = self.seen_packages.get(name) {
+            if previous != &canonical_root {
+                return Err(self.fail(
+                    from,
+                    span,
+                    Error::DuplicatePackage {
+                        name: name.to_string(),
+                        first: previous.display().to_string(),
+                        second: canonical_root.display().to_string(),
+                    },
+                ));
+            }
+        } else {
+            self.seen_packages
+                .insert(name.to_string(), canonical_root);
+        }
         let exports = self.package_exports(&pkg_root)?;
         let Some(target) = exports.get(&export_key(subpath)).cloned() else {
             return Err(self.fail(
@@ -1421,6 +1440,17 @@ fn collect_runtime(terms: &[Term], names: &mut HashSet<String>) {
                 names.insert(name.clone());
             }
             TermNode::Quote(body) | TermNode::Array(body) => collect_runtime(body, names),
+            TermNode::RecordConstruct { ctor, fields, .. } => {
+                names.insert(ctor.clone());
+                for field in fields {
+                    collect_runtime(&field.terms, names);
+                }
+            }
+            TermNode::RecordUpdate { fields } => {
+                for field in fields {
+                    collect_runtime(&field.terms, names);
+                }
+            }
             TermNode::Match(clauses) => {
                 for clause in clauses {
                     collect_runtime(&clause.body, names);

@@ -20,6 +20,10 @@ impl Parser {
                 self.bump();
                 self.parse_array(start)
             }
+            TokenKind::LBrace => {
+                self.bump();
+                self.parse_record(start)
+            }
             TokenKind::Field(name) => {
                 self.bump();
                 if is_upper(&name) {
@@ -157,6 +161,80 @@ impl Parser {
             terms.push(self.parse_term()?);
         }
         Ok(self.term(start.merge(self.last_span), TermNode::Array(terms)))
+    }
+
+    fn parse_record(&mut self, start: Span) -> Result<Term, Diagnostic> {
+        let mut fields: Vec<RecordField> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut current: Vec<Term> = Vec::new();
+        loop {
+            let checkpoint = self.pos;
+            let doc = self.take_doc();
+            if self.eat(&TokenKind::RBrace) {
+                if !current.is_empty() || fields.is_empty() {
+                    return Err(self.error_at(self.last_span, Error::ExpectedFieldName));
+                }
+                break;
+            }
+            if !doc.is_empty() {
+                self.pos = checkpoint;
+            }
+            if self.is_eof() {
+                return Err(self.error_at(start, Error::UnterminatedRecord));
+            }
+            if matches!(self.cur().kind, TokenKind::Sym(_)) && self.classify_sym_form(self.pos).is_none() {
+                let name_span = self.cur().span;
+                let TokenKind::Sym(name) = self.cur().kind.clone() else {
+                    unreachable!()
+                };
+                if name.contains(':') || is_upper(&name) {
+                    return Err(self.error_at(name_span, Error::ExpectedFieldName));
+                }
+                self.bump();
+                if !seen.insert(name.clone()) {
+                    return Err(self.error_at(name_span, Error::DuplicateFieldName));
+                }
+                fields.push(RecordField {
+                    terms: std::mem::take(&mut current),
+                    name,
+                    name_span,
+                });
+                continue;
+            }
+            current.push(self.parse_term()?);
+        }
+        if self.is(TokenKind::RAngle)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|next| {
+                    matches!(next.kind, TokenKind::RAngle) && self.cur().span.end == next.span.start
+                })
+        {
+            self.bump();
+            self.bump();
+            return Ok(self.term(
+                start.merge(self.last_span),
+                TermNode::RecordUpdate { fields },
+            ));
+        }
+        if let TokenKind::Ident(name) = self.cur().kind.clone() {
+            if is_upper(&name) {
+                let ctor_start = self.cur().span;
+                self.bump();
+                let ctor = self.qualify(name);
+                let ctor_span = ctor_start.merge(self.last_span);
+                return Ok(self.term(
+                    start.merge(self.last_span),
+                    TermNode::RecordConstruct {
+                        ctor,
+                        ctor_span,
+                        fields,
+                    },
+                ));
+            }
+        }
+        Err(self.error(Error::ExpectedRecordTarget))
     }
 
     pub(super) fn parse_quote_or_match(&mut self, start: Span) -> Result<Term, Diagnostic> {

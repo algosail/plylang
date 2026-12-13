@@ -243,6 +243,8 @@ pub struct Def {
     pub vis: Vis,
     pub name: String,
     pub scheme: Scheme,
+    /// Optional parameter names parallel to `scheme.effect.input.items` (from `.name Type`).
+    pub param_names: Vec<Option<(String, Span)>>,
     /// Quotation body. Empty for foreign words, interface signatures, clause words, or stack-computed words.
     pub body: Vec<Term>,
     /// Match equation body `[ pat -> body, ... ]`. Non-empty only when `body` is empty.
@@ -399,6 +401,14 @@ pub struct Term {
     pub node: TermNode,
 }
 
+/// One field assignment inside `{ expr .field ... } Ctor` or `{ expr .field ... } >>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordField {
+    pub terms: Vec<Term>,
+    pub name: String,
+    pub name_span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TermNode {
     Word(String),
@@ -412,6 +422,16 @@ pub enum TermNode {
     Unpack(String),
     /// `>>name`. The new value is above the base. The result is a new value.
     FieldSet(String),
+    /// `{ expr .field ... } Ctor` constructs a named-field constructor in one shot.
+    RecordConstruct {
+        ctor: String,
+        ctor_span: Span,
+        fields: Vec<RecordField>,
+    },
+    /// `{ expr .field ... } >>` updates one or more named fields of the record on top of stack.
+    RecordUpdate {
+        fields: Vec<RecordField>,
+    },
     /// `< 1 2 3 >`. The terms are a program on an empty stack.
     Array(Vec<Term>),
     /// `.name [ ( Type ) ] :` pops top of stack and declares a unique variable in current scope.
@@ -1030,12 +1050,33 @@ fn inline_terms(terms: &[Term], indent: usize) -> String {
         .join(" ")
 }
 
+fn record_fields_string(fields: &[RecordField], indent: usize) -> String {
+    let body = fields
+        .iter()
+        .map(|field| {
+            if field.terms.is_empty() {
+                format!(".{}", field.name)
+            } else {
+                format!("{} .{}", inline_terms(&field.terms, indent), field.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{{ {body} }}")
+}
+
 pub fn term_string(term: &Term, indent: usize) -> String {
     match &term.node {
         TermNode::Word(name) => name.clone(),
         TermNode::Field(name) => format!("{name}>>"),
         TermNode::Unpack(name) => format!("{name}>>"),
         TermNode::FieldSet(name) => format!(">>{name}"),
+        TermNode::RecordConstruct { ctor, fields, .. } => {
+            format!("{} {ctor}", record_fields_string(fields, indent))
+        }
+        TermNode::RecordUpdate { fields } => {
+            format!("{} >>", record_fields_string(fields, indent))
+        }
         TermNode::Lit(lit) => lit_string(lit),
         TermNode::VarDecl { name, ty, .. } => match ty {
             Some(ty) => format!(".{name} ( {} ) :", type_string(ty)),

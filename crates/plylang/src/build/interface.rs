@@ -27,7 +27,7 @@ pub(super) fn interface_text(
         out.push('\n');
     }
     let mut emitted_vars = std::collections::HashSet::new();
-    for (item_index, item) in module.items.iter().enumerate() {
+    for item in &module.items {
         if !interface_keeps(module, item) {
             continue;
         }
@@ -75,7 +75,7 @@ pub(super) fn interface_text(
                 out.push('\n');
             }
             Item::Instance(instance) => {
-                push_interface_instance(&mut out, item_index, instance, synth_sigs);
+                push_interface_instance(&mut out, instance, synth_sigs);
             }
             other => {
                 out.push('\n');
@@ -202,14 +202,13 @@ fn push_interface_var(out: &mut String, var: &Var) {
 
 fn push_interface_instance(
     out: &mut String,
-    item_index: usize,
     instance: &Instance,
     synth_sigs: &[(String, String)],
 ) {
     let mut rewritten = instance.clone();
     for binding in &mut rewritten.methods {
         if matches!(binding.body, MethodImpl::Quote(_)) {
-            let synth_name = crate::surface::inline_method_word(item_index, &binding.name);
+            let synth_name = crate::surface::inline_method_word(instance, &binding.name);
             if let Some((_, sig)) = synth_sigs.iter().find(|(n, _)| n == &synth_name) {
                 out.push('\n');
                 out.push_str(&format!(".{synth_name} ( {sig} ) ::\n"));
@@ -237,7 +236,7 @@ fn closed_interface(
         out.push('\n');
     }
     let mut emitted_vars = std::collections::HashSet::new();
-    for (item_index, item) in module.items.iter().enumerate() {
+    for item in &module.items {
         match item {
             Item::Data(data) => {
                 out.push('\n');
@@ -290,7 +289,7 @@ fn closed_interface(
                 out.push('\n');
             }
             Item::Instance(instance) => {
-                push_interface_instance(&mut out, item_index, instance, synth_sigs);
+                push_interface_instance(&mut out, instance, synth_sigs);
             }
             Item::Probe(probe) if probe.example => {
                 out.push('\n');

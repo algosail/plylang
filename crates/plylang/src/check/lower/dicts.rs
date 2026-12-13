@@ -387,6 +387,13 @@ impl Checker {
                 name: name.clone(),
                 value: local(value),
             },
+            Value::SetProps { base, fields } => Value::SetProps {
+                base: local(base),
+                fields: fields
+                    .iter()
+                    .map(|(name, id)| (name.clone(), local(id)))
+                    .collect(),
+            },
             Value::Array(items) => Value::Array(items.iter().map(local).collect()),
             Value::Dict { fields } => Value::Dict {
                 fields: fields

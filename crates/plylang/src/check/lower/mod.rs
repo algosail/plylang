@@ -25,7 +25,7 @@ mod patterns;
 #[cfg(test)]
 mod tests;
 
-use super::{Checker, EffectId, StackId, StackNode, SynthDef, TyId, TyNode};
+use super::{Checker, DeferredField, EffectId, StackId, StackNode, SynthDef, TyId, TyNode};
 
 pub(crate) fn to_anf(module: &Module) -> Result<AnfModule, Diagnostic> {
     super::with_checker(|checker| checker.lower_module(module))
@@ -37,6 +37,8 @@ pub fn javascript(module: &Module) -> Result<String, Diagnostic> {
 
 #[derive(Clone)]
 pub(super) enum LocalEntry {
+    /// Immutable named signature parameter (from `.name Type`). Pushes `LocalId` directly.
+    Param(LocalId),
     /// Mutable local variable (from `.x :` / `.x =`). Reading snapshots via `Value::Read`.
     MutVar(LocalId),
     /// Local word (from `.f ( sig ) [ body ] ::` or `<expr> .f ( sig ) ::`).
@@ -610,27 +612,37 @@ impl Checker {
         self.deferred.clear();
         self.deferred_fields.clear();
         self.enclosing_stacks.clear();
+        let (tail, input_tys) = self.split_stack_spine(input);
+        let mut body_input = tail;
         let mut stack = Vec::new();
-        for ty in self.cons_tys(input) {
+        let mut initial_locals = HashMap::new();
+        let mut initial_env = HashMap::new();
+        for (index, ty) in input_tys.into_iter().enumerate() {
             let id = self.fresh_local();
             self.note_fn(id, ty);
             params.push(id);
-            stack.push(Operand::Local(id));
+            if let Some(Some((name, _))) = def.param_names.get(index) {
+                initial_locals.insert(name.clone(), self.binding_scheme(ty));
+                initial_env.insert(name.clone(), LocalEntry::Param(id));
+            } else {
+                body_input = self.stack_cons(body_input, ty);
+                stack.push(Operand::Local(id));
+            }
         }
         let mut frame = Frame {
             stack,
             params: Vec::new(),
             flexible: false,
             lets: Vec::new(),
-            env: vec![HashMap::new()],
+            env: vec![initial_env],
             diverged: false,
         };
         self.scoped_ty_vars.push(bound_vars);
-        let scope_mark = self.enter_local_scope(HashMap::new());
+        let scope_mark = self.enter_local_scope(initial_locals);
         let lowered = if def.clauses.is_empty() {
-            self.lower_terms(&def.body, input, &mut frame)
+            self.lower_terms(&def.body, body_input, &mut frame)
         } else {
-            self.lower_clauses(&def.clauses, def.name_span, input, output, &mut frame)
+            self.lower_clauses(&def.clauses, def.name_span, body_input, output, &mut frame)
         };
         let scope_ok =
             self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), def.name_span);
@@ -780,6 +792,14 @@ impl Checker {
             }
             TermNode::Unpack(name) => self.lower_unpack(term.span, name, stack, frame)?,
             TermNode::FieldSet(name) => self.lower_set_field(term.span, name, stack, frame)?,
+            TermNode::RecordConstruct {
+                ctor,
+                ctor_span,
+                fields,
+            } => self.lower_record_construct(term.span, ctor, *ctor_span, fields, stack, frame)?,
+            TermNode::RecordUpdate { fields } => {
+                self.lower_record_update(term.span, fields, stack, frame)?
+            }
             TermNode::VarDecl {
                 name,
                 name_span,
@@ -982,15 +1002,25 @@ impl Checker {
             self.assumption_locals.push(id);
             fn_params.push(id);
         }
+        let (tail, input_tys) = self.split_stack_spine(input);
+        let mut body_input = tail;
         let mut sub_stack = Vec::new();
-        for ty in self.cons_tys(input) {
+        let mut param_locals = HashMap::new();
+        let mut param_env = HashMap::new();
+        for (index, ty) in input_tys.into_iter().enumerate() {
             let id = self.fresh_local();
             self.note_fn(id, ty);
             fn_params.push(id);
-            sub_stack.push(Operand::Local(id));
+            if let Some(Some((name, _))) = def.param_names.get(index) {
+                param_locals.insert(name.clone(), self.binding_scheme(ty));
+                param_env.insert(name.clone(), LocalEntry::Param(id));
+            } else {
+                body_input = self.stack_cons(body_input, ty);
+                sub_stack.push(Operand::Local(id));
+            }
         }
         let mut sub_env = frame.env.clone();
-        sub_env.push(HashMap::new());
+        sub_env.push(param_env);
         let mut sub_frame = Frame {
             stack: sub_stack,
             params: Vec::new(),
@@ -1000,11 +1030,11 @@ impl Checker {
             diverged: false,
         };
         self.scoped_ty_vars.push(bound_vars);
-        let scope_mark = self.enter_local_scope(HashMap::new());
+        let scope_mark = self.enter_local_scope(param_locals);
         let lowered = if def.clauses.is_empty() {
-            self.lower_terms(&def.body, input, &mut sub_frame)
+            self.lower_terms(&def.body, body_input, &mut sub_frame)
         } else {
-            self.lower_clauses(&def.clauses, def.name_span, input, output, &mut sub_frame)
+            self.lower_clauses(&def.clauses, def.name_span, body_input, output, &mut sub_frame)
         };
         let scope_ok =
             self.leave_local_scope(scope_mark, lowered.as_ref().ok().copied(), def.name_span);
@@ -1114,6 +1144,183 @@ impl Checker {
             });
             id
         };
+        frame.stack.push(Operand::Local(id));
+        Ok(output)
+    }
+
+    fn lower_record_construct(
+        &mut self,
+        _span: Span,
+        ctor_name: &str,
+        ctor_span: Span,
+        fields: &[crate::ast::RecordField],
+        mut stack: StackId,
+        frame: &mut Frame,
+    ) -> Result<StackId, Diagnostic> {
+        let (data_name, data, ctor) = self.resolve_record_ctor(ctor_span, ctor_name)?;
+        let indices = self.validate_record_ctor_fields(ctor_span, &ctor, fields)?;
+        let type_args: Vec<TyId> = data.params.iter().map(|_| self.ty_var()).collect();
+        let field_tys = self.instantiate_fields(&data.params, &type_args, &ctor.fields);
+        let mut ordered: Vec<Option<LocalId>> = vec![None; ctor.fields.len()];
+        for (field, index) in fields.iter().zip(indices) {
+            if frame.diverged {
+                stack = self.check_terms(&field.terms, stack)?;
+                let (rest, val_ty) = self.pop_slot(stack, field.name_span)?;
+                self.unify_ty(val_ty, field_tys[index])
+                    .map_err(|message| self.error(field.name_span, message))?;
+                stack = rest;
+                continue;
+            }
+            stack = self.lower_terms(&field.terms, stack, frame)?;
+            let (rest, val_ty) = self.pop_slot(stack, field.name_span)?;
+            self.unify_ty(val_ty, field_tys[index])
+                .map_err(|message| self.error(field.name_span, message))?;
+            self.settle_ready_fields()?;
+            if !frame.diverged {
+                let operand = frame.pop_one(self);
+                let id = frame.force_as(self, operand, Some(field_tys[index]))?;
+                ordered[index] = Some(id);
+            }
+            stack = rest;
+        }
+        let result_ty = self.ty_ctor(&data_name, type_args);
+        let output = self.stack_cons(stack, result_ty);
+        if frame.diverged {
+            return Ok(output);
+        }
+        let args: Vec<LocalId> = ordered
+            .into_iter()
+            .map(|slot| slot.expect("validated record field"))
+            .collect();
+        if let Some(LocalEntry::LocalCtor {
+            tag,
+            names,
+            newtype,
+            ..
+        }) = frame
+            .env
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(ctor_name))
+            .cloned()
+        {
+            if newtype {
+                frame.stack.push(Operand::Local(args[0]));
+            } else {
+                let id = self.fresh_local();
+                frame.lets.push(Let {
+                    binds: vec![id],
+                    value: Value::LocalCtor {
+                        tag,
+                        fields: args,
+                        names,
+                        newtype,
+                    },
+                });
+                frame.stack.push(Operand::Local(id));
+            }
+        } else {
+            let id = self.fresh_local();
+            frame.lets.push(Let {
+                binds: vec![id],
+                value: Value::Ctor {
+                    name: ctor_name.to_string(),
+                    fields: args,
+                },
+            });
+            frame.stack.push(Operand::Local(id));
+        }
+        Ok(output)
+    }
+
+    fn lower_record_update(
+        &mut self,
+        span: Span,
+        fields: &[crate::ast::RecordField],
+        mut stack: StackId,
+        frame: &mut Frame,
+    ) -> Result<StackId, Diagnostic> {
+        let mut collected = Vec::with_capacity(fields.len());
+        for field in fields {
+            if frame.diverged {
+                stack = self.check_terms(&field.terms, stack)?;
+                let (rest, val_ty) = self.pop_slot(stack, field.name_span)?;
+                collected.push((field.name.clone(), field.name_span, None, val_ty, None));
+                stack = rest;
+                continue;
+            }
+            stack = self.lower_terms(&field.terms, stack, frame)?;
+            let val_ref = self.refinement_of(stack);
+            let (rest, val_ty) = self.pop_slot(stack, field.name_span)?;
+            let operand = if frame.diverged {
+                None
+            } else {
+                Some(frame.pop_one(self))
+            };
+            collected.push((field.name.clone(), field.name_span, operand, val_ty, val_ref));
+            stack = rest;
+        }
+        let mut ctor = self.refinement_of(stack);
+        let (rest, base_ty) = self.pop_slot(stack, span)?;
+        let exposed = self.expose(base_ty);
+        let mut lowered_fields = Vec::with_capacity(collected.len());
+        if matches!(self.tys[exposed.0 as usize], TyNode::Var | TyNode::Template) {
+            for (name, name_span, operand, val_ty, _) in collected {
+                self.deferred_fields.push(DeferredField {
+                    span: name_span,
+                    stack,
+                    output: None,
+                    base: base_ty,
+                    name: name.clone(),
+                    field: val_ty,
+                    ctor: ctor.clone(),
+                });
+                if let Some(op) = operand {
+                    let id = frame.force_as(self, op, Some(val_ty))?;
+                    lowered_fields.push((name, id));
+                }
+            }
+        } else {
+            for (name, name_span, operand, val_ty, val_ref) in collected {
+                let Some((field_ty, field_idx)) = self.product_field(
+                    base_ty,
+                    &name,
+                    name_span,
+                    ctor.as_ref().map(|r| r.tag.as_str()),
+                )?
+                else {
+                    return Err(self.error(span, Error::ExpectedDataType(self.show_ty(base_ty))));
+                };
+                self.unify_ty(val_ty, field_ty)
+                    .map_err(|message| self.error(name_span, message))?;
+                if let (Some(ref mut r), Some(idx)) = (&mut ctor, field_idx) {
+                    if idx < r.fields.len() {
+                        r.fields[idx] = val_ref;
+                    }
+                }
+                if let Some(op) = operand {
+                    let id = frame.force_as(self, op, Some(field_ty))?;
+                    lowered_fields.push((name, id));
+                }
+            }
+        }
+        let output = self.stack_cons(rest, base_ty);
+        if let Some(ctor) = ctor {
+            self.note_refine(output, ctor);
+        }
+        if frame.diverged {
+            return Ok(output);
+        }
+        let base_op = frame.pop_one(self);
+        let base = frame.force(self, base_op)?;
+        let id = self.fresh_local();
+        frame.lets.push(Let {
+            binds: vec![id],
+            value: Value::SetProps {
+                base,
+                fields: lowered_fields,
+            },
+        });
         frame.stack.push(Operand::Local(id));
         Ok(output)
     }
@@ -1398,6 +1605,12 @@ impl Checker {
     ) -> Result<StackId, Diagnostic> {
         if let Some(entry) = frame.find_env(name) {
             match entry {
+                LocalEntry::Param(param_id) => {
+                    let output = self.instantiate_word(span, name, stack)?.1;
+                    frame.stack.push(Operand::Local(param_id));
+                    self.note_returned(output, frame);
+                    return Ok(output);
+                }
                 LocalEntry::MutVar(var_id) => {
                     let output = self.instantiate_word(span, name, stack)?.1;
                     let snap = self.fresh_local();

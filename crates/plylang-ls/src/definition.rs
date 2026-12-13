@@ -336,6 +336,11 @@ fn local_binder(module: &Module, offset: u32, name: &str) -> Option<Span> {
                         }
                     }
                 }
+                for param in def.param_names.iter().flatten() {
+                    if param.0 == name {
+                        return Some(param.1);
+                    }
+                }
             }
             Item::Exec(terms) => {
                 if let Some(span) = binders_in(terms, offset, name) {
@@ -400,10 +405,23 @@ fn binder_in(term: &Term, offset: u32, name: &str) -> Option<Span> {
                         }
                     }
                 }
+                for param in def.param_names.iter().flatten() {
+                    if param.0 == name {
+                        return Some(param.1);
+                    }
+                }
             }
             None
         }
         TermNode::Array(inner) => binders_in(inner, offset, name),
+        TermNode::RecordConstruct { fields, .. } | TermNode::RecordUpdate { fields } => {
+            for field in fields {
+                if let Some(span) = binders_in(&field.terms, offset, name) {
+                    return Some(span);
+                }
+            }
+            None
+        }
         _ => None,
     }
 }

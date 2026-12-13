@@ -80,6 +80,18 @@ impl Parser {
             if kind == open {
                 depth += 1;
             } else if kind == close {
+                // Skip `{ ... } >>` when scanning balanced `< ... >`.
+                if matches!(close, TokenKind::RAngle)
+                    && cursor > 0
+                    && matches!(self.tokens[cursor - 1].kind, TokenKind::RBrace)
+                    && self.tokens.get(cursor + 1).is_some_and(|next| {
+                        matches!(next.kind, TokenKind::RAngle)
+                            && self.tokens[cursor].span.end == next.span.start
+                    })
+                {
+                    cursor += 2;
+                    continue;
+                }
                 if depth == 0 {
                     return None;
                 }
