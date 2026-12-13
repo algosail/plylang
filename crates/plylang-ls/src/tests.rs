@@ -408,9 +408,10 @@ fn completes_a_record_field() {
     assert!(triggers.iter().any(|item| item == ">"));
     assert!(triggers.iter().any(|item| item == "."));
     assert!(triggers.iter().any(|item| item == ":"));
-    assert!(triggers.iter().any(|item| item == "#"));
-    assert!(triggers.iter().any(|item| item == "@"));
-    assert!(!triggers.iter().any(|item| item == "/"));
+    assert!(triggers.iter().any(|item| item == "/"));
+    assert!(triggers.iter().any(|item| item == "\""));
+    assert!(!triggers.iter().any(|item| item == "#"));
+    assert!(!triggers.iter().any(|item| item == "@"));
     assert!(!triggers.iter().any(|item| item == "="));
 
     client
@@ -1665,7 +1666,7 @@ fn completes_local_variables_and_instance_method_dot_without_double_dot() {
     );
 
     // Complete local variable `.counter :` inside `.useLocal`
-    let local_at = source.find("coun").unwrap() + 4;
+    let local_at = source.rfind("coun").unwrap() + 4;
     let (line, character) = position(source, local_at);
     client
         .sender

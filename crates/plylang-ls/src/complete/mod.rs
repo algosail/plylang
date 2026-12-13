@@ -17,12 +17,15 @@ use plylang::token::{Token, TokenKind};
 
 pub(crate) use walk::{is_import_path, name_space_at, NameSpace};
 
-use fields::{complete_fields, reader_fields};
+use fields::{complete_fields, reader_fields, record_fields, record_targets};
 use items::{
     complete_alias, entry, export_names, import_names, import_paths, instance_classes,
     instance_methods, parsed_module, push, type_names, word_names,
 };
-use walk::{in_comment, is_partial, replace_span, tokens_before, walk_full, Place, Walk};
+use walk::{
+    in_comment, is_import_path_completion, is_partial, replace_span, tokens_before, walk_full,
+    Place, Walk,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompletionKind {
@@ -72,6 +75,9 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
         .and_then(|p| tokens.iter().position(|t| std::ptr::eq(t, p)))
         .unwrap_or_else(|| tokens_before(&tokens, offset, None).len());
     let walked = walk_full(&tokens, cursor_idx);
+    if is_silent_trigger(source, &tokens, offset, cursor_idx, &walked, partial) {
+        return Vec::new();
+    }
     let replace = replace_span(source, offset, partial);
     let context = context_of(&tokens, cursor_idx, &walked, partial);
     let mut items = match context {
@@ -110,6 +116,61 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
                     item
                 })
                 .collect()
+        }
+        Context::RecordField {
+            brace_open,
+            ctor,
+            seen,
+        } => {
+            let mut items = Vec::new();
+            for (name, detail) in
+                record_fields(path, source, brace_open, ctor.as_deref(), &seen)
+            {
+                let insert = format!(".{name}");
+                push(
+                    &mut items,
+                    entry(
+                        &name,
+                        &insert,
+                        CompletionKind::Field,
+                        &detail,
+                        "",
+                        "0",
+                        replace,
+                    ),
+                );
+            }
+            items
+        }
+        Context::RecordTarget { brace_open, seen } => {
+            let mut items = Vec::new();
+            for (ctor, detail) in record_targets(path, source, brace_open, &seen) {
+                push(
+                    &mut items,
+                    entry(
+                        &ctor,
+                        &ctor,
+                        CompletionKind::Constructor,
+                        &detail,
+                        "",
+                        "0",
+                        replace,
+                    ),
+                );
+            }
+            push(
+                &mut items,
+                entry(
+                    ">>",
+                    ">>",
+                    CompletionKind::Keyword,
+                    "update record fields",
+                    "",
+                    "1",
+                    replace,
+                ),
+            );
+            items
         }
         Context::Word => {
             let module = parsed_module(source, path, offset);
@@ -163,7 +224,90 @@ enum Context {
         classes: Vec<String>,
         seen: Vec<String>,
     },
+    RecordField {
+        brace_open: usize,
+        ctor: Option<String>,
+        seen: Vec<String>,
+    },
+    RecordTarget {
+        brace_open: usize,
+        seen: Vec<String>,
+    },
     Word,
+}
+
+/// Suppress spurious completion popups right after postfix declaration runes (`@`, `#`,
+/// `;`, `::`, `**`, `~`, `==`, `?`, `??`), closing delimiters (`)`, `]`, `}`, `>`),
+/// standalone `:`, or `,` inside bodies/top-level.
+fn is_silent_trigger(
+    source: &str,
+    tokens: &[Token],
+    offset: usize,
+    cursor_idx: usize,
+    walked: &Walk,
+    partial: Option<&Token>,
+) -> bool {
+    if partial.is_some() {
+        return false;
+    }
+    let Some(prev) = cursor_idx.checked_sub(1).and_then(|i| tokens.get(i)) else {
+        return false;
+    };
+    let prev_end = prev.span.end as usize;
+    let directly_after = prev_end == offset;
+    let same_line = prev_end <= offset && !source[prev_end..offset].contains('\n');
+    if directly_after {
+        if matches!(
+            prev.kind,
+            TokenKind::Export
+                | TokenKind::Instance
+                | TokenKind::Data
+                | TokenKind::Import
+                | TokenKind::ColonColon
+                | TokenKind::StarStar
+                | TokenKind::EqEq
+                | TokenKind::Probe
+                | TokenKind::ExampleProbe
+                | TokenKind::RAngle
+                | TokenKind::Arrow
+                | TokenKind::FatArrow
+                | TokenKind::Field(_)
+                | TokenKind::FieldSet(_)
+                | TokenKind::RBrace
+                | TokenKind::RBrack
+                | TokenKind::RParen
+        ) {
+            return true;
+        }
+        if matches!(prev.kind, TokenKind::Colon | TokenKind::Comma)
+            && matches!(
+                walked.state,
+                Place::Body | Place::Top | Place::ProbePicture | Place::Record
+            )
+        {
+            return true;
+        }
+    }
+    if same_line && walked.state == Place::Top {
+        if matches!(
+            prev.kind,
+            TokenKind::Export
+                | TokenKind::Instance
+                | TokenKind::Data
+                | TokenKind::Import
+                | TokenKind::ColonColon
+                | TokenKind::StarStar
+                | TokenKind::EqEq
+                | TokenKind::Probe
+                | TokenKind::ExampleProbe
+                | TokenKind::Type
+                | TokenKind::Star
+                | TokenKind::Class
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn context_of(
@@ -172,10 +316,29 @@ fn context_of(
     walked: &Walk,
     partial: Option<&Token>,
 ) -> Context {
-    if matches!(partial.map(|token| &token.kind), Some(TokenKind::String(_)))
-        && is_import_path(tokens, cursor_idx)
-    {
-        return Context::ImportPath { quoted: true };
+    if matches!(partial.map(|token| &token.kind), Some(TokenKind::String(_))) {
+        if is_import_path_completion(tokens, cursor_idx, walked) {
+            return Context::ImportPath { quoted: true };
+        }
+        return Context::None;
+    }
+    // Typing `.` or `.name` only completes in instance method blocks and `{ ... }` records.
+    if matches!(
+        partial.map(|token| &token.kind),
+        Some(TokenKind::Dot | TokenKind::Sym(_))
+    ) {
+        return match walked.state {
+            Place::InstanceBody => Context::InstanceMethod {
+                classes: walked.classes.clone(),
+                seen: walked.bound.clone(),
+            },
+            Place::Record => Context::RecordField {
+                brace_open: walked.record_open,
+                ctor: walked.record_ctor.clone(),
+                seen: walked.seen.clone(),
+            },
+            _ => Context::None,
+        };
     }
     match walked.state {
         Place::ImportList => Context::ImportName {
@@ -203,7 +366,11 @@ fn context_of(
         Place::Export => Context::Export {
             seen: walked.seen.clone(),
         },
-        Place::Body | Place::ProbePicture | Place::Top => Context::Word,
+        Place::RecordTarget => Context::RecordTarget {
+            brace_open: walked.record_open,
+            seen: walked.seen.clone(),
+        },
+        Place::Body | Place::Record | Place::ProbePicture | Place::Top => Context::Word,
         Place::DataCtor => Context::None,
     }
 }
@@ -212,6 +379,14 @@ fn unclosed_import(source: &str, offset: usize) -> Option<Span> {
     let head = &source[..offset];
     let quote_at = head.rfind('"')?;
     if head[quote_at + 1..].contains('\n') {
+        return None;
+    }
+    // Only treat an unclosed string as an import path when it starts its line.
+    let line_start = head[..quote_at].rfind('\n').map_or(0, |i| i + 1);
+    if !head[line_start..quote_at]
+        .chars()
+        .all(|ch| ch == ' ' || ch == '\t')
+    {
         return None;
     }
     Some(Span::new(quote_at + 1, offset))

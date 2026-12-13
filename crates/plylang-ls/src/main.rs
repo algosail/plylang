@@ -55,10 +55,9 @@ fn serve(connection: Connection) -> Result<(), String> {
                 ":".to_string(),
                 ">".to_string(),
                 "\"".to_string(),
+                "/".to_string(),
                 "(".to_string(),
                 ",".to_string(),
-                "#".to_string(),
-                "@".to_string(),
             ]),
             ..CompletionOptions::default()
         }),

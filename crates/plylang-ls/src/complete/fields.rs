@@ -61,11 +61,18 @@ fn field_edit(source: &str, offset: usize) -> Option<FieldEdit> {
     if name_start < 2 || bytes[name_start - 1] != b'>' || bytes[name_start - 2] != b'>' {
         return None;
     }
-    // `name>>` is a reader. The setter is `>>` that does not follow an ident.
+    // `name>>` is a reader. The setter is `>>` that does not follow an ident or `}` (`{ ... } >>`).
     if name_start >= 3 && is_ident_byte(bytes[name_start - 3]) {
         return None;
     }
     let mark = name_start - 2;
+    let mut prev = mark;
+    while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+        prev -= 1;
+    }
+    if prev > 0 && bytes[prev - 1] == b'}' {
+        return None;
+    }
     let mut name_end = offset;
     while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
         name_end += 1;
@@ -82,7 +89,93 @@ fn in_body(source: &str, hash: usize) -> bool {
         return false;
     };
     let before = tokens_before(&tokens, hash, None);
-    matches!(walk(&before).state, Place::Body | Place::ProbePicture)
+    matches!(walk(&before).state, Place::Body | Place::ProbePicture | Place::Record)
+}
+
+/// Unassigned `.field` names for `{ ... .| } Ctor` or `{ ... .| } >>`.
+pub(super) fn record_fields(
+    path: &Path,
+    source: &str,
+    brace_open: usize,
+    ctor: Option<&str>,
+    seen: &[String],
+) -> Vec<(String, String)> {
+    let env = field_env(path, source, brace_open);
+    let filter = |items: Vec<(String, String)>| -> Vec<(String, String)> {
+        items
+            .into_iter()
+            .filter(|(name, _)| !seen.iter().any(|have| have == name))
+            .collect()
+    };
+    if let Some(ctor_name) = ctor {
+        let bare = ctor_name.rsplit(':').next().unwrap_or(ctor_name);
+        for product in &env.products {
+            if let Some((_, cfields)) = product.ctors.iter().find(|(name, _)| name == bare) {
+                let items = cfields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), plylang::ast::type_string(ty)))
+                    .collect();
+                return filter(items);
+            }
+        }
+    }
+    // Check the record on top of stack right before `{` (handles `{ ... } >>`).
+    let mut probe = String::new();
+    probe.push_str(&source[..brace_open]);
+    probe.push(' ');
+    let marker = probe.len();
+    probe.push_str("dup ");
+    probe.push_str(&source[brace_open..]);
+    let site = marked_site(path, &probe, marker as u32).or_else(|| {
+        let mut fallback = String::new();
+        fallback.push_str(&source[..brace_open]);
+        fallback.push(' ');
+        let fmarker = fallback.len();
+        fallback.push_str("dup\n] ::\n");
+        marked_site(path, &fallback, fmarker as u32)
+    });
+    if let Some(site) = site {
+        if let Some(top) = top_slot(&site.before) {
+            if let Some(fields) = fields_for(top, ctor_at(&site, false), &env) {
+                if !fields.is_empty() {
+                    return filter(fields);
+                }
+            }
+        }
+    }
+    // Fallback to product types mentioned in the enclosing word's signature (handles
+    // left-to-right `{ ... .|` before `} Ctor` has been typed!).
+    filter(signature_fields(path, source, brace_open, &env))
+}
+
+/// Matching named-field constructors for `{ ... } |`.
+pub(super) fn record_targets(
+    path: &Path,
+    source: &str,
+    brace_open: usize,
+    seen: &[String],
+) -> Vec<(String, String)> {
+    let env = field_env(path, source, brace_open);
+    let mut out = Vec::new();
+    for product in &env.products {
+        for (cname, cfields) in &product.ctors {
+            if cfields.is_empty() {
+                continue;
+            }
+            if seen
+                .iter()
+                .all(|field| cfields.iter().any(|(name, _)| name == field))
+            {
+                let detail = cfields
+                    .iter()
+                    .map(|(n, t)| format!(".{n} {}", plylang::ast::type_string(t)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push((cname.clone(), detail));
+            }
+        }
+    }
+    out
 }
 
 /// Fields of the one-constructor type under `>>name`. An unsolved top uses types in this def.

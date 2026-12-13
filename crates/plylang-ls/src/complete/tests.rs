@@ -332,6 +332,35 @@ fn completes_an_import_from_the_package() {
         "{unclosed:?}"
     );
 
+    // Left-to-right typing with auto-closed quotes (no `~` written yet!).
+    let empty_auto = complete("\"\"\n", &path, 0, 1);
+    assert!(
+        empty_auto.iter().any(|item| item.label == "Data/Maybe"),
+        "{empty_auto:?}"
+    );
+    let above_decl = complete("\"Data\"\n\n.use ( Int -- Int ) [ dup ] ::\n", &path, 0, 5);
+    assert!(
+        above_decl.iter().any(|item| item.label == "Data/Maybe"),
+        "{above_decl:?}"
+    );
+    let before_tilde_list = complete("\"Data/Maybe\" ( J )\n", &path, 0, 16);
+    assert!(
+        before_tilde_list.iter().any(|item| item.label == "Just"),
+        "{before_tilde_list:?}"
+    );
+    // Probe names and strings inside bodies do NOT offer module paths.
+    let probe_name = complete("\"Data\" < 1 > [ 1 ] ?\n", &path, 0, 5);
+    assert!(
+        probe_name.iter().all(|item| item.label != "Data/Maybe"),
+        "{probe_name:?}"
+    );
+    let in_body = complete(".f ( -- Str ) [ \"Data\" ] ::\n", &path, 0, 21);
+    assert!(
+        in_body.iter().all(|item| item.label != "Data/Maybe"),
+        "{in_body:?}"
+    );
+    assert!(in_body.is_empty(), "non-import string should not suggest words: {in_body:?}");
+
     let source = "\"Data/Maybe\" ( J ) ~\n";
     let (line, character) = at(source, "J");
     let names = complete(source, &path, line, character);
@@ -943,4 +972,77 @@ fn completes_fields_of_a_type() {
         labels(narrowed_in_quote, "[ 1 >>"),
         vec!["h".to_string(), "w".to_string()]
     );
+}
+
+#[test]
+fn suppresses_spurious_popups_and_completes_records_and_left_to_right_contexts() {
+    let defs = "\
+.Person ( Person .name Str .age Num .city Str ) ;
+.Eq ( a. .eq ( a a -- Bool ) ) &
+.eqNum ( Num Num -- Bool ) [ drop drop true ] ::
+";
+    // 1. Silent after postfix declaration runes on the same line.
+    assert!(labels("( ) @", "@").is_empty());
+    assert!(labels("( ) @ ", "@ ").is_empty());
+    assert!(labels(&format!("{defs}( Eq Num ) [ .eq eqNum ] #"), "#").is_empty());
+    assert!(labels(".f ( Num -- Num ) [ dup ] ::", "::").is_empty());
+    assert!(labels(".f ( Num -- Num ) [ .x : ] ::", ":").is_empty());
+    assert!(labels(".f ( Num -- Num ) [ 1, ] ::", ",").is_empty());
+
+    // 2. Silent when typing `.` or `.name` in declaration/binding positions.
+    assert!(labels(".", ".").is_empty());
+    assert!(labels(".myWord", ".myWord").is_empty());
+    assert!(labels(".f ( . )", ".").is_empty());
+    assert!(labels(".f ( a. )", ".").is_empty());
+    assert!(labels(".Person ( Person . ) ;", "Person .").is_empty());
+    assert!(labels("\"Mod\" ( foo . ) ~", "foo .").is_empty());
+    assert!(labels(".f ( Num -- Num ) [ .myVar ] ::", ".myVar").is_empty());
+
+    // 3. Record literal `{ expr .| } Person` suggests remaining fields with `.field` insert.
+    let rec_ctor = format!("{defs}\n.mk ( -- Person ) [\n  {{ \"Ada\" .name 42 . }} Person\n] ::\n");
+    let (line, col) = at(&rec_ctor, "42 .");
+    let items = complete(&rec_ctor, Path::new("M.ply"), line, col);
+    assert!(items.iter().any(|i| i.label == "age" && i.insert == ".age"), "{items:?}");
+    assert!(items.iter().any(|i| i.label == "city" && i.insert == ".city"), "{items:?}");
+    assert!(items.iter().all(|i| i.label != "name"), "already assigned: {items:?}");
+
+    // 4. Left-to-right `{ "Ada" .|` before `} Person` is typed falls back to signature type `Person`.
+    let rec_ltr = format!("{defs}\n.mk ( -- Person ) [\n  {{ \"Ada\" .name 42 .\n] ::\n");
+    let (line, col) = at(&rec_ltr, "42 .");
+    let ltr_items = complete(&rec_ltr, Path::new("M.ply"), line, col);
+    assert!(ltr_items.iter().any(|i| i.label == "age" && i.insert == ".age"), "{ltr_items:?}");
+    assert!(ltr_items.iter().all(|i| i.label != "name"), "{ltr_items:?}");
+
+    // 5. Record update `person { 42 .| } >>` suggests fields from top of stack; `} >>|` is silent.
+    let rec_upd = format!("{defs}\n.upd ( Person -- Person ) [\n  {{ \"Ada\" .name 42 . }} >>\n] ::\n");
+    let (line, col) = at(&rec_upd, "42 .");
+    let upd_items = complete(&rec_upd, Path::new("M.ply"), line, col);
+    assert!(upd_items.iter().any(|i| i.label == "age" && i.insert == ".age"), "{upd_items:?}");
+    assert!(upd_items.iter().all(|i| i.label != "name"), "{upd_items:?}");
+
+    let rec_gt = format!("{defs}\n.upd ( Person -- Person ) [\n  {{ 42 .age }} >>\n] ::\n");
+    assert!(
+        labels(&rec_gt, "} >>").is_empty(),
+        "multi-field record update `}} >>` must not trigger single-field setter completion"
+    );
+
+    // 6. Right after `}` with space (`{ "Ada" .name } |`) suggests matching constructor + `>>`.
+    let rec_target = format!("{defs}\n.mk ( -- Person ) [\n  {{ \"Ada\" .name }} \n] ::\n");
+    let (line, col) = at(&rec_target, "} ");
+    let targets = complete(&rec_target, Path::new("M.ply"), line, col);
+    assert!(targets.iter().any(|i| i.label == "Person"), "{targets:?}");
+    assert!(targets.iter().any(|i| i.label == ">>"), "{targets:?}");
+
+    // 7. Left-to-right instance head `( Eq | )` before `[ ... ] #` suggests types, not exports.
+    let inst_ltr = format!("{defs}\n( Eq  )\n");
+    let inst_types = labels(&inst_ltr, "( Eq ");
+    assert!(inst_types.iter().any(|l| l == "Person"), "{inst_types:?}");
+    assert!(inst_types.iter().any(|l| l == "Num"), "{inst_types:?}");
+    assert!(inst_types.iter().all(|l| l != "eqNum"), "{inst_types:?}");
+
+    // 8. Export list deduplicates items AFTER cursor too (`( |, eqNum ) @`).
+    let mid_export = format!("( , eqNum ) @\n{defs}");
+    let exp_items = labels(&mid_export, "( ");
+    assert!(exp_items.iter().any(|l| l == "Person"), "{exp_items:?}");
+    assert!(exp_items.iter().all(|l| l != "eqNum"), "{exp_items:?}");
 }
