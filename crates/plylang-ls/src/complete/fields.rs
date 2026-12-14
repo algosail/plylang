@@ -4,6 +4,7 @@ use std::path::Path;
 use plylang::ast::{Item, Module, Scheme, Stack, StackEffect, StackTail, Type};
 use plylang::lexer::tokenize;
 use plylang::span::Span;
+use plylang::token::TokenKind;
 use plylang::{load_provider, mode_from_path, parse, stack_sites, StackAt};
 
 use super::items::{entry, push};
@@ -108,7 +109,7 @@ pub(super) fn record_fields(
             .collect()
     };
     if let Some(ctor_name) = ctor {
-        let bare = ctor_name.rsplit(':').next().unwrap_or(ctor_name);
+        let bare = ctor_name.rsplit('/').next().unwrap_or(ctor_name);
         for product in &env.products {
             if let Some((_, cfields)) = product.ctors.iter().find(|(name, _)| name == bare) {
                 let items = cfields
@@ -131,7 +132,8 @@ pub(super) fn record_fields(
         fallback.push_str(&source[..brace_open]);
         fallback.push(' ');
         let fmarker = fallback.len();
-        fallback.push_str("dup\n] ::\n");
+        fallback.push_str("dup");
+        append_close_body(&mut fallback);
         marked_site(path, &fallback, fmarker as u32)
     });
     if let Some(site) = site {
@@ -188,7 +190,12 @@ fn fields_at(path: &Path, source: &str, edit: &FieldEdit) -> Vec<(String, String
     probe.push_str("dup");
     probe.push(' ');
     probe.push_str(&source[edit.name_end..]);
-    if let Some(site) = marked_site(path, &probe, marker as u32) {
+    let site = marked_site(path, &probe, marker as u32).or_else(|| {
+        let mut closed = probe.clone();
+        append_close_body(&mut closed);
+        marked_site(path, &closed, marker as u32)
+    });
+    if let Some(site) = site {
         // The new value is on top. The product is under it, or on top when the value is not written yet.
         let under = under_top(&site.before).filter(|slot| !is_bottom(slot));
         let slot = under.or_else(|| top_slot(&site.before));
@@ -239,7 +246,11 @@ pub(super) fn reader_fields(path: &Path, source: &str, offset: usize) -> Vec<(St
     let marker = probe.len();
     probe.push_str("dup ");
     probe.push_str(&source[name_end..]);
-    let Some(site) = marked_site(path, &probe, marker as u32) else {
+    let Some(site) = marked_site(path, &probe, marker as u32).or_else(|| {
+        let mut closed = probe.clone();
+        append_close_body(&mut closed);
+        marked_site(path, &closed, marker as u32)
+    }) else {
         return Vec::new();
     };
     let Some(top) = top_slot(&site.before) else {
@@ -336,7 +347,8 @@ fn module_around(path: &Path, source: &str, hash: usize) -> Option<Module> {
     if !head.ends_with('\n') {
         head.push('\n');
     }
-    head.push_str("  dup\n] ::\n");
+    head.push_str("  dup");
+    append_close_body(&mut head);
     if let Ok(module) = parse(&head, mode) {
         return Some(module);
     }
@@ -810,6 +822,58 @@ fn fields_of_type_ctor(
         }
         Type::Fun(_) => Some(Vec::new()),
     }
+}
+
+fn append_close_body(source: &mut String) {
+    let mut delims: Vec<char> = Vec::new();
+    if let Ok(tokens) = tokenize(source) {
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = &tokens[i];
+            match tok.kind {
+                TokenKind::LParen => delims.push(')'),
+                TokenKind::LBrack => delims.push(']'),
+                TokenKind::LBrace => delims.push('}'),
+                TokenKind::LAngle => delims.push('>'),
+                TokenKind::RParen if delims.last() == Some(&')') => {
+                    delims.pop();
+                }
+                TokenKind::RBrack if delims.last() == Some(&']') => {
+                    delims.pop();
+                }
+                TokenKind::RBrace if delims.last() == Some(&'}') => {
+                    delims.pop();
+                }
+                TokenKind::RAngle => {
+                    if i > 0
+                        && matches!(tokens[i - 1].kind, TokenKind::RBrace)
+                        && tokens.get(i + 1).is_some_and(|next| {
+                            matches!(next.kind, TokenKind::RAngle)
+                                && tok.span.end == next.span.start
+                        })
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if delims.last() == Some(&'>') {
+                        delims.pop();
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    source.push(' ');
+    for close in delims.into_iter().rev() {
+        if close == '}' {
+            source.push_str("} >> ");
+        } else {
+            source.push(close);
+            source.push(' ');
+        }
+    }
+    source.push_str("\n;\n");
 }
 
 fn is_ident_start_byte(byte: u8) -> bool {

@@ -33,7 +33,7 @@ fn publishes_the_parse_diagnostic() {
             params: json!({}),
         }))
         .unwrap();
-    let source = "[ dup\n";
+    let source = ".run [ dup\n";
     client
         .sender
         .send(Message::Notification(Notification {
@@ -109,7 +109,7 @@ fn publishes_the_type_diagnostic() {
             params: json!({}),
         }))
         .unwrap();
-    let source = ".f ( Str -- Int ) [\n  dup drop\n] ::\n";
+    let source = ".def f ( Str -- Int )\n  dup drop\n;\n";
     client
         .sender
         .send(Message::Notification(Notification {
@@ -185,7 +185,7 @@ fn hovers_the_stack_scheme() {
             params: json!({}),
         }))
         .unwrap();
-    let source = ".double ( Int -- Int ) [\n  dup drop\n] ::\n";
+    let source = ".def double ( Int -- Int )\n  dup drop\n;\n";
     client
         .sender
         .send(Message::Notification(Notification {
@@ -235,7 +235,7 @@ fn hovers_the_stack_scheme() {
     assert_eq!(contents["kind"].as_str().unwrap(), "markdown");
     assert_eq!(
         contents["value"].as_str().unwrap(),
-        "```ply\n.dup ( ..s a -- ..s a a ) ::\n```\n\nCopies the top value. On `x y` the result is `x y y`.\n\n```ply\nInt\nInt Int\n```"
+        "```ply\n.def dup ( ..s a -- ..s a a ) ;\n```\n\nCopies the top value. On `x y` the result is `x y y`.\n\n```ply\nInt\nInt Int\n```"
     );
 
     client
@@ -245,7 +245,7 @@ fn hovers_the_stack_scheme() {
             method: "textDocument/hover".to_string(),
             params: json!({
                 "textDocument": { "uri": "file:///tmp/M.ply" },
-                "position": { "line": 0, "character": 4 },
+                "position": { "line": 0, "character": 6 },
             }),
         }))
         .unwrap();
@@ -260,7 +260,7 @@ fn hovers_the_stack_scheme() {
         response.result.unwrap()["contents"]["value"]
             .as_str()
             .unwrap(),
-        "```ply\n.double ( Int -- Int ) ::\n```"
+        "```ply\n.def double ( Int -- Int ) ;\n```"
     );
 
     client
@@ -308,7 +308,7 @@ fn completes_a_word() {
             params: json!({}),
         }))
         .unwrap();
-    let source = ".double ( Int -- Int ) [\n  du\n] ::\n";
+    let source = ".def double ( Int -- Int )\n  du\n;\n";
     client
         .sender
         .send(Message::Notification(Notification {
@@ -407,9 +407,9 @@ fn completes_a_record_field() {
         .clone();
     assert!(triggers.iter().any(|item| item == ">"));
     assert!(triggers.iter().any(|item| item == "."));
-    assert!(triggers.iter().any(|item| item == ":"));
     assert!(triggers.iter().any(|item| item == "/"));
     assert!(triggers.iter().any(|item| item == "\""));
+    assert!(!triggers.iter().any(|item| item == ":"));
     assert!(!triggers.iter().any(|item| item == "#"));
     assert!(!triggers.iter().any(|item| item == "@"));
     assert!(!triggers.iter().any(|item| item == "="));
@@ -422,7 +422,7 @@ fn completes_a_record_field() {
         }))
         .unwrap();
     let source =
-        ".Person ( Person .name Str .age Int ) ;\n\n.get ( Person -- Person ) [\n  1 >>\n] ::\n";
+        ".data Person .name Str .age Int ;\n\n.def get ( Person -- Person )\n  1 >>\n;\n";
     client
         .sender
         .send(Message::Notification(Notification {
@@ -533,7 +533,7 @@ fn jumps_to_the_definition() {
             params: json!({}),
         }))
         .unwrap();
-    let source = ".double ( Int -- Int ) [\n  dup double\n] ::\n";
+    let source = ".def double ( Int -- Int )\n  dup double\n;\n";
     client
         .sender
         .send(Message::Notification(Notification {
@@ -579,9 +579,9 @@ fn jumps_to_the_definition() {
     };
     let result = response.result.unwrap();
     assert_eq!(result["uri"], "file:///tmp/M.ply");
-    let decl = source.find(".double").unwrap();
+    let decl = source.find("double").unwrap();
     let (start_line, start_character) = position(source, decl);
-    let (end_line, end_character) = position(source, decl + ".double".len());
+    let (end_line, end_character) = position(source, decl + "double".len());
     assert_eq!(result["range"]["start"]["line"], start_line);
     assert_eq!(result["range"]["start"]["character"], start_character);
     assert_eq!(result["range"]["end"]["line"], end_line);
@@ -651,13 +651,13 @@ fn republishes_an_importer_when_an_export_disappears() {
     std::fs::create_dir_all(root.join("src/Data")).unwrap();
     std::fs::write(
         root.join("package.json"),
-        "{\n  \"ply\": { \"language\": 2, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
+        "{\n  \"ply\": { \"language\": 3, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
     )
     .unwrap();
-    let lib = "( kept ) @\n\n.kept ( Int -- Int ) [\n  dup drop\n] ::\n";
-    let hidden = "() @\n\n.kept ( Int -- Int ) [\n  dup drop\n] ::\n";
-    let app = "( go ) @\n\"Data/Lib\" ( kept ) ~\n\n.go ( Int -- Int ) [\n  kept\n] ::\n";
-    let other = "( id ) @\n\n.id ( Int -- Int ) [\n  dup drop\n] ::\n";
+    let lib = "..def kept ( Int -- Int )\n  dup drop\n;\n";
+    let hidden = ".def kept ( Int -- Int )\n  dup drop\n;\n";
+    let app = ".use \"Data/Lib\" kept ;\n\n..def go ( Int -- Int )\n  kept\n;\n";
+    let other = "..def id ( Int -- Int )\n  dup drop\n;\n";
     std::fs::write(root.join("src/Data/Lib.ply"), lib).unwrap();
     std::fs::write(root.join("src/App.ply"), app).unwrap();
     std::fs::write(root.join("src/Other.ply"), other).unwrap();
@@ -835,7 +835,7 @@ fn publishes_every_word_error_and_hovers_the_next_word() {
             params: json!({}),
         }))
         .unwrap();
-    let source = ".broken ( Int -- Int ) [\n  dup\n] ::\n.later ( Int -- Int ) [\n  dup drop\n] ::\n.also ( Int -- Int ) [\n  swap\n] ::\n";
+    let source = ".def broken ( Int -- Int )\n  dup\n;\n.def later ( Int -- Int )\n  dup drop\n;\n.def also ( Int -- Int )\n  swap\n;\n";
     client
         .sender
         .send(Message::Notification(Notification {
@@ -929,11 +929,11 @@ fn fades_an_unused_import() {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(
         root.join("package.json"),
-        "{\n  \"ply\": { \"language\": 2, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
+        "{\n  \"ply\": { \"language\": 3, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
     )
     .unwrap();
-    let host = "( spare, kept ) @\n\n.spare ( -- Num ) [\n  1\n] ::\n\n.kept ( -- Num ) [\n  1\n] ::\n";
-    let app = "( go ) @\n\"Host\" ( spare, kept ) ~\n\n.go ( -- Num ) [\n  kept\n] ::\n";
+    let host = "..def spare ( -- Num )\n  1\n;\n\n..def kept ( -- Num )\n  1\n;\n";
+    let app = ".use \"Host\" spare kept ;\n\n..def go ( -- Num )\n  kept\n;\n";
     std::fs::write(root.join("src/Host.ply"), host).unwrap();
     std::fs::write(root.join("src/App.ply"), app).unwrap();
     let app_uri = url::Url::from_file_path(root.join("src/App.ply"))
@@ -982,8 +982,8 @@ fn fades_an_unused_import() {
     assert_eq!(diagnostics[0]["severity"], 4);
     assert_eq!(diagnostics[0]["tags"], json!([1]));
     assert_eq!(diagnostics[0]["message"], "unused word spare");
-    assert_eq!(diagnostics[0]["range"]["start"]["line"], 1);
-    let column = app.lines().nth(1).unwrap().find("spare").unwrap() as u64;
+    assert_eq!(diagnostics[0]["range"]["start"]["line"], 0);
+    let column = app.lines().next().unwrap().find("spare").unwrap() as u64;
     let start = diagnostics[0]["range"]["start"]["character"]
         .as_u64()
         .unwrap();
@@ -1022,16 +1022,16 @@ fn a_body_edit_does_not_republish_importers() {
     std::fs::create_dir_all(root.join("src/Data")).unwrap();
     std::fs::write(
         root.join("package.json"),
-        "{\n  \"ply\": { \"language\": 2, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
+        "{\n  \"ply\": { \"language\": 3, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
     )
     .unwrap();
-    let good = "( answer ) @\n\n.answer ( -- Num ) [\n  1\n] ::\n";
-    let body = "( answer ) @\n\n.answer ( -- Num ) [\n  2\n] ::\n";
-    let scheme = "( answer ) @\n\n.answer ( -- Str ) [\n  \"a\"\n] ::\n";
-    let hidden = "() @\n\n.answer ( -- Num ) [\n  1\n] ::\n";
-    let broken = "( answer ) @\n\n.answer ( -- Num ) [\n";
-    let broken_more = "( answer ) @\n\n.answer ( -- Num ) [ [\n";
-    let app = "( go ) @\n\"Data/Lib\" ( answer ) ~\n\n.go ( -- Num ) [\n  answer\n] ::\n";
+    let good = "..def answer ( -- Num )\n  1\n;\n";
+    let body = "..def answer ( -- Num )\n  2\n;\n";
+    let scheme = "..def answer ( -- Str )\n  \"a\"\n;\n";
+    let hidden = ".def answer ( -- Num )\n  1\n;\n";
+    let broken = "..def answer ( -- Num )\n  [\n";
+    let broken_more = "..def answer ( -- Num )\n  [ [\n";
+    let app = ".use \"Data/Lib\" answer ;\n\n..def go ( -- Num )\n  answer\n;\n";
     std::fs::write(root.join("src/Data/Lib.ply"), good).unwrap();
     std::fs::write(root.join("src/App.ply"), app).unwrap();
     let lib_uri = url::Url::from_file_path(root.join("src/Data/Lib.ply"))
@@ -1130,7 +1130,7 @@ fn a_body_edit_does_not_republish_importers() {
     );
     assert_eq!(related["message"], "does not export answer");
     assert_eq!(related["location"]["range"]["start"]["line"], 0);
-    assert_eq!(related["location"]["range"]["start"]["character"], 3);
+    assert_eq!(related["location"]["range"]["start"]["character"], 0);
 
     change(broken);
     let published = drain_diagnostics(&client);
@@ -1255,19 +1255,19 @@ fn stop_server(client: Connection, handle: thread::JoinHandle<Result<(), String>
 #[test]
 fn recovers_after_syntax_and_signature_errors_and_checks_later_words() {
     let (client, handle, _) = start_server();
-    // 1. Word 1 has an unclosed `[` syntax error; word 2 is valid (must support hover);
+    // 1. Word 1 has a syntax error; word 2 is valid (must support hover);
     //    word 3 has a type error (must STILL be reported!).
     let syntax_source = concat!(
-        ".broken ( Int -- Int ) [\n",
-        "  dup\n",
+        ".def broken ( Int -- Int )\n",
+        "  dup )\n",
         "\n",
-        ".healthy ( Int -- Int ) [\n",
+        ".def healthy ( Int -- Int )\n",
         "  dup drop\n",
-        "] ::\n",
+        ";\n",
         "\n",
-        ".alsoBad ( Int -- Int ) [\n",
+        ".def alsoBad ( Int -- Int )\n",
         "  swap\n",
-        "] ::\n",
+        ";\n",
     );
     client
         .sender
@@ -1326,16 +1326,16 @@ fn recovers_after_syntax_and_signature_errors_and_checks_later_words() {
 
     // 2. Signature (`prepare`) error in word 1 must not stop checking word 2 and match arms.
     let sig_source = concat!(
-        ".badSig ( Nope -- Nope ) [\n",
+        ".def badSig ( Nope -- Nope )\n",
         "  dup drop\n",
-        "] ::\n",
+        ";\n",
         "\n",
-        ".Maybe ( a. Just a | Nothing ) ;\n",
+        ".data Maybe a | Just a | Nothing ;\n",
         "\n",
-        ".badArms ( ( Maybe Int ) -- Int ) [\n",
+        ".def badArms ( ( Maybe Int ) -- Int )\n",
         "  Just -> \"wrong\",\n",
         "  Nothing -> \"also wrong\"\n",
-        "] ::\n",
+        ";\n",
     );
     client
         .sender
@@ -1374,12 +1374,12 @@ fn recovers_after_syntax_and_signature_errors_and_checks_later_words() {
 }
 
 #[test]
-fn formats_documents_in_ply_v2_spaced_style() {
+fn formats_documents_in_ply_v3_spaced_style() {
     let (client, handle, init) = start_server();
     assert_eq!(init["capabilities"]["documentFormattingProvider"], json!(true));
 
-    let messy = ".inc (Int--Int) [\n1 add\n]::\n";
-    let expected = ".inc ( Int -- Int ) [\n  1 add\n] ::\n";
+    let messy = ".def inc (Int--Int)\n1 add\n;\n";
+    let expected = ".def inc ( Int -- Int )\n  1 add\n;\n";
     client
         .sender
         .send(Message::Notification(Notification {
@@ -1462,19 +1462,19 @@ fn provides_document_symbols_and_scoped_references() {
     assert_eq!(init["capabilities"]["referencesProvider"], json!(true));
 
     let source = concat!(
-        ".Person ( Person .name Str .age Int ) ;\n",
+        ".data Person .name Str .age Int ;\n",
         "\n",
-        ".greet ( Int -- Int ) [\n",
+        ".def greet ( Int -- Int )\n",
         "  .x :\n",
         "  x\n",
-        "] ::\n",
+        ";\n",
         "\n",
-        ".other ( Int -- Int ) [\n",
+        ".def other ( Int -- Int )\n",
         "  .x :\n",
         "  x greet\n",
-        "] ::\n",
+        ";\n",
         "\n",
-        "\"smoke\" < 1 > [ 1 greet ] ?\n",
+        ".test \"smoke\" < 1 > 1 greet ;\n",
     );
     client
         .sender
@@ -1602,14 +1602,14 @@ fn provides_document_symbols_and_scoped_references() {
 fn completes_local_variables_and_instance_method_dot_without_double_dot() {
     let (client, handle, _) = start_server();
     let source = concat!(
-        ".Show ( a. .show ( a -- Str ) ) &\n",
-        ".Tag ( Tag ) ;\n",
-        "( Show Tag ) [ . ] #\n",
+        ".class Show a .show ( a -- Str ) ;\n",
+        ".data Tag | Tag ;\n",
+        ".impl Show Tag . ;\n",
         "\n",
-        ".useLocal ( Int -- Int ) [\n",
+        ".def useLocal ( Int -- Int )\n",
         "  .counter :\n",
         "  coun\n",
-        "] ::\n",
+        ";\n",
     );
     client
         .sender
@@ -1627,8 +1627,8 @@ fn completes_local_variables_and_instance_method_dot_without_double_dot() {
         .unwrap();
     let _ = drain_diagnostics(&client);
 
-    // Complete after `.` inside `[ . ] #` — textEdit must replace the `.`!
-    let dot_after = source.find("[ . ] #").unwrap() + 3;
+    // Complete after `.` inside `.impl Show Tag . ;` — textEdit must replace the `.`!
+    let dot_after = source.find(". ;").unwrap() + 1;
     let (line, character) = position(source, dot_after);
     client
         .sender

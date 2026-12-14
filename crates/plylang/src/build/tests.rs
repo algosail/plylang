@@ -48,17 +48,14 @@ fn check_buffer_accepts_polymorphic_call_with_an_import() {
     );
     temp.write(
         "src/Data/Lib.ply",
-        r#"( id ) @
-
-.id ( Num -- Num ) [ dup drop ] ::
+        r#"..def id ( Num -- Num ) dup drop ;
 "#,
     );
-    let source = r#"( test, testCons ) @
-"Data/Lib" ( id ) ~
+    let source = r#".use "Data/Lib" id ;
 
-.test ( a (a -- Bool) -- a (a -- Bool) Bool ) [ dup2 call ] ::
+..def test ( a (a -- Bool) -- a (a -- Bool) Bool ) dup2 call ;
 
-.testCons ( a (a -- Bool) -- Bool ) [ cons call ] ::
+..def testCons ( a (a -- Bool) -- Bool ) cons call ;
 "#;
     temp.write("src/App.ply", source);
     super::check_buffer(&temp.0.join("src/App.ply"), source)
@@ -76,10 +73,10 @@ fn check_buffer_accepts_an_imported_constructor() {
     );
     temp.write(
         "src/Data/Maybe.ply",
-        "( Maybe, Nothing, Just ) @\n\n.Maybe ( a. Nothing | Just a ) ;\n",
+        "..data Maybe a | Nothing | Just a ;\n",
     );
     let source =
-        "( wrap ) @\n\"Data/Maybe\" ( Maybe, Just ) ~\n\n.wrap ( a. a -- (Maybe a) ) [ Just ] ::\n";
+        ".use \"Data/Maybe\" Maybe Just ;\n\n..def wrap ( a. a -- (Maybe a) ) Just ;\n";
     temp.write("src/App.ply", source);
     let path = temp.0.join("src/App.ply");
     super::check_buffer(&path, source)
@@ -104,8 +101,8 @@ fn check_buffer_reports_a_dependency_parse_error() {
 "#,
         ),
     );
-    temp.write("src/Data/Maybe.ply", "[ 1\n");
-    let source = "\"Data/Maybe\" ( f ) ~\n\n.use ( Int -- Int ) [ f ] ::\n";
+    temp.write("src/Data/Maybe.ply", "..def f ( Int -- Int ) [ 1\n");
+    let source = ".use \"Data/Maybe\" f ;\n\n..def use ( Int -- Int ) f ;\n";
     temp.write("src/App.ply", source);
     let error = super::check_buffer(&temp.0.join("src/App.ply"), source).unwrap_err();
     assert_eq!(error.code, "PL0051");
@@ -137,20 +134,20 @@ fn open_text_hides_an_export_from_an_importer() {
     );
     temp.write(
         "src/Data/Lib.ply",
-        "( kept ) @\n\n.kept ( Int -- Int ) [ dup drop ] ::\n",
+        "..def kept ( Int -- Int ) dup drop ;\n",
     );
     temp.write(
         "src/Data/Mid.ply",
-        "( kept ) @\n\"Data/Lib\" ( kept ) ~\n\n.pass ( Int -- Int ) [ kept ] ::\n",
+        "..use \"Data/Lib\" kept ;\n\n.def pass ( Int -- Int ) kept ;\n",
     );
-    let app = "( go ) @\n\"Data/Lib\" ( kept ) ~\n\n.go ( Int -- Int ) [ kept ] ::\n";
+    let app = ".use \"Data/Lib\" kept ;\n\n..def go ( Int -- Int ) kept ;\n";
     temp.write("src/App.ply", app);
     let app_path = temp.0.join("src/App.ply");
     let lib_path = temp.0.join("src/Data/Lib.ply");
     let mid_path = temp.0.join("src/Data/Mid.ply");
     super::check_buffer(&app_path, app)
         .unwrap_or_else(|error| panic!("{}", error.render("App.ply", app)));
-    let hidden = "() @\n\n.kept ( Int -- Int ) [ dup drop ] ::\n";
+    let hidden = ".def kept ( Int -- Int ) dup drop ;\n";
     let notes = super::buffer_notes_open(&app_path, app, &[(&lib_path, hidden)]);
     let error = notes.error.expect("missing export");
     assert_eq!(error.code, "PL0091", "{}", error.message);
@@ -158,7 +155,7 @@ fn open_text_hides_an_export_from_an_importer() {
     let lib = fs::canonicalize(&lib_path).unwrap();
     assert!(notes.deps.contains(&lib), "{:?}", notes.deps);
 
-    let through = "( go ) @\n\"Data/Mid\" ( kept ) ~\n\n.go ( Int -- Int ) [ kept ] ::\n";
+    let through = ".use \"Data/Mid\" kept ;\n\n..def go ( Int -- Int ) kept ;\n";
     temp.write("src/App.ply", through);
     let notes = super::buffer_notes_open(&app_path, through, &[(&lib_path, hidden)]);
     let error = notes.error.expect("re-export lost kept");
@@ -175,13 +172,13 @@ fn a_body_error_keeps_the_surface_and_a_parse_error_drops_it() {
         "package.json",
         &package_json(r#""./App": { "ply": "./dist/App.d.ply", "import": "./dist/App.js" }"#),
     );
-    let good = "( answer ) @\n\n.answer ( -- Num ) [ 1 ] ::\n";
-    let body = "( answer ) @\n\n.answer ( -- Num ) [ \"no\" ] ::\n";
-    let helper = "( answer ) @\n\n.helper ( -- Num ) [ 1 ] ::\n\n.answer ( -- Num ) [ helper ] ::\n";
+    let good = "..def answer ( -- Num ) 1 ;\n";
+    let body = "..def answer ( -- Num ) \"no\" ;\n";
+    let helper = ".def helper ( -- Num ) 1 ;\n\n..def answer ( -- Num ) helper ;\n";
     let helper_body =
-        "( answer ) @\n\n.helper ( -- Num ) [ 2 ] ::\n\n.answer ( -- Num ) [ helper ] ::\n";
-    let scheme = "( answer ) @\n\n.answer ( -- Str ) [ \"a\" ] ::\n";
-    let broken = "( answer ) @\n\n[\n";
+        ".def helper ( -- Num ) 2 ;\n\n..def answer ( -- Num ) helper ;\n";
+    let scheme = "..def answer ( -- Str ) \"a\" ;\n";
+    let broken = "..def answer ( -- Num ) [\n";
     let path = temp.0.join("src/App.ply");
     temp.write("src/App.ply", good);
     let ok = super::buffer_notes(&path, good);
@@ -219,10 +216,10 @@ fn an_importer_keeps_the_last_surface_while_a_dependency_does_not_check() {
 "#,
         ),
     );
-    let good = "( answer ) @\n\n.answer ( -- Num ) [ 1 ] ::\n";
-    let broken = "( answer ) @\n\n[\n";
+    let good = "..def answer ( -- Num ) 1 ;\n";
+    let broken = "..def answer ( -- Num ) [\n";
     temp.write("src/Data/Lib.ply", good);
-    let app = "( go ) @\n\"Data/Lib\" ( answer ) ~\n\n.go ( -- Num ) [ answer ] ::\n";
+    let app = ".use \"Data/Lib\" answer ;\n\n..def go ( -- Num ) answer ;\n";
     temp.write("src/App.ply", app);
     let app_path = temp.0.join("src/App.ply");
     let lib_path = temp.0.join("src/Data/Lib.ply");
@@ -282,17 +279,17 @@ fn a_removed_export_points_at_the_module_that_dropped_it() {
         ),
     );
     let hidden =
-        "( other ) @\n\n.other ( Int -- Int ) [ dup drop ] ::\n\n.kept ( Int -- Int ) [ dup drop ] ::\n";
+        "..def other ( Int -- Int ) dup drop ;\n\n.def kept ( Int -- Int ) dup drop ;\n";
     temp.write(
         "src/Data/Lib.ply",
-        "( kept, other ) @\n\n.kept ( Int -- Int ) [ dup drop ] ::\n\n.other ( Int -- Int ) [ dup drop ] ::\n",
+        "..def kept ( Int -- Int ) dup drop ;\n\n..def other ( Int -- Int ) dup drop ;\n",
     );
     temp.write(
         "src/Data/Mid.ply",
-        "( kept ) @\n\"Data/Lib\" ( kept ) ~\n\n.pass ( Int -- Int ) [ dup drop ] ::\n",
+        "..use \"Data/Lib\" kept ;\n\n.def pass ( Int -- Int ) dup drop ;\n",
     );
     let direct =
-        "( go ) @\n\"Data/Lib\" ( kept, other ) ~\n\n.go ( Int -- Int ) [ other ] ::\n";
+        ".use \"Data/Lib\" kept other ;\n\n..def go ( Int -- Int ) other ;\n";
     let app_path = temp.0.join("src/App.ply");
     let lib_path = temp.0.join("src/Data/Lib.ply");
     let mid_path = temp.0.join("src/Data/Mid.ply");
@@ -300,7 +297,7 @@ fn a_removed_export_points_at_the_module_that_dropped_it() {
     let notes = super::buffer_notes_open(&app_path, direct, &[(&lib_path, hidden)]);
     let error = notes.error.expect("missing kept");
     assert_eq!(error.code, "PL0091");
-    assert_eq!(error.message, "~ \"Data/Lib\" does not export kept");
+    assert_eq!(error.message, ".use \"Data/Lib\" does not export kept");
     let kept_at = direct.find("kept").unwrap();
     assert_eq!(error.span.start as usize, kept_at);
     assert_eq!(error.span.end as usize, kept_at + 4);
@@ -308,7 +305,7 @@ fn a_removed_export_points_at_the_module_that_dropped_it() {
     let related = error.related.as_ref().expect("jump");
     assert_eq!(related.path, lib.display().to_string());
     assert_eq!(related.message, "does not export kept");
-    assert_eq!(related.span.start as usize, hidden.find('@').unwrap());
+    assert_eq!(related.span.start as usize, hidden.find("..def").unwrap());
     let other_at = direct.rfind("other").unwrap();
     assert!(
         notes
@@ -320,7 +317,7 @@ fn a_removed_export_points_at_the_module_that_dropped_it() {
     );
     assert!(notes.surface.is_some());
 
-    let through = "( go ) @\n\"Data/Mid\" ( kept ) ~\n\n.go ( Int -- Int ) [ dup drop ] ::\n";
+    let through = ".use \"Data/Mid\" kept ;\n\n..def go ( Int -- Int ) dup drop ;\n";
     temp.write("src/App.ply", through);
     let notes = super::buffer_notes_open(&app_path, through, &[(&lib_path, hidden)]);
     let error = notes.error.expect("re-export lost kept");
@@ -357,11 +354,11 @@ fn check_buffer_reports_a_dependency_read_error() {
         ),
     );
     let maybe = temp.0.join("src/Data/Maybe.ply");
-    temp.write("src/Data/Maybe.ply", ".Maybe ( a. Nothing | Just a ) ;\n");
+    temp.write("src/Data/Maybe.ply", ".data Maybe a | Nothing | Just a ;\n");
     let mut perms = fs::metadata(&maybe).unwrap().permissions();
     perms.set_mode(0o000);
     fs::set_permissions(&maybe, perms).unwrap();
-    let source = "\"Data/Maybe\" ( Maybe ) ~\n\n.use ( a. -- (Maybe a) ) [ Nothing ] ::\n";
+    let source = ".use \"Data/Maybe\" Maybe ;\n\n..def use ( a. -- (Maybe a) ) Nothing ;\n";
     let error = super::check_buffer(&temp.0.join("src/App.ply"), source).unwrap_err();
     let mut perms = fs::metadata(&maybe).unwrap().permissions();
     perms.set_mode(0o644);
@@ -381,10 +378,10 @@ fn check_writes_nothing_and_js_prints_one_module() {
         "package.json",
         &package_json(r#""./App": { "ply": "./dist/App.d.ply", "import": "./dist/App.js" }"#),
     );
-    temp.write("src/App.ply", "( id ) @\n\n.id ( Int -- Int ) [ dup drop ] ::\n");
+    temp.write("src/App.ply", "..def id ( Int -- Int ) dup drop ;\n");
     temp.write(
         "src/Broken.ply",
-        "( bad ) @\n\n.bad ( Int -- Int ) [ \"no\" ] ::\n",
+        "..def bad ( Int -- Int ) \"no\" ;\n",
     );
     let app = temp.0.join("src/App.ply");
     let js = super::javascript_file(&app).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -399,7 +396,7 @@ fn check_writes_nothing_and_js_prints_one_module() {
     assert_eq!(js, written);
 
     let lone = Temp::new("snippet");
-    lone.write("Id.ply", ".id ( Int -- Int ) [ dup drop ] ::\n");
+    lone.write("Id.ply", ".def id ( Int -- Int ) dup drop ;\n");
     let snippet = super::javascript_file(&lone.0.join("Id.ply"))
         .unwrap_or_else(|error| panic!("{}", error.render()));
     assert!(snippet.contains("id"), "{snippet}");
@@ -411,29 +408,29 @@ fn build_drops_an_unused_import_and_skips_an_empty_module() {
     let temp = Temp::new("unused-import");
     temp.write(
         "package.json",
-        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"entry\": \"Boot\" },\n  \"exports\": {\n    \"./Time\": { \"ply\": \"./dist/Time.d.ply\", \"import\": \"./dist/Time.js\" },\n    \"./App\": { \"ply\": \"./dist/App.d.ply\", \"import\": \"./dist/App.js\", \"default\": \"./dist/App.js\" }\n  }\n}\n",
+        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"entry\": \"Boot\" },\n  \"exports\": {\n    \"./Time\": { \"ply\": \"./dist/Time.d.ply\", \"import\": \"./dist/Time.js\" },\n    \"./App\": { \"ply\": \"./dist/App.d.ply\", \"import\": \"./dist/App.js\", \"default\": \"./dist/App.js\" }\n  }\n}\n",
     );
     temp.write(
         "src/Host.ply",
-        "( Box, answer, spare ) @\n\n.Box ( Box ) ;\n\n.answer ( -- Num ) [ 1 ] ::\n\n.spare ( -- Num ) [ 1 ] ::\n",
+        "..data Box | Box ;\n\n..def answer ( -- Num ) 1 ;\n\n..def spare ( -- Num ) 1 ;\n",
     );
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"Host\" ( answer, spare ) ~\n\n.step ( Num -- Num ) [ dup drop ] ::\n\n.use ( -- Num ) [ answer step ] ::\n\n\"spare\" < 1 > [ spare ] ?\n",
+        ".use \"Host\" answer spare ;\n\n.def step ( Num -- Num ) dup drop ;\n\n..def use ( -- Num ) answer step ;\n\n.test \"spare\" < 1 > spare ;\n",
     );
-    temp.write("src/Face.ply", "( spare ) @\n\"Host\" ( spare ) ~\n");
-    temp.write("src/Time.ply", "( Time ) @\n\"Host\" ( Box ) ~\n\n.Time ( Box ) -\n");
+    temp.write("src/Face.ply", "..use \"Host\" spare ;\n");
+    temp.write("src/Time.ply", ".use \"Host\" Box ;\n\n..alias Time = Box ;\n");
     temp.write(
         "src/Class.ply",
-        "( Mappable, map ) @\n\n.Mappable ( f. .map ( (f a) (a -- b) -- (f b) ) ) &\n",
+        "..class Mappable f .map ( (f a) (a -- b) -- (f b) ) ;\n",
     );
     temp.write(
         "src/Checks.ply",
-        "() @\n\n\"Host\" ( answer ) ~\n\n.helper ( -- Num ) [ answer ] ::\n\n.Note ( Note ) ;\n\n\"kept\" < 1 > [ helper ] ?\n",
+        ".use \"Host\" answer ;\n\n.def helper ( -- Num ) answer ;\n\n.data Note | Note ;\n\n.test \"kept\" < 1 > helper ;\n",
     );
-    temp.write("src/Program.ply", "() @\n\nunit drop\n");
-    temp.write("src/Place.ply", "() @\n\n1 .cell ( Num ) :\n");
-    temp.write("src/Boot.ply", "() @\n\n.boot ( -- Num ) [ 1 ] ::\n");
+    temp.write("src/Program.ply", ".run unit drop ;\n");
+    temp.write("src/Place.ply", ".val cell ( Num ) 1 ;\n");
+    temp.write("src/Boot.ply", ".def boot ( -- Num ) 1 ;\n");
     temp.write("dist/Time.js", "stale\n");
     temp.write("dist/Checks.js", "stale\n");
     temp.write("dist/Class.js", "stale\n");
@@ -551,10 +548,10 @@ fn build_removes_a_module_whose_source_is_gone() {
     let temp = Temp::new("gone-module");
     temp.write(
         "package.json",
-        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2 }\n}\n",
+        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3 }\n}\n",
     );
-    temp.write("src/Keep.ply", "( id ) @\n\n.id ( Int -- Int ) [ dup drop ] ::\n");
-    temp.write("src/Bad.ply", "( bad ) @\n\n.bad ( Int -- Int ) [ \"no\" ] ::\n");
+    temp.write("src/Keep.ply", "..def id ( Int -- Int ) dup drop ;\n");
+    temp.write("src/Bad.ply", "..def bad ( Int -- Int ) \"no\" ;\n");
     temp.write("dist/Keep.js", "stale\n");
     temp.write("dist/Gone.js", "stale\n");
     temp.write("dist/Gone.d.ply", "stale\n");
@@ -592,19 +589,19 @@ fn build_removes_a_module_whose_source_is_gone() {
 #[test]
 fn build_exports_rewrites_the_exports_field() {
     let temp = Temp::new("exports");
-    let original = "{\n  \"name\": \"@algosail/b\",\n  \"description\": \"say \\\"hi\\\"\",\n  \"type\": \"module\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 },\n  \"exports\": {\n    \"./Old\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" }\n  }\n}\n";
+    let original = "{\n  \"name\": \"@algosail/b\",\n  \"description\": \"say \\\"hi\\\"\",\n  \"type\": \"module\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 },\n  \"exports\": {\n    \"./Old\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" }\n  }\n}\n";
     temp.write("package.json", original);
     temp.write(
         "src/App.ply",
-        "( twice ) @\n\"Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [ dup add ] ::\n",
+        ".use \"Data/Num\" add ;\n\n..def twice ( Int -- Int ) dup add ;\n",
     );
     temp.write(
         "src/Data/Num.ply",
-        "( add ) @\n\n.add ( Int Int -- Int ) [ drop ] ::\n",
+        "..def add ( Int Int -- Int ) drop ;\n",
     );
     temp.write(
         "src/Hidden.ply",
-        "() @\n\n.step ( Int -- Int ) [ dup drop ] ::\n",
+        ".def step ( Int -- Int ) dup drop ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     assert_eq!(
@@ -614,7 +611,7 @@ fn build_exports_rewrites_the_exports_field() {
     assert!(temp.0.join("dist/Data/Num.js").is_file());
 
     build_exports(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
-    let expected = "{\n  \"name\": \"@algosail/b\",\n  \"description\": \"say \\\"hi\\\"\",\n  \"type\": \"module\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 },\n  \"exports\": {}\n}\n";
+    let expected = "{\n  \"name\": \"@algosail/b\",\n  \"description\": \"say \\\"hi\\\"\",\n  \"type\": \"module\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 },\n  \"exports\": {}\n}\n";
     let written = fs::read_to_string(temp.0.join("package.json")).unwrap();
     assert_eq!(written, expected);
     assert!(!written.contains("Hidden"), "{written}");
@@ -655,11 +652,11 @@ fn build_exports_rewrites_the_exports_field() {
     );
 
     let fresh = Temp::new("exports-fresh");
-    let bare = "{\n  \"name\": \"@algosail/shelf\",\n  \"ply\": { \"source\": \"src\", \"out\": \"out\", \"language\": 2 }\n}\n";
+    let bare = "{\n  \"name\": \"@algosail/shelf\",\n  \"ply\": { \"source\": \"src\", \"out\": \"out\", \"language\": 3 }\n}\n";
     fresh.write("package.json", bare);
     fresh.write(
         "src/Age.ply",
-        "( older ) @\n\n.older ( Int -- Int ) [ dup drop ] ::\n",
+        "..def older ( Int -- Int ) dup drop ;\n",
     );
     build_exports(&fresh.0).unwrap_or_else(|error| panic!("{}", error.render()));
     assert_eq!(
@@ -677,14 +674,14 @@ fn build_exports_rewrites_the_exports_field() {
     .unwrap_or_else(|error| panic!("{}", error.render()));
     assert_eq!(
         fs::read_to_string(fresh.0.join("package.json")).unwrap(),
-        "{\n  \"name\": \"@algosail/shelf\",\n  \"ply\": { \"source\": \"src\", \"out\": \"out\", \"language\": 2 },\n  \"exports\": {\n    \"./Age\": {\n      \"ply\": \"./out/Age.d.ply\",\n      \"import\": \"./out/Age.js\"\n    }\n  }\n}\n"
+        "{\n  \"name\": \"@algosail/shelf\",\n  \"ply\": { \"source\": \"src\", \"out\": \"out\", \"language\": 3 },\n  \"exports\": {\n    \"./Age\": {\n      \"ply\": \"./out/Age.d.ply\",\n      \"import\": \"./out/Age.js\"\n    }\n  }\n}\n"
     );
     assert!(fresh.0.join("out/Age.js").is_file());
 
     let empty = Temp::new("exports-empty");
     empty.write(
         "package.json",
-        "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+        "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
     );
     fs::create_dir(empty.0.join("src")).unwrap();
     let empty_text = fs::read_to_string(empty.0.join("package.json")).unwrap();
@@ -696,9 +693,9 @@ fn build_exports_rewrites_the_exports_field() {
 
     let broken = Temp::new("exports-broken");
     let untouched =
-        "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n";
+        "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n";
     broken.write("package.json", untouched);
-    broken.write("src/Bad.ply", "( bad ) @\n\n.bad ( Int -- Int ) [ \"no\" ] ::\n");
+    broken.write("src/Bad.ply", "..def bad ( Int -- Int ) \"no\" ;\n");
     build_exports(&broken.0).unwrap_err();
     assert_eq!(
         fs::read_to_string(broken.0.join("package.json")).unwrap(),
@@ -712,7 +709,7 @@ fn package_json(exports: &str) -> String {
         r#"{{
   "name": "@algosail/b",
   "type": "module",
-  "ply": {{ "source": "src", "foreign": "foreign", "out": "dist", "language": 2 }},
+  "ply": {{ "source": "src", "foreign": "foreign", "out": "dist", "language": 3 }},
   "exports": {{ {exports} }}
 }}"#,
     )
@@ -733,15 +730,15 @@ fn an_instance_word_comes_from_the_selected_module() {
     );
     temp.write(
         "src/A.ply",
-        "( Eq ) @\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n",
+        "..class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Eq Int .eq eqInt ;\n",
     );
     temp.write(
         "src/B.ply",
-        "( Eq, eq ) @\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop false ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n",
+        "..class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop false ;\n\n.impl Eq Int .eq eqInt ;\n",
     );
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"B\" ( Eq, eq ) ~\n\n.use ( Int Int -- Bool ) [ eq ] ::\n",
+        ".use \"B\" Eq eq ;\n\n..def use ( Int Int -- Bool ) eq ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let js = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
@@ -758,9 +755,9 @@ fn build_exports_keeps_a_surrogate_and_replaces_the_last_exports() {
     let emoji = Temp::new("exports-emoji");
     emoji.write(
         "package.json",
-        "{\n  \"name\": \"\\ud83d\\ude00\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+        "{\n  \"name\": \"\\ud83d\\ude00\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
     );
-    emoji.write("src/App.ply", "( id ) @\n\n.id ( Int -- Int ) [ dup drop ] ::\n");
+    emoji.write("src/App.ply", "..def id ( Int -- Int ) dup drop ;\n");
     build_exports(&emoji.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let written = fs::read_to_string(emoji.0.join("package.json")).unwrap();
     assert!(written.contains("\\ud83d\\ude00"), "{written}");
@@ -768,9 +765,9 @@ fn build_exports_keeps_a_surrogate_and_replaces_the_last_exports() {
     let last = Temp::new("exports-last");
     last.write(
         "package.json",
-        "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 },\n  \"exports\": { \"./Old\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" } },\n  \"name\": \"shelf\",\n  \"exports\": { \"./Older\": { \"ply\": \"./dist/Older.d.ply\", \"import\": \"./dist/Older.js\" } }\n}\n",
+        "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 },\n  \"exports\": { \"./Old\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" } },\n  \"name\": \"shelf\",\n  \"exports\": { \"./Older\": { \"ply\": \"./dist/Older.d.ply\", \"import\": \"./dist/Older.js\" } }\n}\n",
     );
-    last.write("src/App.ply", "( id ) @\n\n.id ( Int -- Int ) [ dup drop ] ::\n");
+    last.write("src/App.ply", "..def id ( Int -- Int ) dup drop ;\n");
     build_exports(&last.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let written = fs::read_to_string(last.0.join("package.json")).unwrap();
     assert!(written.contains("./Old"), "{written}");
@@ -802,15 +799,15 @@ fn build_rejects_one_data_name_from_two_files() {
     );
     temp.write(
         "src/Data/Num.ply",
-        "( Box, Mk ) @\n\n.Box ( a. Mk .one a .two a ) ;\n",
+        "..data Box a | Mk .one a .two a ;\n",
     );
     temp.write(
         "src/Data/Other.ply",
-        "( Box, wrap ) @\n\n.Box ( a. Box a ) ;\n\n.wrap ( a. a -- (Box a) ) [ Box ] ::\n",
+        "..data Box a | Box a ;\n\n..def wrap ( a. a -- (Box a) ) Box ;\n",
     );
     temp.write(
         "src/App.ply",
-        "( id ) @\n\"Data/Num\" ( Mk ) ~\n\"Data/Other\" ( wrap ) ~\n\n.id ( Int -- Int ) [ dup drop ] ::\n",
+        ".use \"Data/Num\" Mk ;\n.use \"Data/Other\" wrap ;\n\n..def id ( Int -- Int ) dup drop ;\n",
     );
     let error = build(&temp.0).unwrap_err();
     assert_eq!(error.message, "duplicate definition Box");
@@ -827,11 +824,11 @@ fn build_rejects_one_data_name_from_two_files() {
     );
     again.write(
         "src/Data/Num.ply",
-        "( Box, Mk ) @\n\n.Box ( a. Mk .one a .two a ) ;\n",
+        "..data Box a | Mk .one a .two a ;\n",
     );
     again.write(
         "src/App.ply",
-        "( pair ) @\n\"Data/Num\" ( Box ) ~\n\"Data/Num\" ( Mk ) ~\n\n.pair ( a. a a -- (Box a) ) [ Mk ] ::\n",
+        ".use \"Data/Num\" Box ;\n.use \"Data/Num\" Mk ;\n\n..def pair ( a. a a -- (Box a) ) Mk ;\n",
     );
     build(&again.0).unwrap_or_else(|error| panic!("{}", error.render()));
 }
@@ -847,7 +844,7 @@ fn a_missing_foreign_file_is_an_io_error() {
     );
     temp.write(
         "src/Data/Num.ply",
-        "( add ) @\n\n.add ( Int Int -- Int ) **\n",
+        "..foreign add ( Int Int -- Int ) ;\n",
     );
     let error = build(&temp.0).unwrap_err();
     assert_eq!(error.code, "PL0112", "{}", error.message);
@@ -901,7 +898,7 @@ fn package_b_calls_package_a_under_node() {
     );
     temp.write(
         "node_modules/@algosail/a/dist/Data/Num.d.ply",
-        "language 2\n\n( add ) @\n\n.add ( (Int) (Int) -- Int ) **\n",
+        ".language 3 ;\n\n..foreign add ( (Int) (Int) -- Int ) ;\n",
     );
     temp.write(
         "node_modules/@algosail/a/dist/Data/Num.js",
@@ -913,7 +910,7 @@ fn package_b_calls_package_a_under_node() {
     );
     temp.write(
         "src/App.ply",
-        "( twice ) @\n\"@algosail/a/Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [ dup add ] ::\n",
+        ".use \"@algosail/a/Data/Num\" add ;\n\n..def twice ( Int -- Int ) dup add ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let js = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
@@ -922,10 +919,10 @@ fn package_b_calls_package_a_under_node() {
         "{js}"
     );
     let iface = fs::read_to_string(temp.0.join("dist/App.d.ply")).unwrap();
-    assert!(iface.starts_with("language 2\n"), "{iface}");
+    assert!(iface.starts_with(".language 3 ;\n"), "{iface}");
     assert!(!iface.contains("module "), "{iface}");
-    assert!(iface.contains("\"@algosail/a/Data/Num\" ( add ) ~"), "{iface}");
-    assert!(iface.contains(".twice ( Int -- Int ) ::"), "{iface}");
+    assert!(iface.contains(".use \"@algosail/a/Data/Num\" add ;"), "{iface}");
+    assert!(iface.contains("..def twice ( Int -- Int ) ;"), "{iface}");
     assert!(!iface.contains("dup add"), "{iface}");
     node(
         &temp.0,
@@ -949,19 +946,19 @@ fn an_alias_and_a_rename_import_under_node() {
     );
     temp.write(
         "src/Data/Bus.ply",
-        "( send ) @\n\n.send ( Int -- Int ) [ dup drop ] ::\n",
+        "..def send ( Int -- Int ) dup drop ;\n",
     );
     temp.write(
         "src/Alias.ply",
-        "( use ) @\n\"Data/Bus\" .Bus ~\n\n.use ( Int -- Int ) [ Bus:send ] ::\n",
+        ".use \"Data/Bus\" .Bus ;\n\n..def use ( Int -- Int ) Bus/send ;\n",
     );
     temp.write(
         "src/Rename.ply",
-        "( use ) @\n\"Data/Bus\" ( send .busSend ) ~\n\n.use ( Int -- Int ) [ busSend ] ::\n",
+        ".use \"Data/Bus\" send .busSend ;\n\n..def use ( Int -- Int ) busSend ;\n",
     );
     temp.write(
         "src/Again.ply",
-        "( busSend ) @\n\"Data/Bus\" ( send .busSend ) ~\n",
+        "..use \"Data/Bus\" send .busSend ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let alias = fs::read_to_string(temp.0.join("dist/Alias.js")).unwrap();
@@ -971,7 +968,7 @@ fn an_alias_and_a_rename_import_under_node() {
     );
     let alias_iface = fs::read_to_string(temp.0.join("dist/Alias.d.ply")).unwrap();
     assert!(
-        alias_iface.contains("\"Data/Bus\" .Bus ~"),
+        alias_iface.contains(".use \"Data/Bus\" .Bus ;"),
         "{alias_iface}"
     );
     let rename = fs::read_to_string(temp.0.join("dist/Rename.js")).unwrap();
@@ -981,7 +978,7 @@ fn an_alias_and_a_rename_import_under_node() {
     );
     let rename_iface = fs::read_to_string(temp.0.join("dist/Rename.d.ply")).unwrap();
     assert!(
-        rename_iface.contains("\"Data/Bus\" ( send .busSend ) ~"),
+        rename_iface.contains(".use \"Data/Bus\" send .busSend ;"),
         "{rename_iface}"
     );
     let again = fs::read_to_string(temp.0.join("dist/Again.js")).unwrap();
@@ -1007,10 +1004,10 @@ fn a_reexported_constructor_stays_bound_for_a_private_word() {
 "#,
         ),
     );
-    temp.write("src/Data/Part.ply", "( Leaf ) @\n\n.Leaf ( Leaf ) ;\n");
+    temp.write("src/Data/Part.ply", "..data Leaf | Leaf ;\n");
     temp.write(
         "src/Part.ply",
-        "( Leaf, read ) @\n\"Data/Part\" ( Leaf ) ~\n\n.noted ( -- Leaf ) [ Leaf ] ::\n\n.read ( -- Leaf ) [ noted ] ::\n",
+        "..use \"Data/Part\" Leaf ;\n\n.def noted ( -- Leaf ) Leaf ;\n\n..def read ( -- Leaf ) noted ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let js = fs::read_to_string(temp.0.join("dist/Part.js")).unwrap();
@@ -1039,11 +1036,11 @@ fn a_private_instance_does_not_break_an_importer() {
     );
     temp.write(
         "src/Lib.ply",
-        "( answer ) @\n\n.Hold ( a. .hold ( a -- a ) ) &\n\n.Panel ( Panel ) ;\n\n.held ( Panel -- Panel ) [ dup drop ] ::\n\n( Hold Panel ) [ .hold held ] #\n\n.answer ( -- Num ) [ 1 ] ::\n",
+        ".class Hold a .hold ( a -- a ) ;\n\n.data Panel | Panel ;\n\n.def held ( Panel -- Panel ) dup drop ;\n\n.impl Hold Panel .hold held ;\n\n..def answer ( -- Num ) 1 ;\n",
     );
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"Lib\" ( answer ) ~\n\n.use ( -- Num ) [ answer ] ::\n",
+        ".use \"Lib\" answer ;\n\n..def use ( -- Num ) answer ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let iface = fs::read_to_string(temp.0.join("dist/Lib.d.ply")).unwrap();
@@ -1059,7 +1056,7 @@ fn a_dependency_interface_installs_superclasses_first() {
         r#"{
   "name": "@algosail/cls",
   "type": "module",
-  "ply": { "source": "src", "foreign": "foreign", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "foreign": "foreign", "out": "dist", "language": 3 },
   "exports": {
     "./Mappable": { "ply": "./dist/Mappable.d.ply", "import": "./dist/Mappable.js" },
     "./Applicable": { "ply": "./dist/Applicable.d.ply", "import": "./dist/Applicable.js" },
@@ -1069,15 +1066,15 @@ fn a_dependency_interface_installs_superclasses_first() {
     );
     temp.write(
         "node_modules/@algosail/cls/dist/Mappable.d.ply",
-        "language 2\n\n( Mappable, map ) @\n\n.Mappable ( f. .map ( a b. (f a) (a -- b) -- (f b) ) ) &\n",
+        ".language 3 ;\n\n..class Mappable f .map ( a b. (f a) (a -- b) -- (f b) ) ;\n",
     );
     temp.write(
         "node_modules/@algosail/cls/dist/Applicable.d.ply",
-        "language 2\n\n( Applicable, apply ) @\n\n\"Mappable\" ( Mappable ) ~\n\n.Applicable ( f. Mappable f => .apply ( a b. (f a) (f (a -- b)) -- (f b) ) ) &\n",
+        ".language 3 ;\n\n.use \"Mappable\" Mappable ;\n\n..class Mappable f => Applicable f .apply ( a b. (f a) (f (a -- b)) -- (f b) ) ;\n",
     );
     temp.write(
         "node_modules/@algosail/cls/dist/Wrappable.d.ply",
-        "language 2\n\n( Wrappable, wrap ) @\n\n\"Applicable\" ( Applicable ) ~\n\n.Wrappable ( f. Applicable f => .wrap ( a -- (f a) ) ) &\n",
+        ".language 3 ;\n\n.use \"Applicable\" Applicable ;\n\n..class Applicable f => Wrappable f .wrap ( a -- (f a) ) ;\n",
     );
     temp.write(
         "package.json",
@@ -1085,7 +1082,7 @@ fn a_dependency_interface_installs_superclasses_first() {
     );
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"@algosail/cls/Wrappable\" ( Wrappable, wrap ) ~\n\n.use ( f a. Wrappable f => a -- (f a) ) [ wrap ] ::\n",
+        ".use \"@algosail/cls/Wrappable\" Wrappable wrap ;\n\n..def use ( f a. Wrappable f => a -- (f a) ) wrap ;\n",
     );
     check_package(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
 }
@@ -1104,7 +1101,7 @@ fn local_import_is_checked_and_called() {
     );
     temp.write(
         "src/Data/Num.ply",
-        "( add ) @\n\n'' Add two integers.\n.add ( (Int) (Int) -- Int ) [ iadd ] ::\n\n.iadd ( Int Int -- Int ) **\n\n'' secret\n.hidden ( Int -- Int ) [ dup drop ] ::\n",
+        "'' Add two integers.\n..def add ( (Int) (Int) -- Int ) iadd ;\n\n.foreign iadd ( Int Int -- Int ) ;\n\n'' secret\n.def hidden ( Int -- Int ) dup drop ;\n",
     );
     temp.write(
         "foreign/Data/Num.js",
@@ -1112,7 +1109,7 @@ fn local_import_is_checked_and_called() {
     );
     temp.write(
         "src/App.ply",
-        "( twice ) @\n\"Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [ dup add ] ::\n",
+        ".use \"Data/Num\" add ;\n\n..def twice ( Int -- Int ) dup add ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let js = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
@@ -1128,7 +1125,7 @@ fn local_import_is_checked_and_called() {
     assert!(!num.contains("export function hidden"), "{num}");
     assert!(num.contains("function hidden"), "{num}");
     assert!(iface.contains("'' Add two integers.\n"), "{iface}");
-    assert!(iface.contains(".add ( Int Int -- Int ) ::"), "{iface}");
+    assert!(iface.contains("..def add ( Int Int -- Int ) ;"), "{iface}");
     let module = crate::parse(&iface, crate::ParseMode::Interface)
         .unwrap_or_else(|error| panic!("{}", error.render("Data/Num.d.ply", &iface)));
     let crate::ast::Item::Def(def) = &module.items[0] else {
@@ -1164,11 +1161,11 @@ fn build_reports_cycles_exports_names_and_arity() {
     );
     cycle.write(
         "src/Data/A.ply",
-        "( a ) @\n\"Data/B\" ( b ) ~\n\n.a ( Int -- Int ) [ b ] ::\n",
+        ".use \"Data/B\" b ;\n\n..def a ( Int -- Int ) b ;\n",
     );
     cycle.write(
         "src/Data/B.ply",
-        "( b ) @\n\"Data/A\" ( a ) ~\n\n.b ( Int -- Int ) [ a ] ::\n",
+        ".use \"Data/A\" a ;\n\n..def b ( Int -- Int ) a ;\n",
     );
     let error = build(&cycle.0).unwrap_err();
     assert_eq!(error.message, "import cycle: Data.A, Data.B, Data.A");
@@ -1180,11 +1177,11 @@ fn build_reports_cycles_exports_names_and_arity() {
     );
     missing.write(
         "src/Data/Num.ply",
-        "( add ) @\n\n.add ( (Int) (Int) -- Int ) [ drop ] ::\n",
+        "..def add ( (Int) (Int) -- Int ) drop ;\n",
     );
     missing.write(
         "src/App.ply",
-        "( twice ) @\n\"Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [ dup add ] ::\n",
+        ".use \"Data/Num\" add ;\n\n..def twice ( Int -- Int ) dup add ;\n",
     );
     let before = fs::read_to_string(missing.0.join("package.json")).unwrap();
     build(&missing.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -1199,7 +1196,7 @@ fn build_reports_cycles_exports_names_and_arity() {
     renamed.write("package.json", &package_json(""));
     renamed.write(
         "src/data/Num.ply",
-        "( add ) @\n\n.add ( Int -- Int ) [ dup drop ] ::\n",
+        "..def add ( Int -- Int ) dup drop ;\n",
     );
     let error = build(&renamed.0).unwrap_err();
     assert_eq!(
@@ -1216,7 +1213,7 @@ fn build_reports_cycles_exports_names_and_arity() {
     );
     arity.write(
         "src/Data/Num.ply",
-        "( add ) @\n\n.add ( (Int) (Int) -- Int ) **\n",
+        "..foreign add ( (Int) (Int) -- Int ) ;\n",
     );
     arity.write(
         "foreign/Data/Num.js",
@@ -1231,11 +1228,11 @@ fn build_reports_cycles_exports_names_and_arity() {
     let omitted = Temp::new("no-foreign-dir");
     omitted.write(
         "package.json",
-        r#"{ "ply": { "source": "src", "out": "dist", "language": 2 }, "exports": { "./Data/Num": { "ply": "./dist/Data/Num.d.ply" } } }"#,
+        r#"{ "ply": { "source": "src", "out": "dist", "language": 3 }, "exports": { "./Data/Num": { "ply": "./dist/Data/Num.d.ply" } } }"#,
     );
     omitted.write(
         "src/Data/Num.ply",
-        "( add ) @\n\n.add ( Int Int -- Int ) **\n",
+        "..foreign add ( Int Int -- Int ) ;\n",
     );
     let error = build(&omitted.0).unwrap_err();
     assert_eq!(error.message, "package.json has no \"ply.foreign\" field");
@@ -1243,7 +1240,7 @@ fn build_reports_cycles_exports_names_and_arity() {
     let same = Temp::new("foreign-is-source");
     same.write(
         "package.json",
-        r#"{ "ply": { "source": "src", "foreign": "src", "out": "dist", "language": 2 } }"#,
+        r#"{ "ply": { "source": "src", "foreign": "src", "out": "dist", "language": 3 } }"#,
     );
     let error = build(&same.0).unwrap_err();
     assert_eq!(
@@ -1254,12 +1251,12 @@ fn build_reports_cycles_exports_names_and_arity() {
     let newer = Temp::new("lang");
     newer.write(
         "package.json",
-        r#"{ "ply": { "source": "src", "out": "dist", "language": 3 } }"#,
+        r#"{ "ply": { "source": "src", "out": "dist", "language": 4 } }"#,
     );
     let error = build(&newer.0).unwrap_err();
     assert_eq!(
         error.message,
-        "language version 3 is newer than this compiler (2)"
+        "language version 4 is newer than this compiler (3)"
     );
 }
 
@@ -1277,11 +1274,11 @@ fn type_pattern_and_check_imports_are_not_cycles() {
     );
     types.write(
         "src/Data/A.ply",
-        "( A ) @\n\n\"Data/B\" ( B ) ~\n\n.A ( A ) ;\n\n.idA ( B -- B ) [ dup drop ] ::\n",
+        ".use \"Data/B\" B ;\n\n..data A | A ;\n\n.def idA ( B -- B ) dup drop ;\n",
     );
     types.write(
         "src/Data/B.ply",
-        "( B ) @\n\n\"Data/A\" ( A ) ~\n\n.B ( B ) ;\n\n.idB ( A -- A ) [ dup drop ] ::\n",
+        ".use \"Data/A\" A ;\n\n..data B | B ;\n\n.def idB ( A -- A ) dup drop ;\n",
     );
     build(&types.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let a_js = fs::read_to_string(types.0.join("dist/Data/A.js")).unwrap();
@@ -1299,11 +1296,11 @@ fn type_pattern_and_check_imports_are_not_cycles() {
     );
     patterns.write(
         "src/Data/PatA.ply",
-        "( use, Tok ) @\n\n\"Data/PatB\" ( Leaf ) ~\n\n.Tok ( Tok ) ;\n\n.use ( Leaf -- Int ) [ Leaf -> drop 1n ] ::\n",
+        ".use \"Data/PatB\" Leaf ;\n\n..data Tok | Tok ;\n\n..def use ( Leaf -- Int ) Leaf -> drop 1n ;\n",
     );
     patterns.write(
         "src/Data/PatB.ply",
-        "( Leaf, make ) @\n\n\"Data/PatA\" ( Tok ) ~\n\n.Leaf ( Leaf ) ;\n\n.make ( -- Tok ) [ Tok ] ::\n",
+        ".use \"Data/PatA\" Tok ;\n\n..data Leaf | Leaf ;\n\n..def make ( -- Tok ) Tok ;\n",
     );
     build(&patterns.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let pat_a = fs::read_to_string(patterns.0.join("dist/Data/PatA.js")).unwrap();
@@ -1323,11 +1320,11 @@ fn type_pattern_and_check_imports_are_not_cycles() {
     );
     checks.write(
         "src/Data/Pa.ply",
-        "( a ) @\n\n\"Data/Pb\" ( b ) ~\n\n.a ( Int -- Int ) [ dup drop ] ::\n\n\"calls b\" < 1n > [ 1n b ] ?\n",
+        ".use \"Data/Pb\" b ;\n\n..def a ( Int -- Int ) dup drop ;\n\n.test \"calls b\" < 1n > 1n b ;\n",
     );
     checks.write(
         "src/Data/Pb.ply",
-        "( b ) @\n\n\"Data/Pa\" ( a ) ~\n\n.b ( Int -- Int ) [ dup drop ] ::\n\n\"calls a\" < 1n > [ 1n a ] ?\n",
+        ".use \"Data/Pa\" a ;\n\n..def b ( Int -- Int ) dup drop ;\n\n.test \"calls a\" < 1n > 1n a ;\n",
     );
     check_package(&checks.0).unwrap_or_else(|error| panic!("{}", error.render()));
     build(&checks.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -1344,11 +1341,11 @@ fn type_pattern_and_check_imports_are_not_cycles() {
     );
     homes.write(
         "src/Data/HoldA.ply",
-        "( A, hold, fromA, useA ) @\n\n\"Data/HoldB\" ( B ) ~\n\n.Hold ( a. .hold ( a -- Int ) ) &\n\n( Hold A ) [ .hold fromA ] #\n\n.A ( A ) ;\n\n.fromA ( A -- Int ) [ drop 1n ] ::\n\n.useA ( B -- Int ) [ hold ] ::\n",
+        ".use \"Data/HoldB\" B ;\n\n..class Hold a .hold ( a -- Int ) ;\n\n.impl Hold A .hold fromA ;\n\n..data A | A ;\n\n..def fromA ( A -- Int ) drop 1n ;\n\n..def useA ( B -- Int ) hold ;\n",
     );
     homes.write(
         "src/Data/HoldB.ply",
-        "( B, fromB, useB ) @\n\n\"Data/HoldA\" ( A, hold ) ~\n\n( Hold B ) [ .hold fromB ] #\n\n.B ( B ) ;\n\n.fromB ( B -- Int ) [ drop 2n ] ::\n\n.useB ( A -- Int ) [ hold ] ::\n",
+        ".use \"Data/HoldA\" A hold ;\n\n.impl Hold B .hold fromB ;\n\n..data B | B ;\n\n..def fromB ( B -- Int ) drop 2n ;\n\n..def useB ( A -- Int ) hold ;\n",
     );
     let error = build(&homes.0).unwrap_err();
     assert_eq!(
@@ -1359,7 +1356,7 @@ fn type_pattern_and_check_imports_are_not_cycles() {
 
 #[test]
 fn class_dictionary_imports_the_implementing_word() {
-    let eq = "( Eq, eq, same ) @\n\n.ieq ( Int Int -- Bool ) **\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ ieq ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n.same ( a. Eq a => a a -- Bool ) [ eq ] ::\n";
+    let eq = ".foreign ieq ( Int Int -- Bool ) ;\n\n..class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) ieq ;\n\n.impl Eq Int .eq eqInt ;\n\n..def same ( a. Eq a => a a -- Bool ) eq ;\n";
     let eq_js = "export function ieq(a, b) { return a === b; }\n";
     let exports = r#"
     "./Data/Eq": { "ply": "./dist/Data/Eq.d.ply", "import": "./dist/Data/Eq.js" },
@@ -1371,16 +1368,16 @@ fn class_dictionary_imports_the_implementing_word() {
     temp.write("foreign/Data/Eq.js", eq_js);
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"Data/Eq\" ( same ) ~\n\n.use ( Int Int -- Bool ) [ same ] ::\n",
+        ".use \"Data/Eq\" same ;\n\n..def use ( Int Int -- Bool ) same ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let iface = fs::read_to_string(temp.0.join("dist/Data/Eq.d.ply")).unwrap();
     assert!(
-        iface.contains(".Eq ( a. \n  .eq ( a a -- Bool )\n) &"),
+        iface.contains("..class Eq a\n  .eq ( a a -- Bool )\n;"),
         "{iface}"
     );
-    assert!(iface.contains("( Eq Int ) [\n  .eq eqInt\n] #"), "{iface}");
-    assert!(!iface.contains(".eq ( Eq a =>"), "{iface}");
+    assert!(iface.contains(".impl Eq Int\n  .eq eqInt\n;"), "{iface}");
+    assert!(!iface.contains(".def eq ( Eq a =>"), "{iface}");
     let js = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
     assert!(
         js.contains("import { same, eqInt } from \"./Data/Eq.js\";"),
@@ -1405,16 +1402,16 @@ fn class_dictionary_imports_the_implementing_word() {
     );
     via.write(
         "src/Data/Eq.ply",
-        "( Eq, eq ) @\n\n.ieq ( Int Int -- Bool ) **\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ ieq ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n",
+        ".foreign ieq ( Int Int -- Bool ) ;\n\n..class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) ieq ;\n\n.impl Eq Int .eq eqInt ;\n",
     );
     via.write("foreign/Data/Eq.js", eq_js);
     via.write(
         "src/Data/Cmp.ply",
-        "( same ) @\n\"Data/Eq\" ( Eq, eq ) ~\n\n.same ( a. Eq a => a a -- Bool ) [ eq ] ::\n",
+        ".use \"Data/Eq\" Eq eq ;\n\n..def same ( a. Eq a => a a -- Bool ) eq ;\n",
     );
     via.write(
         "src/App.ply",
-        "( use ) @\n\"Data/Cmp\" ( same ) ~\n\n.use ( Int Int -- Bool ) [ same ] ::\n",
+        ".use \"Data/Cmp\" same ;\n\n..def use ( Int Int -- Bool ) same ;\n",
     );
     build(&via.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let js = fs::read_to_string(via.0.join("dist/App.js")).unwrap();
@@ -1432,7 +1429,7 @@ fn class_dictionary_imports_the_implementing_word() {
     );
     via.write(
         "src/App.ply",
-        "( use ) @\n\"Data/Cmp\" ( same ) ~\n\"Data/Eq\" ~\n\n.use ( Int Int -- Bool ) [ same ] ::\n",
+        ".use \"Data/Cmp\" same ;\n.use \"Data/Eq\" ;\n\n..def use ( Int Int -- Bool ) same ;\n",
     );
     build(&via.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
@@ -1440,12 +1437,12 @@ fn class_dictionary_imports_the_implementing_word() {
     bare.write("package.json", &package_json(exports));
     bare.write(
         "src/Data/Eq.ply",
-        "() @\n\n.ieq ( Int Int -- Bool ) **\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ ieq ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n",
+        ".foreign ieq ( Int Int -- Bool ) ;\n\n.class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) ieq ;\n\n.impl Eq Int .eq eqInt ;\n",
     );
     bare.write("foreign/Data/Eq.js", eq_js);
     bare.write(
         "src/App.ply",
-        "( use ) @\n\"Data/Eq\" ~\n\n.use ( Int Int -- Bool ) [ eq ] ::\n",
+        ".use \"Data/Eq\" * ;\n\n..def use ( Int Int -- Bool ) eq ;\n",
     );
     let error = build(&bare.0).unwrap_err();
     assert_eq!(error.message, "undefined word eq");
@@ -1454,11 +1451,11 @@ fn class_dictionary_imports_the_implementing_word() {
     own.write("package.json", &package_json(exports));
     own.write(
         "src/Data/Eq.ply",
-        "( Eq ) @\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Eq a .eq ( a a -- Bool ) ;\n",
     );
     own.write(
         "src/App.ply",
-        "() @\n\"Data/Eq\" ( Eq ) ~\n\n.eqBool ( Bool Bool -- Bool ) [ drop drop true ] ::\n\n( Eq Bool ) [ .eq eqBool ] #\n",
+        ".use \"Data/Eq\" Eq ;\n\n.def eqBool ( Bool Bool -- Bool ) drop drop true ;\n\n.impl Eq Bool .eq eqBool ;\n",
     );
     build(&own.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
@@ -1475,15 +1472,15 @@ fn class_dictionary_imports_the_implementing_word() {
     );
     orphan.write(
         "src/Data/Eq.ply",
-        "( Eq ) @\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Eq a .eq ( a a -- Bool ) ;\n",
     );
     orphan.write(
         "src/Data/Maybe.ply",
-        "( Maybe ) @\n\n.Maybe ( a. Nothing | Just a ) ;\n",
+        "..data Maybe a | Nothing | Just a ;\n",
     );
     orphan.write(
         "src/App.ply",
-        "() @\n\"Data/Eq\" ( Eq ) ~\n\"Data/Maybe\" ( Maybe ) ~\n\n.eqMaybe ( a. (Maybe a) (Maybe a) -- Bool ) [ drop drop true ] ::\n\n( Eq (Maybe a) ) [ .eq eqMaybe ] #\n",
+        ".use \"Data/Eq\" Eq ;\n.use \"Data/Maybe\" Maybe ;\n\n.def eqMaybe ( a. (Maybe a) (Maybe a) -- Bool ) drop drop true ;\n\n.impl Eq (Maybe a) .eq eqMaybe ;\n",
     );
     let error = build(&orphan.0).unwrap_err();
     assert_eq!(error.message, "orphan instance Eq (Maybe a)");
@@ -1492,11 +1489,11 @@ fn class_dictionary_imports_the_implementing_word() {
     local.write("package.json", &package_json(exports));
     local.write(
         "src/Data/Eq.ply",
-        "( Eq, eq ) @\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Eq a .eq ( a a -- Bool ) ;\n",
     );
     local.write(
         "src/App.ply",
-        "() @\n\"Data/Eq\" ( Eq, eq ) ~\n\n.Box ( a. Mk a ) ;\n\n.eqBox ( a. (Box a) (Box a) -- Bool ) [ drop drop true ] ::\n\n( Eq (Box a) ) [ .eq eqBox ] #\n\n.use ( (Box Int) (Box Int) -- Bool ) [ eq ] ::\n",
+        ".use \"Data/Eq\" Eq eq ;\n\n.data Box a | Mk a ;\n\n.def eqBox ( a. (Box a) (Box a) -- Bool ) drop drop true ;\n\n.impl Eq (Box a) .eq eqBox ;\n\n.def use ( (Box Int) (Box Int) -- Bool ) eq ;\n",
     );
     build(&local.0).unwrap_or_else(|error| panic!("{}", error.render()));
     assert!(!local.0.join("dist/App.js").is_file());
@@ -1517,15 +1514,15 @@ fn class_dictionary_imports_the_implementing_word() {
     );
     both.write(
         "src/Data/Eq.ply",
-        "( Eq ) @\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Eq a .eq ( a a -- Bool ) ;\n",
     );
     both.write(
         "src/Data/Also.ply",
-        "( Also ) @\n\n.Also ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Also a .eq ( a a -- Bool ) ;\n",
     );
     both.write(
         "src/App.ply",
-        "() @\n\"Data/Eq\" ( Eq ) ~\n\"Data/Also\" ( Also ) ~\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq, Also Int ) [ .eq eqInt ] #\n",
+        ".use \"Data/Eq\" Eq ;\n.use \"Data/Also\" Also ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Eq, Also Int .eq eqInt ;\n",
     );
     let error = build(&both.0).unwrap_err();
     assert_eq!(error.message, "method eq is a method of Eq and Also");
@@ -1542,7 +1539,7 @@ fn zero_arg_foreign_keeps_its_js_arity() {
     );
     temp.write(
         "src/Data/Io.ply",
-        "( read, line ) @\n\n.read ( -- Str ) **\n\n.line ( -- Str ) [ read ] ::\n",
+        "..foreign read ( -- Str ) ;\n\n..def line ( -- Str ) read ;\n",
     );
     temp.write(
         "foreign/Data/Io.js",
@@ -1554,8 +1551,8 @@ fn zero_arg_foreign_keeps_its_js_arity() {
     assert!(js.contains("read()"), "{js}");
     assert!(!js.contains("read(v"), "{js}");
     let iface = fs::read_to_string(temp.0.join("dist/Data/Io.d.ply")).unwrap();
-    assert!(iface.contains(".read ( -- Str ) **"), "{iface}");
-    assert!(iface.contains(".line ( -- Str ) ::"), "{iface}");
+    assert!(iface.contains("..foreign read ( -- Str ) ;"), "{iface}");
+    assert!(iface.contains("..def line ( -- Str ) ;"), "{iface}");
     node(
         &temp.0,
         "import { line } from \"./dist/Data/Io.js\";\nif (line() !== \"hi\") throw new Error(\"io\");\n",
@@ -1563,7 +1560,7 @@ fn zero_arg_foreign_keeps_its_js_arity() {
 
     temp.write(
         "src/Data/Io.ply",
-        "( read, line ) @\n\n.read ( -- Str ) **\n\n.line ( -- Int ) [ read ] ::\n",
+        "..foreign read ( -- Str ) ;\n\n..def line ( -- Int ) read ;\n",
     );
     let error = build(&temp.0).unwrap_err();
     assert_eq!(error.message, "type mismatch: expected Int, found Str");
@@ -1580,7 +1577,7 @@ fn private_foreign_is_called_and_not_exported() {
     );
     temp.write(
         "src/Data/Io.ply",
-        "( read, useSecret ) @\n\n.read ( -- Str ) **\n\n.secret ( -- Str ) **\n\n.useSecret ( -- Str ) [ secret ] ::\n\n.hidden ( Str -- Str ) [ drop secret ] ::\n",
+        "..foreign read ( -- Str ) ;\n\n.foreign secret ( -- Str ) ;\n\n..def useSecret ( -- Str ) secret ;\n\n.def hidden ( Str -- Str ) drop secret ;\n",
     );
     temp.write(
         "foreign/Data/Io.js",
@@ -1602,8 +1599,8 @@ fn private_foreign_is_called_and_not_exported() {
     assert!(!js.contains("export function hidden"), "{js}");
     assert!(js.contains("export function useSecret"), "{js}");
     let iface = fs::read_to_string(temp.0.join("dist/Data/Io.d.ply")).unwrap();
-    assert!(iface.contains(".read ( -- Str ) **"), "{iface}");
-    assert!(iface.contains(".useSecret ( -- Str ) ::"), "{iface}");
+    assert!(iface.contains("..foreign read ( -- Str ) ;"), "{iface}");
+    assert!(iface.contains("..def useSecret ( -- Str ) ;"), "{iface}");
     assert!(!iface.contains("secret"), "{iface}");
     assert!(!iface.contains("hidden"), "{iface}");
     crate::parse(&iface, crate::ParseMode::Interface)
@@ -1614,10 +1611,10 @@ fn private_foreign_is_called_and_not_exported() {
     );
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"Data/Io\" ( secret ) ~\n\n.use ( -- Str ) [ secret ] ::\n",
+        ".use \"Data/Io\" secret ;\n\n..def use ( -- Str ) secret ;\n",
     );
     let error = build(&temp.0).unwrap_err();
-    assert_eq!(error.message, "~ \"Data/Io\" does not export secret");
+    assert_eq!(error.message, ".use \"Data/Io\" does not export secret");
 }
 
 #[test]
@@ -1626,13 +1623,13 @@ fn main_runs_from_node_and_an_import_does_not_call_it() {
     temp.write("package.json", &package_json(""));
     temp.write(
         "src/App.ply",
-        "() @\n\n.touch ( -- Unit ) **\n\ntouch drop\n",
+        ".foreign touch ( -- Unit ) ;\n\n.run touch drop ;\n",
     );
     temp.write(
         "src/Tool.ply",
-        "( main ) @\n\n.touch ( -- Unit ) **\n\n.main ( -- Unit ) [ touch ] ::\n",
+        ".foreign touch ( -- Unit ) ;\n\n..def main ( -- Unit ) touch ;\n",
     );
-    temp.write("src/Other.ply", "() @\n\n.idle ( -- Unit ) [ unit ] ::\n");
+    temp.write("src/Other.ply", ".def idle ( -- Unit ) unit ;\n");
     let app_mark = temp.0.join("app.txt");
     let tool_mark = temp.0.join("tool.txt");
     temp.write("foreign/App.js", &touch_js(&app_mark));
@@ -1703,7 +1700,7 @@ fn main_runs_from_node_and_an_import_does_not_call_it() {
     // Top-level code that throws exits with status 1.
     temp.write(
         "src/Tool.ply",
-        "() @\n\n.boom ( -- Unit ) **\n\nboom drop\n",
+        ".foreign boom ( -- Unit ) ;\n\n.run boom drop ;\n",
     );
     temp.write(
         "foreign/Tool.js",
@@ -1722,16 +1719,16 @@ fn main_accepts_only_the_unit_scheme() {
     let temp = Temp::new("entry-scheme");
     temp.write(
         "package.json",
-        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"entry\": \"App\" }\n}\n",
+        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"entry\": \"App\" }\n}\n",
     );
-    // In Ply v2, `main` is an ordinary word with no special scheme restriction (PL0115 removed).
-    temp.write("src/App.ply", "() @\n\n.main ( . -- . Unit ) [ unit ] ::\n");
+    // `main` is an ordinary word with no special scheme restriction (PL0115 removed).
+    temp.write("src/App.ply", ".def main ( . -- . Unit ) unit ;\n");
     check_package(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
-    temp.write("src/App.ply", "() @\n\n.main ( -- Num ) [ 1 ] ::\n");
+    temp.write("src/App.ply", ".def main ( -- Num ) 1 ;\n");
     check_package(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     temp.write(
         "src/App.ply",
-        "() @\n\n.main ( a. a -- a Unit ) [ unit ] ::\n",
+        ".def main ( a. a -- a Unit ) unit ;\n",
     );
     check_package(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     // Without top-level executable code, `compile` rejects the entry module with PL0129.
@@ -1739,30 +1736,30 @@ fn main_accepts_only_the_unit_scheme() {
     assert_eq!(error.code, "PL0129", "{}", error.render());
 
     // Non-entry modules with only definitions emit neither `.js` nor `.d.ply`.
-    temp.write("src/Idle.ply", "() @\n\n.start ( -- Unit ) [ unit ] ::\n");
+    temp.write("src/Idle.ply", ".def start ( -- Unit ) unit ;\n");
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     assert!(!temp.0.join("dist/Idle.js").is_file());
     assert!(!temp.0.join("dist/Idle.d.ply").is_file());
 
     // Top-level code must leave an empty stack; leaving a value on the stack fails typecheck.
-    temp.write("src/App.ply", "() @\n\n1\n");
+    temp.write("src/App.ply", ".run 1 ;\n");
     let error = check_package(&temp.0).unwrap_err();
     assert!(!error.code.is_empty(), "{}", error.render());
 
     // Top-level code that starts and ends with an empty stack checks and compiles.
-    temp.write("src/App.ply", "() @\n\nunit drop\n");
+    temp.write("src/App.ply", ".run unit drop ;\n");
     check_package(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     compile(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
     // A lone snippet with `main` does not emit `plyIsEntry`; top-level code emits `ply$init();`.
     let lone = Temp::new("entry-snippet");
-    lone.write("App.ply", ".main ( -- Num ) [ 1 ] ::\n");
+    lone.write("App.ply", ".def main ( -- Num ) 1 ;\n");
     let js = super::javascript_file(&lone.0.join("App.ply"))
         .unwrap_or_else(|error| panic!("{}", error.render()));
     assert!(js.contains("function main("), "{js}");
     assert!(!js.contains("plyIsEntry"), "{js}");
     assert!(!js.contains("ply$init"), "{js}");
-    lone.write("App.ply", "unit drop\n");
+    lone.write("App.ply", ".run unit drop ;\n");
     let js = super::javascript_file(&lone.0.join("App.ply"))
         .unwrap_or_else(|error| panic!("{}", error.render()));
     assert!(js.contains("ply$init();"), "{js}");
@@ -1772,26 +1769,24 @@ fn main_accepts_only_the_unit_scheme() {
 #[test]
 fn public_import_publishes_the_word_and_the_instance() {
     let lib = "\
-( Eq, eq, Box, answer ) @
-
 '' Two numbers.
-.Eq ( a. .eq ( a a -- Bool ) ) &
+..class Eq a .eq ( a a -- Bool ) ;
 
-.Box ( a. Box a ) ;
+..data Box a | Box a ;
 
 '' Equal numbers.
-.eqNum ( Num Num -- Bool ) [ drop drop true ] ::
+.def eqNum ( Num Num -- Bool ) drop drop true ;
 
-.eqBox ( a. (Box a) (Box a) -- Bool ) [ drop drop true ] ::
+.def eqBox ( a. (Box a) (Box a) -- Bool ) drop drop true ;
 
-( Eq Num ) [ .eq eqNum ] #
+.impl Eq Num .eq eqNum ;
 
-( Eq (Box a) ) [ .eq eqBox ] #
+.impl Eq (Box a) .eq eqBox ;
 
 '' A number.
-.answer ( -- Num ) [ 1 ] ::
+..def answer ( -- Num ) 1 ;
 
-.hidden ( -- Num ) [ 0 ] ::
+.def hidden ( -- Num ) 0 ;
 ";
     let exports = r#"
     "./Lib": { "ply": "./dist/Lib.d.ply", "import": "./dist/Lib.js" },
@@ -1803,15 +1798,15 @@ fn public_import_publishes_the_word_and_the_instance() {
     let temp = Temp::new("public");
     temp.write("package.json", &package_json(exports));
     temp.write("src/Lib.ply", lib);
-    temp.write("src/Door.ply", "( answer ) @\n\"Lib\" ( answer ) ~\n");
-    temp.write("src/Wide.ply", "( answer ) @\n\"Lib\" ( answer ) ~\n");
+    temp.write("src/Door.ply", "..use \"Lib\" answer ;\n");
+    temp.write("src/Wide.ply", "..use \"Lib\" answer ;\n");
     temp.write(
         "src/App.ply",
-        "( same, use ) @\n\"Door\" ( answer ) ~\n\"Lib\" ( Eq, eq ) ~\n\n.same ( a. Eq a => a a -- Bool ) [ eq ] ::\n\n.use ( Num Num -- Bool ) [ same ] ::\n",
+        ".use \"Door\" answer ;\n.use \"Lib\" Eq eq ;\n\n..def same ( a. Eq a => a a -- Bool ) eq ;\n\n..def use ( Num Num -- Bool ) same ;\n",
     );
     temp.write(
         "src/UseAll.ply",
-        "( use ) @\n\"Door\" ( answer ) ~\n\n.use ( -- Num ) [ answer ] ::\n",
+        ".use \"Door\" answer ;\n\n..def use ( -- Num ) answer ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let door = fs::read_to_string(temp.0.join("dist/Door.js")).unwrap();
@@ -1823,10 +1818,12 @@ fn public_import_publishes_the_word_and_the_instance() {
     assert!(!door.contains("eqBox"), "{door}");
     assert!(!door.contains("function "), "{door}");
     let door_iface = fs::read_to_string(temp.0.join("dist/Door.d.ply")).unwrap();
-    assert!(door_iface.contains("( answer ) @\n"), "{door_iface}");
-    assert!(door_iface.contains("\"Lib\" ( answer ) ~\n"), "{door_iface}");
+    assert!(
+        door_iface.contains("..use \"Lib\" answer ;\n"),
+        "{door_iface}"
+    );
     assert!(!door_iface.contains("~ public"), "{door_iface}");
-    assert!(!door_iface.contains("( Eq "), "{door_iface}");
+    assert!(!door_iface.contains(".impl Eq "), "{door_iface}");
     let app = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
     assert!(!app.contains("answer"), "{app}");
     assert!(app.contains("import { eqNum } from \"./Lib.js\";"), "{app}");
@@ -1854,10 +1851,10 @@ fn public_import_publishes_the_word_and_the_instance() {
         ),
     );
     again.write("src/Lib.ply", lib);
-    again.write("src/Door.ply", "( answer ) @\n\"Lib\" ( answer ) ~\n");
+    again.write("src/Door.ply", "..use \"Lib\" answer ;\n");
     again.write(
         "src/App.ply",
-        "( use ) @\n\"Door\" () ~\n\"Lib\" () ~\n\"Lib\" ( Eq, eq ) ~\n\n.use ( Num Num -- Bool ) [ eq ] ::\n",
+        ".use \"Door\" ;\n.use \"Lib\" ;\n.use \"Lib\" Eq eq ;\n\n..def use ( Num Num -- Bool ) eq ;\n",
     );
     build(&again.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
@@ -1867,9 +1864,9 @@ fn public_import_publishes_the_word_and_the_instance() {
         &package_json(r#""./Lib": { "ply": "./dist/Lib.d.ply", "import": "./dist/Lib.js" }, "./Door": { "ply": "./dist/Door.d.ply", "import": "./dist/Door.js" }"#),
     );
     hidden.write("src/Lib.ply", lib);
-    hidden.write("src/Door.ply", "( hidden ) @\n\"Lib\" ( hidden ) ~\n");
+    hidden.write("src/Door.ply", "..use \"Lib\" hidden ;\n");
     let error = build(&hidden.0).unwrap_err();
-    assert_eq!(error.message, "~ \"Lib\" does not export hidden");
+    assert_eq!(error.message, ".use \"Lib\" does not export hidden");
 
     let dup = Temp::new("public-dup");
     dup.write(
@@ -1879,7 +1876,7 @@ fn public_import_publishes_the_word_and_the_instance() {
     dup.write("src/Lib.ply", lib);
     dup.write(
         "src/Door.ply",
-        "( answer ) @\n\"Lib\" ( answer ) ~\n\n.answer ( -- Num ) [ 2 ] ::\n",
+        "..use \"Lib\" answer ;\n\n..def answer ( -- Num ) 2 ;\n",
     );
     let error = build(&dup.0).unwrap_err();
     assert_eq!(error.message, "duplicate definition answer");
@@ -1896,10 +1893,10 @@ fn public_import_publishes_the_word_and_the_instance() {
         ),
     );
     clash.write("src/Lib.ply", lib);
-    clash.write("src/Door.ply", "( Eq ) @\n\"Lib\" ( Eq ) ~\n");
+    clash.write("src/Door.ply", "..use \"Lib\" Eq ;\n");
     clash.write(
         "src/App.ply",
-        "() @\n\"Door\" ( Eq ) ~\n\n.eqNum ( Num Num -- Bool ) [ drop drop false ] ::\n\n( Eq Num ) [ .eq eqNum ] #\n",
+        ".use \"Door\" Eq ;\n\n.def eqNum ( Num Num -- Bool ) drop drop false ;\n\n.impl Eq Num .eq eqNum ;\n",
     );
     let error = build(&clash.0).unwrap_err();
     assert_eq!(error.message, "incoherent instance Eq Num");
@@ -1917,14 +1914,14 @@ fn public_import_publishes_the_word_and_the_instance() {
         ),
     );
     stopped.write("src/Lib.ply", lib);
-    stopped.write("src/Door.ply", "( answer ) @\n\"Lib\" ( answer ) ~\n");
+    stopped.write("src/Door.ply", "..use \"Lib\" answer ;\n");
     stopped.write(
         "src/Mid.ply",
-        "( pass, same ) @\n\"Door\" ( answer ) ~\n\"Lib\" ( Eq, eq ) ~\n\n.pass ( Num Num -- Bool ) [ eq ] ::\n\n.same ( a. Eq a => a a -- Bool ) [ eq ] ::\n",
+        ".use \"Door\" answer ;\n.use \"Lib\" Eq eq ;\n\n..def pass ( Num Num -- Bool ) eq ;\n\n..def same ( a. Eq a => a a -- Bool ) eq ;\n",
     );
     stopped.write(
         "src/Next.ply",
-        "( use ) @\n\"Mid\" ( same ) ~\n\n.use ( Num Num -- Bool ) [ same ] ::\n",
+        ".use \"Mid\" same ;\n\n..def use ( Num Num -- Bool ) same ;\n",
     );
     build(&stopped.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let next = fs::read_to_string(stopped.0.join("dist/Next.js")).unwrap();
@@ -1945,10 +1942,10 @@ fn public_import_publishes_the_word_and_the_instance() {
         ),
     );
     both.write("src/Lib.ply", lib);
-    both.write("src/Door.ply", "( Box ) @\n\"Lib\" ( Box ) ~\n");
+    both.write("src/Door.ply", "..use \"Lib\" Box ;\n");
     both.write(
         "src/App.ply",
-        "( id ) @\n\"Door\" ( Box ) ~\n\"Lib\" ( Box ) ~\n\n.id ( a. (Box a) -- (Box a) ) [ dup drop ] ::\n",
+        ".use \"Door\" Box ;\n.use \"Lib\" Box ;\n\n..def id ( a. (Box a) -- (Box a) ) dup drop ;\n",
     );
     let error = build(&both.0).unwrap_err();
     assert_eq!(error.message, "duplicate definition Box");
@@ -1962,7 +1959,7 @@ fn a_published_local_import_resolves_beside_exports() {
         r#"{
   "name": "@algosail/door",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "exports": {
     ".": { "ply": "./dist/Door.d.ply", "import": "./dist/Door.js" }
   }
@@ -1970,11 +1967,11 @@ fn a_published_local_import_resolves_beside_exports() {
     );
     temp.write(
         "node_modules/@algosail/door/dist/Door.d.ply",
-        "language 2\n\n( answer ) @\n\n\"Lib\" ( answer ) ~\n",
+        ".language 3 ;\n\n..use \"Lib\" answer ;\n",
     );
     temp.write(
         "node_modules/@algosail/door/dist/Lib.d.ply",
-        "language 2\n\n( answer ) @\n\n.answer ( -- Num ) ::\n",
+        ".language 3 ;\n\n..def answer ( -- Num ) ;\n",
     );
     temp.write(
         "node_modules/@algosail/door/dist/Lib.js",
@@ -1990,7 +1987,7 @@ fn a_published_local_import_resolves_beside_exports() {
     );
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"@algosail/door\" ( answer ) ~\n\n.use ( -- Num ) [ answer ] ::\n",
+        ".use \"@algosail/door\" answer ;\n\n..def use ( -- Num ) answer ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let js = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
@@ -2004,10 +2001,10 @@ fn a_published_local_import_resolves_beside_exports() {
     );
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"@algosail/door/Lib\" ( answer ) ~\n\n.use ( -- Num ) [ answer ] ::\n",
+        ".use \"@algosail/door/Lib\" answer ;\n\n..def use ( -- Num ) answer ;\n",
     );
     let error = build(&temp.0).unwrap_err();
-    assert_eq!(error.message, "cannot resolve ~ \"@algosail/door/Lib\"");
+    assert_eq!(error.message, "cannot resolve .use \"@algosail/door/Lib\"");
 }
 
 #[test]
@@ -2015,9 +2012,9 @@ fn defaults_entry_and_a_kept_export_key() {
     let fresh = Temp::new("defaults");
     fresh.write(
         "package.json",
-        "{\n  \"name\": \"fresh\",\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2 }\n}\n",
+        "{\n  \"name\": \"fresh\",\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3 }\n}\n",
     );
-    fresh.write("src/App.ply", "( add ) @\n\n.add ( Num Num -- Num ) **\n");
+    fresh.write("src/App.ply", "..foreign add ( Num Num -- Num ) ;\n");
     fresh.write(
         "foreign/App.js",
         "export function add(a, b) { return a + b; }\n",
@@ -2027,19 +2024,19 @@ fn defaults_entry_and_a_kept_export_key() {
     assert!(js.contains("foreign/App.js"), "{js}");
     assert_eq!(
         fs::read_to_string(fresh.0.join("package.json")).unwrap(),
-        "{\n  \"name\": \"fresh\",\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2 }\n}\n"
+        "{\n  \"name\": \"fresh\",\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3 }\n}\n"
     );
 
     let bare = Temp::new("no-foreign");
-    bare.write("package.json", "{\n  \"ply\": { \"language\": 2 }\n}\n");
-    bare.write("src/App.ply", "( add ) @\n\n.add ( Num Num -- Num ) **\n");
+    bare.write("package.json", "{\n  \"ply\": { \"language\": 3 }\n}\n");
+    bare.write("src/App.ply", "..foreign add ( Num Num -- Num ) ;\n");
     let error = build(&bare.0).unwrap_err();
     assert_eq!(error.code, "PL0107", "{}", error.message);
 
     let typed = Temp::new("entry-type");
     typed.write(
         "package.json",
-        "{\n  \"ply\": { \"language\": 2, \"entry\": 1 }\n}\n",
+        "{\n  \"ply\": { \"language\": 3, \"entry\": 1 }\n}\n",
     );
     fs::create_dir(typed.0.join("src")).unwrap();
     let error = build(&typed.0).unwrap_err();
@@ -2048,16 +2045,16 @@ fn defaults_entry_and_a_kept_export_key() {
     let missing = Temp::new("entry-missing");
     missing.write(
         "package.json",
-        "{\n  \"ply\": { \"language\": 2, \"entry\": \"Missing\" }\n}\n",
+        "{\n  \"ply\": { \"language\": 3, \"entry\": \"Missing\" }\n}\n",
     );
-    missing.write("src/App.ply", "( id ) @\n\n.id ( Num -- Num ) [ dup drop ] ::\n");
+    missing.write("src/App.ply", "..def id ( Num -- Num ) dup drop ;\n");
     let error = build(&missing.0).unwrap_err();
     assert_eq!(error.code, "PL0124", "{}", error.message);
 
     let aligned = Temp::new("entry-align");
-    let original = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"entry\": \"App\" },\n  \"exports\": {\n    \"./keep\": \"./keep.js\",\n    \".\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" },\n    \"./Old\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" }\n  }\n}\n";
+    let original = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"entry\": \"App\" },\n  \"exports\": {\n    \"./keep\": \"./keep.js\",\n    \".\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" },\n    \"./Old\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" }\n  }\n}\n";
     aligned.write("package.json", original);
-    aligned.write("src/App.ply", "( id ) @\n\n.id ( Num -- Num ) [ dup drop ] ::\n");
+    aligned.write("src/App.ply", "..def id ( Num -- Num ) dup drop ;\n");
     build(&aligned.0).unwrap_or_else(|error| panic!("{}", error.render()));
     assert_eq!(
         fs::read_to_string(aligned.0.join("package.json")).unwrap(),
@@ -2085,9 +2082,9 @@ fn defaults_entry_and_a_kept_export_key() {
     let root = Temp::new("keep-dot");
     root.write(
         "package.json",
-        "{\n  \"ply\": { \"language\": 2 },\n  \"exports\": {\n    \".\": { \"ply\": \"./dist/Stream.d.ply\", \"import\": \"./dist/Stream.js\" },\n    \"./Old\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" }\n  }\n}\n",
+        "{\n  \"ply\": { \"language\": 3 },\n  \"exports\": {\n    \".\": { \"ply\": \"./dist/Stream.d.ply\", \"import\": \"./dist/Stream.js\" },\n    \"./Old\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" }\n  }\n}\n",
     );
-    root.write("src/App.ply", "( id ) @\n\n.id ( Num -- Num ) [ dup drop ] ::\n");
+    root.write("src/App.ply", "..def id ( Num -- Num ) dup drop ;\n");
     build_exports(&root.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let written = fs::read_to_string(root.0.join("package.json")).unwrap();
     let value: serde_json::Value = serde_json::from_str(&written).unwrap();
@@ -2109,15 +2106,15 @@ fn source_cannot_use_a_dev_dependency_and_a_check_runs_in_the_source_file() {
     let temp = Temp::new("helpers");
     temp.write(
         "package.json",
-        "{\n  \"name\": \"app\",\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2 },\n  \"devDependencies\": { \"@demo/onlydev\": \"1.0.0\" }\n}\n",
+        "{\n  \"name\": \"app\",\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3 },\n  \"devDependencies\": { \"@demo/onlydev\": \"1.0.0\" }\n}\n",
     );
     temp.write(
         "node_modules/@demo/onlydev/package.json",
-        "{\n  \"name\": \"@demo/onlydev\",\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2 },\n  \"exports\": {\n    \".\": { \"ply\": \"./dist/Door.d.ply\", \"import\": \"./dist/Door.js\" }\n  }\n}\n",
+        "{\n  \"name\": \"@demo/onlydev\",\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3 },\n  \"exports\": {\n    \".\": { \"ply\": \"./dist/Door.d.ply\", \"import\": \"./dist/Door.js\" }\n  }\n}\n",
     );
     temp.write(
         "node_modules/@demo/onlydev/dist/Door.d.ply",
-        "language 2\n\n( answer ) @\n\n.answer ( -- Num ) ::\n",
+        ".language 3 ;\n\n..def answer ( -- Num ) ;\n",
     );
     temp.write(
         "node_modules/@demo/onlydev/dist/Door.js",
@@ -2126,25 +2123,23 @@ fn source_cannot_use_a_dev_dependency_and_a_check_runs_in_the_source_file() {
     temp.write(
         "src/Lib.ply",
         "\
-( answer ) @
+..def answer ( -- Num ) 1 ;
 
-.answer ( -- Num ) [ 1 ] ::
-
-\"kept\" < 1 > [ answer ] ?
+.test \"kept\" < 1 > answer ;
 ",
     );
     temp.write(
         "src/Bad.ply",
-        "( use ) @\n\"@demo/onlydev\" ( answer ) ~\n\n.use ( -- Num ) [ answer ] ::\n",
+        ".use \"@demo/onlydev\" answer ;\n\n..def use ( -- Num ) answer ;\n",
     );
     let error = build(&temp.0).unwrap_err();
     assert_eq!(error.code, "PL0121", "{}", error.message);
     assert_eq!(error.message, "~ \"@demo/onlydev\" is a devDependency");
     fs::remove_file(temp.0.join("src/Bad.ply")).unwrap();
 
-    let blocked = "\"Support/Session\" ( twice ) ~\n\n.use ( -- Num ) [ twice ] ::\n";
+    let blocked = ".use \"Support/Session\" twice ;\n\n..def use ( -- Num ) twice ;\n";
     let error = check_buffer(&temp.0.join("src/Lib.ply"), blocked).unwrap_err();
-    assert_eq!(error.message, "cannot resolve ~ \"Support/Session\"");
+    assert_eq!(error.message, "cannot resolve .use \"Support/Session\"");
 
     let report = crate::test_run::test_package(&temp.0, "**/*.ply")
         .unwrap_or_else(|error| panic!("{}", error.render()));
@@ -2172,16 +2167,16 @@ fn an_unlisted_instance_word_is_still_called() {
     );
     temp.write(
         "src/Classes/Mappable.ply",
-        "( Mappable, map ) @\n\n.Mappable ( f. .map ( a b. (f a) (a -- b) -- (f b) ) ) &\n",
+        "..class Mappable f .map ( a b. (f a) (a -- b) -- (f b) ) ;\n",
     );
     temp.write(
         "src/Data/Stream.ply",
-        "( Stream ) @\n\"Classes/Mappable\" ( Mappable, map ) ~\n\n.Stream ( a. Stream a ) ;\n\n.mapStream ( a b. (Stream a) (a -- b) -- (Stream b) ) [ Stream _ -> [ Stream>> ] dip call Stream ] ::\n\n( Mappable Stream ) [ .map mapStream ] #\n",
+        ".use \"Classes/Mappable\" Mappable map ;\n\n..data Stream a | Stream a ;\n\n.def mapStream ( a b. (Stream a) (a -- b) -- (Stream b) ) Stream _ -> [ Stream>> ] dip call Stream ;\n\n.impl Mappable Stream .map mapStream ;\n",
     );
-    temp.write("src/Stream.ply", "( Stream ) @\n\"Data/Stream\" ( Stream ) ~\n");
+    temp.write("src/Stream.ply", "..use \"Data/Stream\" Stream ;\n");
     temp.write(
         "src/App.ply",
-        "( twice ) @\n\"Stream\" ( Stream ) ~\n\"Classes/Mappable\" ( map ) ~\n\n.twice ( (Stream Num) -- (Stream Num) ) [ [ dup drop ] map ] ::\n",
+        ".use \"Stream\" Stream ;\n.use \"Classes/Mappable\" map ;\n\n..def twice ( (Stream Num) -- (Stream Num) ) [ dup drop ] map ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let facade = fs::read_to_string(temp.0.join("dist/Stream.js")).unwrap();
@@ -2212,35 +2207,35 @@ fn an_instance_only_module_is_built() {
     );
     temp.write(
         "src/Eq.ply",
-        "( Eq, eq ) @\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Eq a .eq ( a a -- Bool ) ;\n",
     );
     temp.write(
         "src/Num.ply",
-        "( eqStr ) @\n\n.eqStr ( Str Str -- Bool ) [ drop drop true ] ::\n",
+        "..def eqStr ( Str Str -- Bool ) drop drop true ;\n",
     );
     temp.write(
         "src/Laws.ply",
-        "() @\n\n\"Eq\" ( Eq ) ~\n\n.eqInt ( Int Int -- Bool ) [ drop drop false ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n",
+        ".use \"Eq\" Eq ;\n\n.def eqInt ( Int Int -- Bool ) drop drop false ;\n\n.impl Eq Int .eq eqInt ;\n",
     );
     temp.write(
         "src/Borrowed.ply",
-        "() @\n\n\"Eq\" ( Eq ) ~\n\"Num\" ( eqStr ) ~\n\n( Eq Str ) [ .eq eqStr ] #\n",
+        ".use \"Eq\" Eq ;\n.use \"Num\" eqStr ;\n\n.impl Eq Str .eq eqStr ;\n",
     );
     temp.write(
         "src/Mixed.ply",
-        "() @\n\n\"Eq\" ( Eq ) ~\n\n.Box ( Box ) ;\n\n.eqBox ( Box Box -- Bool ) [ drop drop true ] ::\n\n.eqNum ( Num Num -- Bool ) [ drop drop false ] ::\n\n( Eq Box ) [ .eq eqBox ] #\n\n( Eq Num ) [ .eq eqNum ] #\n",
+        ".use \"Eq\" Eq ;\n\n.data Box | Box ;\n\n.def eqBox ( Box Box -- Bool ) drop drop true ;\n\n.def eqNum ( Num Num -- Bool ) drop drop false ;\n\n.impl Eq Box .eq eqBox ;\n\n.impl Eq Num .eq eqNum ;\n",
     );
     temp.write(
         "src/Secret.ply",
-        "() @\n\n\"Eq\" ( Eq ) ~\n\n.Box ( Box ) ;\n\n.eqBox ( Box Box -- Bool ) [ drop drop true ] ::\n\n( Eq Box ) [ .eq eqBox ] #\n",
+        ".use \"Eq\" Eq ;\n\n.data Box | Box ;\n\n.def eqBox ( Box Box -- Bool ) drop drop true ;\n\n.impl Eq Box .eq eqBox ;\n",
     );
     temp.write(
         "src/Hidden.ply",
-        "() @\n\n.step ( Int -- Int ) [ dup drop ] ::\n",
+        ".def step ( Int -- Int ) dup drop ;\n",
     );
     temp.write(
         "src/App.ply",
-        "( use, useStr, useNum ) @\n\n\"Laws\" ~\n\"Borrowed\" ~\n\"Mixed\" ~\n\"Eq\" ( eq ) ~\n\n.use ( Int Int -- Bool ) [ eq ] ::\n\n.useStr ( Str Str -- Bool ) [ eq ] ::\n\n.useNum ( Num Num -- Bool ) [ eq ] ::\n",
+        ".use \"Laws\" ;\n.use \"Borrowed\" ;\n.use \"Mixed\" ;\n.use \"Eq\" eq ;\n\n..def use ( Int Int -- Bool ) eq ;\n\n..def useStr ( Str Str -- Bool ) eq ;\n\n..def useNum ( Num Num -- Bool ) eq ;\n",
     );
     temp.write("dist/Laws.js", "stale\n");
     temp.write("dist/Secret.js", "stale\n");
@@ -2256,9 +2251,9 @@ fn an_instance_only_module_is_built() {
     assert!(laws.contains("export function eqInt"), "{laws}");
     assert!(!laws.contains("export { eqInt"), "{laws}");
     let laws_iface = fs::read_to_string(temp.0.join("dist/Laws.d.ply")).unwrap();
-    assert!(laws_iface.contains("( Eq Int )"), "{laws_iface}");
+    assert!(laws_iface.contains(".impl Eq Int"), "{laws_iface}");
     assert!(laws_iface.contains("eqInt"), "{laws_iface}");
-    assert!(!laws_iface.contains("( eqInt ) @"), "{laws_iface}");
+    assert!(!laws_iface.contains("..def eqInt"), "{laws_iface}");
 
     let borrowed = fs::read_to_string(temp.0.join("dist/Borrowed.js")).unwrap();
     assert!(
@@ -2267,14 +2262,14 @@ fn an_instance_only_module_is_built() {
     );
     assert!(!borrowed.contains("export function"), "{borrowed}");
     let borrowed_iface = fs::read_to_string(temp.0.join("dist/Borrowed.d.ply")).unwrap();
-    assert!(borrowed_iface.contains("( Eq Str )"), "{borrowed_iface}");
+    assert!(borrowed_iface.contains(".impl Eq Str"), "{borrowed_iface}");
 
     let mixed = fs::read_to_string(temp.0.join("dist/Mixed.js")).unwrap();
     assert!(mixed.contains("export function eqNum"), "{mixed}");
     assert!(mixed.contains("function eqBox"), "{mixed}");
     assert!(!mixed.contains("export function eqBox"), "{mixed}");
     let mixed_iface = fs::read_to_string(temp.0.join("dist/Mixed.d.ply")).unwrap();
-    assert!(mixed_iface.contains("( Eq Num )"), "{mixed_iface}");
+    assert!(mixed_iface.contains(".impl Eq Num"), "{mixed_iface}");
     assert!(!mixed_iface.contains("Box"), "{mixed_iface}");
 
     assert!(!temp.0.join("dist/Secret.js").is_file());
@@ -2329,11 +2324,11 @@ fn an_instance_only_module_is_built() {
     std::os::unix::fs::symlink(&temp.0, &link).unwrap();
     consumer.write(
         "package.json",
-        "{\n  \"name\": \"@algosail/app\",\n  \"type\": \"module\",\n  \"dependencies\": { \"@algosail/b\": \"0.0.0\" },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+        "{\n  \"name\": \"@algosail/app\",\n  \"type\": \"module\",\n  \"dependencies\": { \"@algosail/b\": \"0.0.0\" },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
     );
     consumer.write(
         "src/Use.ply",
-        "( use, useStr ) @\n\n\"@algosail/b/Laws\" ~\n\"@algosail/b/Borrowed\" ~\n\"@algosail/b/Eq\" ( eq ) ~\n\n.use ( Int Int -- Bool ) [ eq ] ::\n\n.useStr ( Str Str -- Bool ) [ eq ] ::\n",
+        ".use \"@algosail/b/Laws\" ;\n.use \"@algosail/b/Borrowed\" ;\n.use \"@algosail/b/Eq\" eq ;\n\n..def use ( Int Int -- Bool ) eq ;\n\n..def useStr ( Str Str -- Bool ) eq ;\n",
     );
     build(&consumer.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let use_js = fs::read_to_string(consumer.0.join("dist/Use.js")).unwrap();
@@ -2359,7 +2354,7 @@ fn compile_writes_a_shaken_page_and_keeps_the_node_guard() {
         r#"{
   "name": "@algosail/lib",
   "type": "module",
-  "ply": { "source": "src", "foreign": "foreign", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "foreign": "foreign", "out": "dist", "language": 3 },
   "exports": {
     ".": { "ply": "./dist/Lib.d.ply", "import": "./dist/Lib.js" },
     "./Lib": { "ply": "./dist/Lib.d.ply", "import": "./dist/Lib.js" }
@@ -2369,7 +2364,7 @@ fn compile_writes_a_shaken_page_and_keeps_the_node_guard() {
     );
     lib.write(
         "src/Lib.ply",
-        "( ping ) @\n\n.ping ( -- Unit ) **\n\n.boom ( -- Unit ) **\n\n.main ( -- Unit ) [ boom ] ::\n",
+        "..foreign ping ( -- Unit ) ;\n\n.foreign boom ( -- Unit ) ;\n\n.def main ( -- Unit ) boom ;\n",
     );
     let boom_mark = lib.0.join("boom.txt");
     let boom_lit = serde_json::to_string(&boom_mark.to_string_lossy().into_owned()).unwrap();
@@ -2392,15 +2387,15 @@ fn compile_writes_a_shaken_page_and_keeps_the_node_guard() {
   "name": "@algosail/app",
   "type": "module",
   "dependencies": { "@algosail/lib": "0.0.0" },
-  "ply": { "source": "src", "foreign": "foreign", "out": "dist", "language": 2, "entry": "App" },
+  "ply": { "source": "src", "foreign": "foreign", "out": "dist", "language": 3, "entry": "App" },
   "exports": {}
 }
 "#,
     );
-    app.write("src/Face.ply", "( ping ) @\n\"@algosail/lib\" ( ping ) ~\n");
+    app.write("src/Face.ply", "..use \"@algosail/lib\" ping ;\n");
     app.write(
         "src/App.ply",
-        "() @\n\"Face\" ( ping ) ~\n\n.touch ( -- Unit ) **\n\n.spare ( -- Unit ) [ touch ] ::\n\nping drop\ntouch drop\n",
+        ".use \"Face\" ping ;\n\n.foreign touch ( -- Unit ) ;\n\n.def spare ( -- Unit ) touch ;\n\n.run ping drop touch drop ;\n",
     );
     app.write(
         "foreign/App.js",
@@ -2499,7 +2494,7 @@ fn compile_writes_a_shaken_page_and_keeps_the_node_guard() {
 #[test]
 fn compile_flags_choose_the_entry_and_the_script() {
     let temp = Temp::new("page-flags");
-    let original = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"entry\": \"App\", \"foreign\": \"foreign\" }\n}\n";
+    let original = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"entry\": \"App\", \"foreign\": \"foreign\" }\n}\n";
     temp.write("package.json", original);
     let boom = temp.0.join("boom.txt");
     let ping = temp.0.join("ping.txt");
@@ -2507,11 +2502,11 @@ fn compile_flags_choose_the_entry_and_the_script() {
     let ping_lit = serde_json::to_string(&ping.to_string_lossy().into_owned()).unwrap();
     temp.write(
         "src/App.ply",
-        "() @\n\n.boom ( -- Unit ) **\n\n.spare ( -- Unit ) [ unit ] ::\n\nboom drop\n",
+        ".foreign boom ( -- Unit ) ;\n\n.def spare ( -- Unit ) unit ;\n\n.run boom drop ;\n",
     );
     temp.write(
         "src/Data/Ping.ply",
-        "() @\n\n.ping ( -- Unit ) **\n\n.spare ( -- Unit ) [ unit ] ::\n\nping drop\n",
+        ".foreign ping ( -- Unit ) ;\n\n.def spare ( -- Unit ) unit ;\n\n.run ping drop ;\n",
     );
     temp.write(
         "foreign/App.js",
@@ -2621,15 +2616,15 @@ fn compile_roots_a_place_when_the_module_has_no_main() {
     let lit = serde_json::to_string(&mark.to_string_lossy().into_owned()).unwrap();
     temp.write(
         "package.json",
-        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"entry\": \"Isle\", \"foreign\": \"foreign\" }\n}\n",
+        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"entry\": \"Isle\", \"foreign\": \"foreign\" }\n}\n",
     );
     temp.write(
         "src/Face.ply",
-        "( ping ) @\n\n.ping ( -- Unit ) **\n\n.hidden ( -- Unit ) [ unit ] ::\n",
+        "..foreign ping ( -- Unit ) ;\n\n.def hidden ( -- Unit ) unit ;\n",
     );
     temp.write(
         "src/Isle.ply",
-        "() @\n\"Face\" ( ping ) ~\n\n.boom ( -- Unit ) **\n\n.spare ( -- Unit ) [ boom ] ::\n\nping .offered ( Unit ) :\n",
+        ".use \"Face\" ping ;\n\n.foreign boom ( -- Unit ) ;\n\n.def spare ( -- Unit ) boom ;\n\n.val offered ( Unit ) ping ;\n",
     );
     temp.write(
         "foreign/Face.js",
@@ -2669,7 +2664,7 @@ fn compile_roots_a_place_when_the_module_has_no_main() {
     // Module variable with inferred type + additional top-level statement both run in `ply$init`.
     temp.write(
         "src/Isle.ply",
-        "() @\n\"Face\" ( ping ) ~\n\n.helper ( -- Unit ) [ ping ] ::\n\nping .offered :\nhelper drop\n",
+        ".use \"Face\" ping ;\n\n.def helper ( -- Unit ) ping ;\n\n.val offered ping ;\n.run helper drop ;\n",
     );
     fs::remove_file(&mark).unwrap();
     compile(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -2692,7 +2687,7 @@ fn compile_roots_a_place_when_the_module_has_no_main() {
     // Without any top-level code (not even a module variable), compile fails with PL0129.
     temp.write(
         "src/Isle.ply",
-        "() @\n\"Face\" ( ping ) ~\n\n.onlyWord ( -- Unit ) [ ping ] ::\n",
+        ".use \"Face\" ping ;\n\n.def onlyWord ( -- Unit ) ping ;\n",
     );
     let err = compile(&temp.0).unwrap_err();
     assert_eq!(err.code, "PL0129", "{}", err.render());
@@ -2701,12 +2696,12 @@ fn compile_roots_a_place_when_the_module_has_no_main() {
 #[test]
 fn build_flags_override_one_run() {
     let temp = Temp::new("build-flags");
-    let original = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"entry\": \"App\", \"foreign\": \"foreign\" },\n  \"exports\": {\n    \"./keep\": \"./keep.js\"\n  }\n}\n";
+    let original = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"entry\": \"App\", \"foreign\": \"foreign\" },\n  \"exports\": {\n    \"./keep\": \"./keep.js\"\n  }\n}\n";
     temp.write("package.json", original);
-    temp.write("src/App.ply", "( add ) @\n\n.add ( Num Num -- Num ) **\n");
+    temp.write("src/App.ply", "..foreign add ( Num Num -- Num ) ;\n");
     temp.write(
         "src/Data/Num.ply",
-        "( id ) @\n\n.id ( Num -- Num ) [ dup drop ] ::\n",
+        "..def id ( Num -- Num ) dup drop ;\n",
     );
     temp.write("foreign/App.js", "export function other() { return 0; }\n");
     temp.write(
@@ -2821,15 +2816,15 @@ fn build_flags_override_one_run() {
 #[test]
 fn exports_check_leaves_the_file_until_the_map_is_settled() {
     let temp = Temp::new("exports-check");
-    let original = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"out\": \"dist\" },\n  \"exports\": {\n    \"./Css\": {\n      \"ply\": \"./dist/Css.d.ply\",\n      \"import\": \"./dist/Old.js\",\n      \"default\": \"./dist/Css.js\"\n    },\n    \"./Old\": {\n      \"ply\": \"./dist/Old.d.ply\",\n      \"import\": \"./dist/Old.js\"\n    },\n    \"./KitLive\": {\n      \"import\": \"./foreign/Data/KitLive.js\"\n    }\n  }\n}\n";
+    let original = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"out\": \"dist\" },\n  \"exports\": {\n    \"./Css\": {\n      \"ply\": \"./dist/Css.d.ply\",\n      \"import\": \"./dist/Old.js\",\n      \"default\": \"./dist/Css.js\"\n    },\n    \"./Old\": {\n      \"ply\": \"./dist/Old.d.ply\",\n      \"import\": \"./dist/Old.js\"\n    },\n    \"./KitLive\": {\n      \"import\": \"./foreign/Data/KitLive.js\"\n    }\n  }\n}\n";
     temp.write("package.json", original);
     temp.write(
         "src/Css.ply",
-        "( color ) @\n\n.color ( Num -- Num ) [ dup drop ] ::\n",
+        "..def color ( Num -- Num ) dup drop ;\n",
     );
     temp.write(
         "src/Hidden.ply",
-        "() @\n\n.step ( Num -- Num ) [ dup drop ] ::\n",
+        ".def step ( Num -- Num ) dup drop ;\n",
     );
     let flags = BuildFlags {
         exports: true,
@@ -2848,7 +2843,7 @@ fn exports_check_leaves_the_file_until_the_map_is_settled() {
     assert!(!temp.0.join("dist/Hidden.d.ply").is_file());
 
     build_exports(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
-    let expected = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"out\": \"dist\" },\n  \"exports\": {\n    \"./Css\": {\n      \"ply\": \"./dist/Css.d.ply\",\n      \"import\": \"./dist/Css.js\",\n      \"default\": \"./dist/Css.js\"\n    },\n    \"./KitLive\": {\n      \"import\": \"./foreign/Data/KitLive.js\"\n    }\n  }\n}\n";
+    let expected = "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"out\": \"dist\" },\n  \"exports\": {\n    \"./Css\": {\n      \"ply\": \"./dist/Css.d.ply\",\n      \"import\": \"./dist/Css.js\",\n      \"default\": \"./dist/Css.js\"\n    },\n    \"./KitLive\": {\n      \"import\": \"./foreign/Data/KitLive.js\"\n    }\n  }\n}\n";
     assert_eq!(
         fs::read_to_string(temp.0.join("package.json")).unwrap(),
         expected
@@ -2882,9 +2877,9 @@ fn exports_paths_come_from_disk_out() {
     let temp = Temp::new("exports-disk-out");
     temp.write(
         "package.json",
-        "{\n  \"ply\": { \"language\": 2, \"out\": \"out\" },\n  \"exports\": {\n    \"./App\": { \"ply\": \"./dist/App.d.ply\", \"import\": \"./dist/App.js\" }\n  }\n}\n",
+        "{\n  \"ply\": { \"language\": 3, \"out\": \"out\" },\n  \"exports\": {\n    \"./App\": { \"ply\": \"./dist/App.d.ply\", \"import\": \"./dist/App.js\" }\n  }\n}\n",
     );
-    temp.write("src/App.ply", "( id ) @\n\n.id ( Num -- Num ) [ dup drop ] ::\n");
+    temp.write("src/App.ply", "..def id ( Num -- Num ) dup drop ;\n");
     build_with(
         &temp.0,
         &BuildFlags {
@@ -2916,9 +2911,9 @@ fn exports_root_follows_a_listed_entry() {
     let listed = Temp::new("exports-dot");
     listed.write(
         "package.json",
-        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 2, \"entry\": \"App\" },\n  \"exports\": {\n    \"./App\": { \"ply\": \"./dist/App.d.ply\", \"import\": \"./dist/App.js\" },\n    \".\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" }\n  }\n}\n",
+        "{\n  \"type\": \"module\",\n  \"ply\": { \"language\": 3, \"entry\": \"App\" },\n  \"exports\": {\n    \"./App\": { \"ply\": \"./dist/App.d.ply\", \"import\": \"./dist/App.js\" },\n    \".\": { \"ply\": \"./dist/Old.d.ply\", \"import\": \"./dist/Old.js\" }\n  }\n}\n",
     );
-    listed.write("src/App.ply", "( id ) @\n\n.id ( Num -- Num ) [ dup drop ] ::\n");
+    listed.write("src/App.ply", "..def id ( Num -- Num ) dup drop ;\n");
     build_exports(&listed.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let written = fs::read_to_string(listed.0.join("package.json")).unwrap();
     let value: serde_json::Value = serde_json::from_str(&written).unwrap();
@@ -2942,9 +2937,9 @@ fn exports_root_follows_a_listed_entry() {
     let added = Temp::new("exports-dot-add");
     added.write(
         "package.json",
-        "{\n  \"ply\": { \"language\": 2, \"entry\": \"App\" },\n  \"exports\": {\n    \"./keep\": \"./keep.js\"\n  }\n}\n",
+        "{\n  \"ply\": { \"language\": 3, \"entry\": \"App\" },\n  \"exports\": {\n    \"./keep\": \"./keep.js\"\n  }\n}\n",
     );
-    added.write("src/App.ply", "( id ) @\n\n.id ( Num -- Num ) [ dup drop ] ::\n");
+    added.write("src/App.ply", "..def id ( Num -- Num ) dup drop ;\n");
     build_with(
         &added.0,
         &BuildFlags {
@@ -2976,9 +2971,9 @@ fn exports_root_follows_a_listed_entry() {
 #[test]
 fn exports_reject_a_missing_module_before_writing() {
     let temp = Temp::new("exports-missing");
-    let original = "{\n  \"ply\": { \"language\": 2 }\n}\n";
+    let original = "{\n  \"ply\": { \"language\": 3 }\n}\n";
     temp.write("package.json", original);
-    temp.write("src/App.ply", "( id ) @\n\n.id ( Num -- Num ) [ dup drop ] ::\n");
+    temp.write("src/App.ply", "..def id ( Num -- Num ) dup drop ;\n");
     let error = build_with(
         &temp.0,
         &BuildFlags {
@@ -3001,26 +2996,26 @@ fn compile_rejects_a_bad_package() {
     let temp = Temp::new("page-bad");
     temp.write(
         "package.json",
-        r#"{ "ply": { "language": 2, "target": "web" } }"#,
+        r#"{ "ply": { "language": 3, "target": "web" } }"#,
     );
     let error = check_package(&temp.0).unwrap_err();
     assert_eq!(error.code, "PL0127", "{}", error.message);
     assert_eq!(error.message, "package.json ply.target is not a field");
     temp.write(
         "package.json",
-        r#"{ "ply": { "language": 2, "target": "node" } }"#,
+        r#"{ "ply": { "language": 3, "target": "node" } }"#,
     );
     let error = check_package(&temp.0).unwrap_err();
     assert_eq!(error.code, "PL0127");
     temp.write(
         "package.json",
-        r#"{ "ply": { "language": 2, "target": 1 } }"#,
+        r#"{ "ply": { "language": 3, "target": 1 } }"#,
     );
     let error = check_package(&temp.0).unwrap_err();
     assert_eq!(error.code, "PL0127");
 
-    temp.write("package.json", r#"{ "ply": { "language": 2 } }"#);
-    temp.write("src/App.ply", "() @\n\nunit drop\n");
+    temp.write("package.json", r#"{ "ply": { "language": 3 } }"#);
+    temp.write("src/App.ply", ".run unit drop ;\n");
     check_package(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let error = compile(&temp.0).unwrap_err();
     assert_eq!(error.code, "PL0129", "{}", error.render());
@@ -3028,22 +3023,22 @@ fn compile_rejects_a_bad_package() {
 
     temp.write(
         "package.json",
-        r#"{ "ply": { "language": 2, "entry": "App" } }"#,
+        r#"{ "ply": { "language": 3, "entry": "App" } }"#,
     );
-    temp.write("src/App.ply", "() @\n\n.idle ( -- Unit ) [ unit ] ::\n");
+    temp.write("src/App.ply", ".def idle ( -- Unit ) unit ;\n");
     check_package(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let error = compile(&temp.0).unwrap_err();
     assert_eq!(error.code, "PL0129", "{}", error.render());
 
     // Defining a `main` word without top-level executable code checks fine but fails `compile` with PL0129.
-    temp.write("src/App.ply", "() @\n\n.main ( -- Num ) [ 1 ] ::\n");
+    temp.write("src/App.ply", ".def main ( -- Num ) 1 ;\n");
     check_package(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let error = compile(&temp.0).unwrap_err();
     assert_eq!(error.code, "PL0129", "{}", error.render());
 
     temp.write(
         "src/App.ply",
-        "() @\n\n.touch ( -- Unit ) **\n\ntouch drop\n",
+        ".foreign touch ( -- Unit ) ;\n\n.run touch drop ;\n",
     );
     temp.write(
         "foreign/App.js",
@@ -3090,66 +3085,56 @@ fn a_place_keeps_one_frame_stack_in_its_defining_module() {
     temp.write(
         "src/Lib.ply",
         "\
-( base, count ) @
-
-10 .base ( Num ) :
-0 .count :
+..var base ( Num ) 10 ;
+..var count 0 ;
 ",
     );
     temp.write(
         "src/Door.ply",
-        "( base, count ) @\n\"Lib\" ( base, count ) ~\n",
+        "..use \"Lib\" base count ;\n",
     );
     temp.write(
         "src/App.ply",
         "\
-( read, store, readCount, setCount ) @
+.use \"Lib\" base count ;
 
-\"Lib\" ( base, count ) ~
+..def read ( -- Num ) base ;
 
-.read ( -- Num ) [ base ] ::
+..def store ( Num -- ) .base = ;
 
-.store ( Num -- ) [ .base = ] ::
+..def readCount ( -- Num ) count ;
 
-.readCount ( -- Num ) [ count ] ::
-
-.setCount ( Num -- ) [ .count = ] ::
+..def setCount ( Num -- ) .count = ;
 ",
     );
     temp.write(
         "src/Floor.ply",
         "\
-( read, set ) @
+.use \"Lib\" base .floor ;
 
-\"Lib\" ( base .floor ) ~
+..def read ( -- Num ) floor ;
 
-.read ( -- Num ) [ floor ] ::
-
-.set ( Num -- ) [ .floor = ] ::
+..def set ( Num -- ) .floor = ;
 ",
     );
     temp.write(
         "src/Alias.ply",
         "\
-( read, set ) @
+.use \"Lib\" .L ;
 
-\"Lib\" .L ~
+..def read ( -- Num ) L/base ;
 
-.read ( -- Num ) [ L:base ] ::
-
-.set ( Num -- ) [ .L:base = ] ::
+..def set ( Num -- ) .L/base = ;
 ",
     );
     temp.write(
         "src/Use.ply",
         "\
-( readThrough, setThrough ) @
+.use \"Door\" base count ;
 
-\"Door\" ( base, count ) ~
+..def readThrough ( -- Num ) count ;
 
-.readThrough ( -- Num ) [ count ] ::
-
-.setThrough ( Num -- ) [ .base = ] ::
+..def setThrough ( Num -- ) .base = ;
 ",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3165,9 +3150,9 @@ fn a_place_keeps_one_frame_stack_in_its_defining_module() {
     assert!(!lib.contains("export function ply$init"), "{lib}");
 
     let iface = fs::read_to_string(temp.0.join("dist/Lib.d.ply")).unwrap();
-    assert!(iface.starts_with("language 2\n"), "{iface}");
-    assert!(iface.contains(".base ( Num ) :\n"), "{iface}");
-    assert!(iface.contains(".count ( Num ) :\n"), "{iface}");
+    assert!(iface.starts_with(".language 3 ;\n"), "{iface}");
+    assert!(iface.contains("..var base ( Num ) ;\n"), "{iface}");
+    assert!(iface.contains("..var count ( Num ) ;\n"), "{iface}");
     assert!(!iface.contains("10"), "{iface}");
     crate::parse(&iface, crate::ParseMode::Interface)
         .unwrap_or_else(|error| panic!("{}", error.render("Lib.d.ply", &iface)));
@@ -3254,7 +3239,7 @@ if (base() !== 5) throw new Error(\"facade set\");
         r#"{
   "name": "consumer",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "dependencies": { "@demo/vars": "1.0.0" }
 }"#,
     );
@@ -3265,7 +3250,7 @@ if (base() !== 5) throw new Error(\"facade set\");
         r#"{
   "name": "@demo/vars",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "exports": {
     "./Lib": { "ply": "./dist/Lib.d.ply", "import": "./dist/Lib.js" }
   }
@@ -3278,12 +3263,11 @@ if (base() !== 5) throw new Error(\"facade set\");
     consumer.write(
         "src/Client.ply",
         "\
-( get, put ) @
-\"@demo/vars/Lib\" ( count ) ~
+.use \"@demo/vars/Lib\" count ;
 
-.get ( -- Num ) [ count ] ::
+..def get ( -- Num ) count ;
 
-.put ( Num -- ) [ .count = ] ::
+..def put ( Num -- ) .count = ;
 ",
     );
     build(&consumer.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3322,16 +3306,16 @@ fn watch_pair(label: &str) -> Temp {
 #[test]
 fn a_body_edit_rewrites_one_module() {
     let temp = watch_pair("watch-body");
-    temp.write("src/Lib.ply", "( answer ) @\n\n.answer ( -- Num ) [ 1 ] ::\n");
+    temp.write("src/Lib.ply", "..def answer ( -- Num ) 1 ;\n");
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"Lib\" ( answer ) ~\n\n.use ( -- Num ) [ answer ] ::\n",
+        ".use \"Lib\" answer ;\n\n..def use ( -- Num ) answer ;\n",
     );
     let mut session =
         super::open_built(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let lib_before = fs::read_to_string(temp.0.join("dist/Lib.js")).unwrap();
     let app_before = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
-    temp.write("src/Lib.ply", "( answer ) @\n\n.answer ( -- Num ) [ 2 ] ::\n");
+    temp.write("src/Lib.ply", "..def answer ( -- Num ) 2 ;\n");
     session
         .refresh_path(&temp.0.join("src/Lib.ply"))
         .unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3345,10 +3329,10 @@ fn a_body_edit_rewrites_one_module() {
 #[test]
 fn a_published_word_rewrites_the_importer() {
     let temp = watch_pair("watch-face");
-    temp.write("src/Lib.ply", "( answer ) @\n\n.answer ( -- Num ) [ 1 ] ::\n");
+    temp.write("src/Lib.ply", "..def answer ( -- Num ) 1 ;\n");
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"Lib\" .Lib ~\n\n.use ( -- Num ) [ Lib:answer ] ::\n",
+        ".use \"Lib\" .Lib ;\n\n..def use ( -- Num ) Lib/answer ;\n",
     );
     let mut session =
         super::open_built(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3356,7 +3340,7 @@ fn a_published_word_rewrites_the_importer() {
     assert!(!app_before.contains("extra"), "{app_before}");
     temp.write(
         "src/Lib.ply",
-        "( answer, extra ) @\n\n.answer ( -- Num ) [ 1 ] ::\n\n.extra ( -- Num ) [ 3 ] ::\n",
+        "..def answer ( -- Num ) 1 ;\n\n..def extra ( -- Num ) 3 ;\n",
     );
     session
         .refresh_path(&temp.0.join("src/Lib.ply"))
@@ -3366,12 +3350,12 @@ fn a_published_word_rewrites_the_importer() {
     assert!(lib_after.contains("extra"), "{lib_after}");
     assert!(!app_after.contains("extra"), "{app_after}");
     assert_eq!(app_before, app_after);
-    temp.write("src/Lib.ply", "( extra ) @\n\n.extra ( -- Num ) [ 3 ] ::\n");
+    temp.write("src/Lib.ply", "..def extra ( -- Num ) 3 ;\n");
     let error = session
         .refresh_path(&temp.0.join("src/Lib.ply"))
         .unwrap_err();
     assert_eq!(error.code, "PL0054", "{}", error.render());
-    assert!(error.message.contains("Lib:answer"), "{}", error.render());
+    assert!(error.message.contains("Lib/answer"), "{}", error.render());
     assert_eq!(
         fs::read_to_string(temp.0.join("dist/App.js")).unwrap(),
         app_before
@@ -3381,16 +3365,16 @@ fn a_published_word_rewrites_the_importer() {
 #[test]
 fn a_check_error_keeps_the_previous_javascript() {
     let temp = watch_pair("watch-error");
-    temp.write("src/Lib.ply", "( answer ) @\n\n.answer ( -- Num ) [ 1 ] ::\n");
+    temp.write("src/Lib.ply", "..def answer ( -- Num ) 1 ;\n");
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"Lib\" ( answer ) ~\n\n.use ( -- Num ) [ answer ] ::\n",
+        ".use \"Lib\" answer ;\n\n..def use ( -- Num ) answer ;\n",
     );
     let mut session =
         super::open_built(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
     let lib_before = fs::read_to_string(temp.0.join("dist/Lib.js")).unwrap();
     let app_before = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
-    temp.write("src/Lib.ply", "( answer ) @\n\n.answer ( -- Num ) [ \"no\" ] ::\n");
+    temp.write("src/Lib.ply", "..def answer ( -- Num ) \"no\" ;\n");
     let error = session
         .refresh_path(&temp.0.join("src/Lib.ply"))
         .unwrap_err();
@@ -3403,7 +3387,7 @@ fn a_check_error_keeps_the_previous_javascript() {
         fs::read_to_string(temp.0.join("dist/App.js")).unwrap(),
         app_before
     );
-    temp.write("src/Lib.ply", "( answer ) @\n\n.answer ( -- Num ) [ 4 ] ::\n");
+    temp.write("src/Lib.ply", "..def answer ( -- Num ) 4 ;\n");
     session
         .refresh_path(&temp.0.join("src/Lib.ply"))
         .unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3425,10 +3409,10 @@ fn a_deleted_source_removes_its_output_directory() {
             r#""./Keep": { "ply": "./dist/Keep.d.ply", "import": "./dist/Keep.js" }"#,
         ),
     );
-    temp.write("src/Keep.ply", "( id ) @\n\n.id ( Int -- Int ) [ dup drop ] ::\n");
+    temp.write("src/Keep.ply", "..def id ( Int -- Int ) dup drop ;\n");
     temp.write(
         "src/Old/Gone.ply",
-        "( id ) @\n\n.id ( Int -- Int ) [ dup drop ] ::\n",
+        "..def id ( Int -- Int ) dup drop ;\n",
     );
     let mut session =
         super::open_built(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3447,10 +3431,10 @@ fn a_deleted_source_removes_its_output_directory() {
 #[test]
 fn watch_rejects_exports() {
     let temp = watch_pair("watch-exports");
-    temp.write("src/Lib.ply", "( answer ) @\n\n.answer ( -- Num ) [ 1 ] ::\n");
+    temp.write("src/Lib.ply", "..def answer ( -- Num ) 1 ;\n");
     temp.write(
         "src/App.ply",
-        "( use ) @\n\"Lib\" ( answer ) ~\n\n.use ( -- Num ) [ answer ] ::\n",
+        ".use \"Lib\" answer ;\n\n..def use ( -- Num ) answer ;\n",
     );
     let error = super::build_watch(
         &temp.0,
@@ -3479,7 +3463,7 @@ fn newtype_instance_forwarding_works_across_modules_and_interfaces() {
     );
     temp.write(
         "src/Eq.ply",
-        "( Eq, eq ) @\n\n.eqNum ( Num Num -- Bool ) **\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n( Eq Num ) [ .eq eqNum ] #\n",
+        ".foreign eqNum ( Num Num -- Bool ) ;\n\n..class Eq a .eq ( a a -- Bool ) ;\n\n.impl Eq Num .eq eqNum ;\n",
     );
     temp.write(
         "foreign/Eq.js",
@@ -3487,17 +3471,17 @@ fn newtype_instance_forwarding_works_across_modules_and_interfaces() {
     );
     temp.write(
         "src/Sum.ply",
-        "( Sum, Age ) @\n\"Eq\" ( Eq ) ~\n\n.Sum ( a. Sum a ) ==\n.Age ( Age Num ) ==\n\n( Eq a => Eq (Sum a) ) == #\n( Eq Age ) == #\n",
+        ".use \"Eq\" Eq ;\n\n..newtype Sum a = a ;\n..newtype Age = Num ;\n\n.impl Eq a => Eq (Sum a) == ;\n.impl Eq Age == ;\n",
     );
     temp.write(
         "src/App.ply",
-        "( sameSum, sameAge ) @\n\"Eq\" ( eq ) ~\n\"Sum\" ( Sum, Age ) ~\n\n.sameSum ( (Sum Num) (Sum Num) -- Bool ) [ eq ] ::\n\n.sameAge ( Age Age -- Bool ) [ eq ] ::\n",
+        ".use \"Eq\" eq ;\n.use \"Sum\" Sum Age ;\n\n..def sameSum ( (Sum Num) (Sum Num) -- Bool ) eq ;\n\n..def sameAge ( Age Age -- Bool ) eq ;\n",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
     let sum_iface = fs::read_to_string(temp.0.join("dist/Sum.d.ply")).unwrap();
-    assert!(sum_iface.contains("( Eq a => Eq (Sum a) ) == #"), "{sum_iface}");
-    assert!(sum_iface.contains("( Eq Age ) == #"), "{sum_iface}");
+    assert!(sum_iface.contains(".impl Eq a => Eq (Sum a) == ;"), "{sum_iface}");
+    assert!(sum_iface.contains(".impl Eq Age == ;"), "{sum_iface}");
     crate::parse(&sum_iface, crate::ParseMode::Interface)
         .unwrap_or_else(|error| panic!("{}", error.render("Sum.d.ply", &sum_iface)));
 
@@ -3515,7 +3499,7 @@ fn newtype_instance_forwarding_works_across_modules_and_interfaces() {
         r#"{
   "name": "consumer",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "dependencies": { "@demo/sum": "1.0.0" }
 }"#,
     );
@@ -3526,7 +3510,7 @@ fn newtype_instance_forwarding_works_across_modules_and_interfaces() {
         r#"{
   "name": "@demo/sum",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "exports": {
     "./Eq": { "ply": "./dist/Eq.d.ply", "import": "./dist/Eq.js" },
     "./Sum": { "ply": "./dist/Sum.d.ply", "import": "./dist/Sum.js" }
@@ -3541,7 +3525,7 @@ fn newtype_instance_forwarding_works_across_modules_and_interfaces() {
     fs::copy(temp.0.join("foreign/Eq.js"), dep.join("foreign/Eq.js")).unwrap();
     consumer.write(
         "src/Use.ply",
-        "( check ) @\n\"@demo/sum/Eq\" ( eq ) ~\n\"@demo/sum/Sum\" ( Sum ) ~\n\n.check ( (Sum Num) (Sum Num) -- Bool ) [ eq ] ::\n",
+        ".use \"@demo/sum/Eq\" eq ;\n.use \"@demo/sum/Sum\" Sum ;\n\n..def check ( (Sum Num) (Sum Num) -- Bool ) eq ;\n",
     );
     build(&consumer.0).unwrap_or_else(|error| panic!("{}", error.render()));
     node(
@@ -3565,30 +3549,27 @@ fn inline_instance_method_quotations_work_across_modules_and_interfaces() {
     temp.write(
         "src/Eq.ply",
         "\
-( Eq, eq, same ) @
+..class Eq a .eq ( a a -- Bool ) ;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
-
-( Eq Bool ) [
+.impl Eq Bool
   .eq [
     true true -> drop drop true,
     false false -> drop drop true,
     _ _ -> drop drop false
   ]
-] #
+;
 
-.same ( a. Eq a => a a -- Bool ) [ eq ] ::
+..def same ( a. Eq a => a a -- Bool ) eq ;
 ",
     );
     temp.write(
         "src/App.ply",
         "\
-( bothDirect, bothPoly ) @
-\"Eq\" ( eq, same ) ~
+.use \"Eq\" eq same ;
 
-.bothDirect ( Bool Bool -- Bool ) [ eq ] ::
+..def bothDirect ( Bool Bool -- Bool ) eq ;
 
-.bothPoly ( Bool Bool -- Bool ) [ same ] ::
+..def bothPoly ( Bool Bool -- Bool ) same ;
 ",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3601,9 +3582,9 @@ fn inline_instance_method_quotations_work_across_modules_and_interfaces() {
     );
 
     let eq_iface = fs::read_to_string(temp.0.join("dist/Eq.d.ply")).unwrap();
-    assert!(eq_iface.starts_with("language 2\n"), "{eq_iface}");
+    assert!(eq_iface.starts_with(".language 3 ;\n"), "{eq_iface}");
     assert!(eq_iface.contains(&synth), "{eq_iface}");
-    assert!(eq_iface.contains("( Eq Bool )"), "{eq_iface}");
+    assert!(eq_iface.contains(".impl Eq Bool"), "{eq_iface}");
     crate::parse(&eq_iface, crate::ParseMode::Interface)
         .unwrap_or_else(|error| panic!("{}", error.render("Eq.d.ply", &eq_iface)));
 
@@ -3631,7 +3612,7 @@ if (bothPoly(true, true) !== true || bothPoly(false, false) !== true || bothPoly
         r#"{
   "name": "consumer",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "dependencies": { "@demo/eq": "1.0.0" }
 }"#,
     );
@@ -3642,7 +3623,7 @@ if (bothPoly(true, true) !== true || bothPoly(false, false) !== true || bothPoly
         r#"{
   "name": "@demo/eq",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "exports": {
     "./Eq": { "ply": "./dist/Eq.d.ply", "import": "./dist/Eq.js" }
   }
@@ -3655,10 +3636,9 @@ if (bothPoly(true, true) !== true || bothPoly(false, false) !== true || bothPoly
     consumer.write(
         "src/Use.ply",
         "\
-( check ) @
-\"@demo/eq/Eq\" ( same ) ~
+.use \"@demo/eq/Eq\" same ;
 
-.check ( Bool Bool -- Bool ) [ same ] ::
+..def check ( Bool Bool -- Bool ) same ;
 ",
     );
     build(&consumer.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3679,26 +3659,24 @@ fn inline_higher_order_and_shadowed_var_instances_roundtrip_via_interface() {
         r#"{
   "name": "@demo/ho",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 }
+  "ply": { "source": "src", "out": "dist", "language": 3 }
 }"#,
     );
     lib.write(
         "src/Either.ply",
         "\
-( Functor, map, Either, Left, Right ) @
-
-.Functor ( f.
+..class Functor f
   .map ( (f a) (a -- b) -- (f b) )
-) &
+;
 
-.Either ( a b. Left a | Right b ) ;
+..data Either a b | Left a | Right b ;
 
-( Functor (Either a) ) [
+.impl Functor (Either a)
   .map [
     Right _ -> [ Right>> ] dip call Right,
     Left _ -> drop Left>> Left
   ]
-] #
+;
 ",
     );
     build(&lib.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3711,7 +3689,7 @@ fn inline_higher_order_and_shadowed_var_instances_roundtrip_via_interface() {
         r#"{
   "name": "consumer",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "dependencies": { "@demo/ho": "1.0.0" }
 }"#,
     );
@@ -3722,7 +3700,7 @@ fn inline_higher_order_and_shadowed_var_instances_roundtrip_via_interface() {
         r#"{
   "name": "@demo/ho",
   "type": "module",
-  "ply": { "source": "src", "out": "dist", "language": 2 },
+  "ply": { "source": "src", "out": "dist", "language": 3 },
   "exports": {
     "./Either": { "ply": "./dist/Either.d.ply", "import": "./dist/Either.js" }
   }
@@ -3735,12 +3713,11 @@ fn inline_higher_order_and_shadowed_var_instances_roundtrip_via_interface() {
     consumer.write(
         "src/Use.ply",
         "\
-( bumpRight ) @
-\"@demo/ho/Either\" ( map, Either, Left, Right ) ~
+.use \"@demo/ho/Either\" map Either Left Right ;
 
-.bumpRight ( (Either Str Bool) -- (Either Str Bool) ) [
+..def bumpRight ( (Either Str Bool) -- (Either Str Bool) )
   [ [ false ] [ true ] if ] map
-] ::
+;
 ",
     );
     build(&consumer.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3775,70 +3752,64 @@ fn wildcard_and_selective_reexports_and_bare_wildcard_imports_work_end_to_end() 
     temp.write(
         "src/Alpha.ply",
         "\
-( Box, unbox, Eq, eq, unusedWord ) @
-
-.Box ( a. Box a ) ;
-.unbox ( (Box a) -- a ) [ Box>> ] ::
-.unusedWord ( -- Num ) [ 99 ] ::
-.Eq ( a. .eq ( a a -- Bool ) ) &
-.eqNum ( Num Num -- Bool ) [ drop drop true ] ::
-( Eq Num ) [ .eq eqNum ] #
+..data Box a | Box a ;
+..def unbox ( (Box a) -- a ) Box>> ;
+..def unusedWord ( -- Num ) 99 ;
+..class Eq a .eq ( a a -- Bool ) ;
+.def eqNum ( Num Num -- Bool ) drop drop true ;
+.impl Eq Num .eq eqNum ;
 ",
     );
     temp.write(
         "src/Beta.ply",
         "\
-( pair, counter ) @
-
-.pair ( a -- a a ) [ dup ] ::
-7 .counter ( Num ) :
+..def pair ( a -- a a ) dup ;
+..val counter ( Num ) 7 ;
 ",
     );
-    // Pure barrel module with NO local `( ... ) @` list.
+    // Pure barrel module with `..use ... * ;` re-exports.
     temp.write(
         "src/Barrel.ply",
         "\
-\"Alpha\" @
-\"Beta\" @
+..use \"Alpha\" * ;
+..use \"Beta\" * ;
 ",
     );
     // Selective re-export with rename + local word that uses a private import.
     temp.write(
         "src/Selective.ply",
         "\
-( localWrap ) @
-\"Alpha\" ( Box ) ~
-\"Alpha\" ( unbox .openBox ) @
-\"Beta\" ( pair ) @
+.use \"Alpha\" Box ;
+..use \"Alpha\" unbox .openBox ;
+..use \"Beta\" pair ;
 
-.localWrap ( a -- (Box a) ) [ Box ] ::
+..def localWrap ( a -- (Box a) ) Box ;
 ",
     );
-    // Consumer using bare wildcard import `"Barrel" ~`.
+    // Consumer using wildcard import `.use "Barrel" * ;`.
     temp.write(
         "src/App.ply",
         "\
-( run, checkSelective ) @
-\"Barrel\" ~
-\"Selective\" ( openBox, localWrap ) ~
+.use \"Barrel\" * ;
+.use \"Selective\" openBox localWrap ;
 
-.run ( -- Num Bool ) [
+..def run ( -- Num Bool )
   counter Box unbox
   pair eq
   counter swap
-] ::
+;
 
-.checkSelective ( -- Num ) [
+..def checkSelective ( -- Num )
   42 localWrap openBox
-] ::
+;
 ",
     );
     build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
     // Barrel interface preserves wildcard re-exports; App drops unusedWord from JS import.
     let barrel_iface = fs::read_to_string(temp.0.join("dist/Barrel.d.ply")).unwrap();
-    assert!(barrel_iface.contains("\"Alpha\" @"), "{barrel_iface}");
-    assert!(barrel_iface.contains("\"Beta\" @"), "{barrel_iface}");
+    assert!(barrel_iface.contains("..use \"Alpha\" * ;"), "{barrel_iface}");
+    assert!(barrel_iface.contains("..use \"Beta\" * ;"), "{barrel_iface}");
     let app_js = fs::read_to_string(temp.0.join("dist/App.js")).unwrap();
     assert!(!app_js.contains("unusedWord"), "unused word leaked:\n{app_js}");
 
@@ -3852,42 +3823,41 @@ if (checkSelective() !== 42) throw new Error(\"selective\");
 ",
     );
 
-    // Re-export does NOT bind into local scope.
-    let leak = Temp::new("reexport-no-local");
-    leak.write("package.json", &package_json(""));
-    leak.write("src/Alpha.ply", "( answer ) @\n.answer ( -- Num ) [ 1 ] ::\n");
-    leak.write(
-        "src/Bad.ply",
-        "\"Alpha\" @\n.use ( -- Num ) [ answer ] ::\n",
+    // `..use "Mod" * ;` BOTH binds into local scope AND re-exports in v3.
+    let local_reexport = Temp::new("reexport-local-bind");
+    local_reexport.write("package.json", &package_json(""));
+    local_reexport.write("src/Alpha.ply", "..def answer ( -- Num ) 1 ;\n");
+    local_reexport.write(
+        "src/Both.ply",
+        "..use \"Alpha\" * ;\n..def use ( -- Num ) answer ;\n",
     );
-    let err = build(&leak.0).unwrap_err();
-    assert!(err.message.contains("answer"), "{}", err.message);
+    build(&local_reexport.0).unwrap_or_else(|error| panic!("{}", error.render()));
 
-    // Duplicate export collision between two `"Mod" @` re-exports.
+    // Duplicate export collision between two `..use "Mod" * ;` re-exports.
     let collide = Temp::new("reexport-collide");
     collide.write("package.json", &package_json(""));
-    collide.write("src/A.ply", "( same ) @\n.same ( -- Num ) [ 1 ] ::\n");
-    collide.write("src/B.ply", "( same ) @\n.same ( -- Num ) [ 2 ] ::\n");
-    collide.write("src/Both.ply", "\"A\" @\n\"B\" @\n");
+    collide.write("src/A.ply", "..def same ( -- Num ) 1 ;\n");
+    collide.write("src/B.ply", "..def same ( -- Num ) 2 ;\n");
+    collide.write("src/Both.ply", "..use \"A\" * ;\n..use \"B\" * ;\n");
     let err = build(&collide.0).unwrap_err();
     assert_eq!(err.code, "PL0053", "{}", err.render());
 
-    // Duplicate export collision between local `( same ) @` and `"A" @`.
+    // Duplicate export collision between local `..def same` and `..use "A" * ;`.
     let collide_local = Temp::new("reexport-collide-local");
     collide_local.write("package.json", &package_json(""));
-    collide_local.write("src/A.ply", "( same ) @\n.same ( -- Num ) [ 1 ] ::\n");
+    collide_local.write("src/A.ply", "..def same ( -- Num ) 1 ;\n");
     collide_local.write(
         "src/Both.ply",
-        "( same ) @\n\"A\" @\n.same ( -- Num ) [ 2 ] ::\n",
+        "..use \"A\" * ;\n..def same ( -- Num ) 2 ;\n",
     );
     let err = build(&collide_local.0).unwrap_err();
     assert_eq!(err.code, "PL0053", "{}", err.render());
 
-    // `--exports --all` includes a pure `"Mod" @` barrel module.
+    // `--exports --all` includes a pure `..use "Mod" * ;` barrel module.
     let barrel_pkg = Temp::new("reexport-exports-all");
     barrel_pkg.write("package.json", &package_json(""));
-    barrel_pkg.write("src/A.ply", "( one ) @\n.one ( -- Num ) [ 1 ] ::\n");
-    barrel_pkg.write("src/Barrel.ply", "\"A\" @\n");
+    barrel_pkg.write("src/A.ply", "..def one ( -- Num ) 1 ;\n");
+    barrel_pkg.write("src/Barrel.ply", "..use \"A\" * ;\n");
     build_with(
         &barrel_pkg.0,
         &BuildFlags {
@@ -3906,7 +3876,7 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
     // 1. Stack dump on PL0061 (mid-word) and PL0064 (underflow).
     let diag = crate::check(
         &crate::parse(
-            ".f ( Num Str -- Num ) [ drop ] ::\n.bad ( Str -- Num ) [ \"hi\" f ] ::\n",
+            ".def f ( Num Str -- Num ) drop ;\n.def bad ( Str -- Num ) \"hi\" f ;\n",
             crate::ParseMode::Source,
         )
         .unwrap(),
@@ -3922,7 +3892,7 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
     );
 
     let underflow = crate::check(
-        &crate::parse(".bad ( -- Num ) [ drop 1 ] ::\n", crate::ParseMode::Source).unwrap(),
+        &crate::parse(".def bad ( -- Num ) drop 1 ;\n", crate::ParseMode::Source).unwrap(),
     )
     .unwrap_err();
     assert_eq!(underflow.code, "PL0064");
@@ -3940,11 +3910,11 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
     priv_pkg.write("package.json", &package_json(""));
     priv_pkg.write(
         "src/User.ply",
-        "( User, make ) @\n.User ( MkUser .name Str .age Num ) ;\n.make ( -- User ) [ \"Ada\" 42 MkUser ] ::\n",
+        "..opaque User | MkUser .name Str .age Num ;\n..def make ( -- User ) \"Ada\" 42 MkUser ;\n",
     );
     priv_pkg.write(
         "src/App.ply",
-        "( read ) @\n\"User\" ( User, make ) ~\n.read ( -- Str ) [ make name>> ] ::\n",
+        ".use \"User\" User make ;\n..def read ( -- Str ) make name>> ;\n",
     );
     let err = build(&priv_pkg.0).unwrap_err();
     assert_eq!(err.code, "PL0132", "{}", err.render());
@@ -3958,15 +3928,15 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
     let dup = Temp::new("duplicate-npm-pkg");
     dup.write(
         "package.json",
-        "{\n  \"name\": \"app\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+        "{\n  \"name\": \"app\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
     );
     dup.write(
         "node_modules/shared/package.json",
-        "{\n  \"name\": \"shared\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Shared.d.ply\", \"default\": \"./dist/Shared.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+        "{\n  \"name\": \"shared\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Shared.d.ply\", \"default\": \"./dist/Shared.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
     );
     dup.write(
         "node_modules/shared/dist/Shared.d.ply",
-        "language 2\n( Token ) @\n.Token ( Token ) ;\n",
+        ".language 3 ;\n..data Token | Token ;\n",
     );
     dup.write(
         "node_modules/shared/dist/Shared.js",
@@ -3974,15 +3944,15 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
     );
     dup.write(
         "node_modules/dep/package.json",
-        "{\n  \"name\": \"dep\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Dep.d.ply\", \"default\": \"./dist/Dep.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+        "{\n  \"name\": \"dep\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Dep.d.ply\", \"default\": \"./dist/Dep.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
     );
     dup.write(
         "node_modules/dep/node_modules/shared/package.json",
-        "{\n  \"name\": \"shared\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Shared.d.ply\", \"default\": \"./dist/Shared.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+        "{\n  \"name\": \"shared\",\n  \"exports\": { \".\": { \"ply\": \"./dist/Shared.d.ply\", \"default\": \"./dist/Shared.js\" } },\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
     );
     dup.write(
         "node_modules/dep/node_modules/shared/dist/Shared.d.ply",
-        "language 2\n( Token ) @\n.Token ( Token ) ;\n",
+        ".language 3 ;\n..data Token | Token ;\n",
     );
     dup.write(
         "node_modules/dep/node_modules/shared/dist/Shared.js",
@@ -3990,7 +3960,7 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
     );
     dup.write(
         "node_modules/dep/dist/Dep.d.ply",
-        "language 2\n( make ) @\n\"shared\" ( Token ) ~\n.make ( -- Token ) ::\n",
+        ".language 3 ;\n.use \"shared\" Token ;\n..def make ( -- Token ) ;\n",
     );
     dup.write(
         "node_modules/dep/dist/Dep.js",
@@ -3998,24 +3968,23 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
     );
     dup.write(
         "src/Main.ply",
-        "( run ) @\n\"shared\" ( Token ) ~\n\"dep\" ( make ) ~\n.run ( -- Token ) [ make ] ::\n",
+        ".use \"shared\" Token ;\n.use \"dep\" make ;\n..def run ( -- Token ) make ;\n",
     );
     let dup_err = build(&dup.0).unwrap_err();
     assert_eq!(dup_err.code, "PL0151", "{}", dup_err.render());
     assert!(dup_err.render().contains("duplicate package shared:"), "{}", dup_err.render());
 
-    // 4. Deterministic inline instance method naming: inserting a probe above `#` does not change the exported JS name.
+    // 4. Deterministic inline instance method naming: inserting a probe above `.impl` does not change the exported JS name.
     let stable = Temp::new("stable-inst-name");
     stable.write("package.json", &package_json(""));
     stable.write(
         "src/Mod.ply",
         "\
-( Eq, eq ) @
-.Eq ( a. .eq ( a a -- Bool ) ) &
-\"probe above\" < true > [ true ] ?
-( Eq Bool ) [
+..class Eq a .eq ( a a -- Bool ) ;
+.test \"probe above\" < true > true ;
+.impl Eq Bool
   .eq [ drop drop true ]
-] #
+;
 ",
     );
     build(&stable.0).unwrap_or_else(|e| panic!("{}", e.render()));
@@ -4032,26 +4001,26 @@ fn editor_local_imports_require_exact_case() {
     temp.write("package.json", &package_json(""));
     temp.write(
         "src/Ui/Header.ply",
-        "( title ) @\n.title ( -- Str ) [ \"ok\" ] ::\n",
+        "..def title ( -- Str ) \"ok\" ;\n",
     );
     let layout_path = temp.0.join("src/Ui/Layout.ply");
 
     // Exact casing succeeds in check_buffer, provider_file, and load_provider.
-    let exact = "( view ) @\n\"Ui/Header\" ( title ) ~\n.view ( -- Str ) [ title ] ::\n";
+    let exact = ".use \"Ui/Header\" title ;\n..def view ( -- Str ) title ;\n";
     temp.write("src/Ui/Layout.ply", exact);
     check_buffer(&layout_path, exact).unwrap_or_else(|e| panic!("{}", e.message));
     assert!(provider_file(&layout_path, "Ui/Header").is_some());
     assert!(load_provider(&layout_path, "Ui/Header").is_some());
 
     // Directory casing mismatch fails with PL0092 and resolves to None.
-    let bad_dir = "( view ) @\n\"UI/Header\" ( title ) ~\n.view ( -- Str ) [ title ] ::\n";
+    let bad_dir = ".use \"UI/Header\" title ;\n..def view ( -- Str ) title ;\n";
     let err = check_buffer(&layout_path, bad_dir).unwrap_err();
     assert_eq!(err.code, "PL0092", "{}", err.message);
     assert!(provider_file(&layout_path, "UI/Header").is_none());
     assert!(load_provider(&layout_path, "UI/Header").is_none());
 
     // File name casing mismatch fails with PL0092 and resolves to None.
-    let bad_file = "( view ) @\n\"Ui/header\" ( title ) ~\n.view ( -- Str ) [ title ] ::\n";
+    let bad_file = ".use \"Ui/header\" title ;\n..def view ( -- Str ) title ;\n";
     let err = check_buffer(&layout_path, bad_file).unwrap_err();
     assert_eq!(err.code, "PL0092", "{}", err.message);
     assert!(provider_file(&layout_path, "Ui/header").is_none());
@@ -4060,7 +4029,7 @@ fn editor_local_imports_require_exact_case() {
     // Interface-only fallback (.d.ply) also requires exact casing.
     temp.write(
         "dist/Ui/OnlyIface.d.ply",
-        "language 2\n( label ) @\n.label ( -- Str ) ::\n",
+        ".language 3 ;\n..def label ( -- Str ) ;\n",
     );
     assert!(provider_file(&layout_path, "Ui/OnlyIface").is_some());
     assert!(provider_file(&layout_path, "UI/OnlyIface").is_none());

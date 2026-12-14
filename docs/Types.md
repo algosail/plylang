@@ -47,9 +47,9 @@ No parameters. The only value is the literal `unit`. JavaScript emits `undefined
 One parameter, written `(Array a)`. A literal is a program between `<` and `>`. It starts from an empty stack and does not see the stack outside. The values it leaves are the elements. The left element, index 0, is the bottom value. `<>` is empty. Every element has one type.
 
 ```ply
-.nums ( -- (Array Num) ) [ < 1 2 3 > ] ::
+.def nums ( -- (Array Num) ) < 1 2 3 > ;
 
-.paired ( -- (Array Num) ) [ < 1 dup > ] ::
+.def paired ( -- (Array Num) ) < 1 dup > ;
 ```
 
 `< 1 2 add >` is one number, once `add` is in scope. A quotation is a value. `< [ dup drop ] [ dup drop ] >` is an array of quotations, and the quotations do not run until something calls them. A pattern does not run the program.
@@ -60,17 +60,16 @@ A pattern has one fixed length and leaves the array on the stack. `<>` matches o
 
 ## Matching a shape
 
-A bare name that is not a constructor of the slot matches a visible `Nullary`, `Unary`, or `Binary` instance and leaves the value. The class is the arity of the head. The prelude gives `Nullary` to `Num`, `Int`, `Str`, `Bool`, and `Unit`, and `Unary` to `Array`. A foreign type declared with `*` is matched the same way when its module writes the instance. Until that module is imported, the pattern is `no instance for Nullary Buffer`, or `no instance for Unary Hub`. `Cell` has no instance.
+A bare name that is not a constructor of the slot matches a visible `Nullary`, `Unary`, or `Binary` instance and leaves the value. The class is the arity of the head. The prelude gives `Nullary` to `Num`, `Int`, `Str`, `Bool`, and `Unit`, and `Unary` to `Array`. A foreign type declared with `.foreign` is matched the same way when its module writes the instance. Until that module is imported, the pattern is `no instance for Nullary Buffer`, or `no instance for Unary Hub`. `Cell` has no instance.
 
 `(Array Num)` tests the array and then every element, through that instance's parameter word. Nested `(Array (Array Num))` follows. `(Array _)` does not test the element. `(Map Str Num)` needs `Binary`, and `(Map _ Num)` tests only the second parameter. `(Hub Num)` is `no instance for Unary Hub` until that module defines `Unary`. Write the head until then.
 
 The arm is checked against the word's signature with those variables filled in. The other arms and the caller keep the original signature. The compiler does not prove two checks are disjoint, so on a variable slot both `Num ->` and `Str ->` stay, and a later `_` is still required.
 
 ```ply
-.held ( a. a -- a ) [
+.def held ( a. a -- a )
   Num ->,
-  _ ->
-] ::
+  _ -> ;
 ```
 
 `Num ->` is `( Num -- Num )`. `_ ->` is `( a -- a )`. Both leave the value. `1 held` is `Num`. `"hi" held` is `Str`.
@@ -79,13 +78,13 @@ The arm is checked against the word's signature with those variables filled in. 
 
 ## Foreign data
 
-`*` declares a foreign type with no constructors. JavaScript emits nothing for it. The values come from `**` foreign words. Match the type when its module gives it `Nullary`, `Unary`, or `Binary`. The pattern calls that module's word.
+`.foreign` declares a foreign type with no constructors (and `.foreign name ( sig ) ;` declares foreign words). JavaScript emits nothing for a foreign type. The values come from foreign words. Match the type when its module gives it `Nullary`, `Unary`, or `Binary`. The pattern calls that module's word.
 
 A parameter indexes the value. `(Hub Num)` and `(Hub Str)` are different types. The parameter is not a field, and it is not an element test.
 
 ```ply
-.Hub ( a. ) *
-.Gate () *
+.foreign Hub a ;
+.foreign Gate ;
 ```
 
-Use `_` in a match arm (or `.x :` in the body to bind a name). There is no constructor to match. Writing a constructor inside `( )` before `*` is [PL0116](Errors.md#pl0116).
+Use `_` in a match arm (or `.x :` in the body to bind a name). There is no constructor to match.

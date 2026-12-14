@@ -55,7 +55,7 @@ fn data_symbol(source: &str, data: &Data) -> serde_json::Value {
     } else {
         KIND_ENUM
     };
-    let detail = if data.ctors.is_empty() {
+    let detail = if data.foreign {
         "foreign type"
     } else if data.newtype {
         "newtype"
@@ -222,10 +222,11 @@ fn var_symbol(source: &str, var: &Var) -> serde_json::Value {
 }
 
 fn probe_symbol(source: &str, probe: &Probe) -> serde_json::Value {
+    let detail = if probe.example { "example" } else { "test" };
     symbol(
         source,
         &format!("\"{}\"", probe.name),
-        "check",
+        detail,
         KIND_EVENT,
         probe.span,
         probe.name_span,
@@ -310,4 +311,84 @@ fn lsp_range(source: &str, span: Span) -> serde_json::Value {
         "start": { "line": sl, "character": sc },
         "end": { "line": el, "character": ec },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::document_symbols;
+
+    #[test]
+    fn collects_all_ply_v3_declaration_symbols() {
+        let source = "\
+..data User .id Str .age Num ;
+..data Maybe a | Just a | Nothing ;
+..newtype Age = Num ;
+..alias Human = User ;
+..class Eq a .eq ( a a -- Bool ) ;
+.impl Eq User .eq [ drop drop true ] ;
+.foreign Element ;
+.foreign eqNum ( Num Num -- Bool ) ;
+.val answer ( Num ) 42 ;
+.var counter ( Num ) 0 ;
+..def inc ( Num -- Num ) 1 add ;
+.test \"smoke\" < 1 > 1 ;
+.example \"doc\" < 2 > 1 inc ;
+";
+        let syms = document_symbols(source, Path::new("M.ply"));
+        let summary: Vec<(&str, &str)> = syms
+            .iter()
+            .map(|s| {
+                (
+                    s["name"].as_str().unwrap(),
+                    s["detail"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("User", "data"),
+                ("Maybe", "data"),
+                ("Age", "newtype"),
+                ("Human", "User"),
+                ("Eq", "class"),
+                ("Eq User", "instance"),
+                ("Element", "foreign type"),
+                ("eqNum", "Num Num -- Bool"),
+                ("answer", "Num"),
+                ("counter", "Num"),
+                ("inc", "Num -- Num"),
+                ("\"smoke\"", "test"),
+                ("\"doc\"", "example"),
+            ]
+        );
+        // Verify record fields on User
+        let user_ctors = syms[0]["children"].as_array().unwrap();
+        assert_eq!(user_ctors[0]["name"], "User");
+        let fields: Vec<&str> = user_ctors[0]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(fields, vec!["id", "age"]);
+        // Verify sum constructors on Maybe
+        let maybe_ctors: Vec<&str> = syms[1]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(maybe_ctors, vec!["Just", "Nothing"]);
+        // Verify class methods on Eq
+        let eq_methods: Vec<&str> = syms[4]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(eq_methods, vec!["eq"]);
+    }
 }

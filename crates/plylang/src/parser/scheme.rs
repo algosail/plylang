@@ -145,7 +145,7 @@ impl Parser {
                 let TokenKind::Sym(name) = self.cur().kind.clone() else {
                     unreachable!()
                 };
-                if name.contains(':') || !is_lower(&name) {
+                if name.contains('/') || !is_lower(&name) {
                     return Err(self.error_at(span, Error::ExpectedDefinitionName));
                 }
                 self.bump();
@@ -208,6 +208,19 @@ impl Parser {
     /// One stack slot. A name does not take arguments; application is `(Maybe a)`.
     pub(super) fn parse_type_item(&mut self) -> Result<Type, Diagnostic> {
         self.parse_atom()
+    }
+
+    /// Unparenthesized type expression until a stop token (`;`, `|`, `.field`, etc.).
+    pub(super) fn parse_type_expr(&mut self, stops: &[TokenKind]) -> Result<Type, Diagnostic> {
+        let head = self.parse_type_item()?;
+        let mut args = Vec::new();
+        while !self.is_eof()
+            && !stops.iter().any(|s| self.is(s.clone()))
+            && self.starts_atom()
+        {
+            args.push(self.parse_atom()?);
+        }
+        Ok(apply(head, args))
     }
 
     /// Unparenthesized type expression inside `( ... )`, e.g. `Person`, `Pair a a`, or `Num -- Num`.

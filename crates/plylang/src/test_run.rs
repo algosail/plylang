@@ -665,43 +665,39 @@ Time   12ms
         let temp = Temp::new("ply-test-run");
         temp.write(
             "package.json",
-            "{\n  \"name\": \"fixture\",\n  \"type\": \"module\",\n  \"ply\": { \"source\": \"src\", \"foreign\": \"foreign\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+            "{\n  \"name\": \"fixture\",\n  \"type\": \"module\",\n  \"ply\": { \"source\": \"src\", \"foreign\": \"foreign\", \"out\": \"dist\", \"language\": 3 }\n}\n",
         );
         temp.write(
             "src/Lib.ply",
             "\
-( answer ) @
-
-.answer ( -- Num ) [
+..def answer ( -- Num )
   1
-] ::
+;
 
-.hidden ( -- Num ) [
+.def hidden ( -- Num )
   1
-] ::
+;
 
-\"yes\" < 1 > [
+.test \"yes\" < 1 >
   answer
-] ?
+;
 
-\"off\" < 1 > [
+.test \"off\" < 1 >
   2
-] ?
+;
 ",
         );
         temp.write(
             "src/Also.ply",
             "\
-() @
+.foreign boom ( -- Num ) ;
 
-.boom ( -- Num ) **
-
-\"named\" < 1 > [
+.test \"named\" < 1 >
   boom
-] ?
+;
 
-\"empty\" <> [
-] ?
+.test \"empty\" <>
+;
 ",
         );
         temp.write(
@@ -711,21 +707,17 @@ Time   12ms
         temp.write(
             "src/Bad.ply",
             "\
-() @
-
-\"bad\" < 1 > [
+.test \"bad\" < 1 >
   \"no\"
-] ?
+;
 ",
         );
         temp.write(
             "src/Miss.ply",
             "\
-() @
-
-.other ( -- Num ) [
+.def other ( -- Num )
   1
-] ::
+;
 ",
         );
 
@@ -784,7 +776,7 @@ Time   12ms
         assert!(lib_js.contains("function hidden"), "{lib_js}");
         assert!(!lib_js.contains("export function hidden"), "{lib_js}");
         let lib_iface = std::fs::read_to_string(temp.0.join("dist/Lib.d.ply")).unwrap();
-        assert!(!lib_iface.contains('?'), "{lib_iface}");
+        assert!(!lib_iface.contains(".test"), "{lib_iface}");
         assert!(!temp.0.join("dist/Miss.js").is_file());
         assert!(!temp.0.join("dist/Miss.d.ply").is_file());
         assert!(
@@ -804,7 +796,7 @@ Time   12ms
         let temp = Temp::new("async-checks");
         temp.write(
             "package.json",
-            "{\n  \"name\": \"async-checks\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"foreign\": \"foreign\", \"language\": 2 }\n}\n",
+            "{\n  \"name\": \"async-checks\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"foreign\": \"foreign\", \"language\": 3 }\n}\n",
         );
         temp.write(
             "foreign/Async.js",
@@ -820,14 +812,13 @@ export function boom() {
         temp.write(
             "src/Async.ply",
             "\
-( Promise, later, boom ) @
-.Promise ( a. ) *
-.later ( a. a -- ( Promise a ) ) **
-.boom ( -- ( Promise Num ) ) **
+..foreign Promise a ;
+..foreign later ( a. a -- ( Promise a ) ) ;
+..foreign boom ( -- ( Promise Num ) ) ;
 
-\"resolves\" < 42 > [ 42 later ] ?
-\"mismatch\" < 42 > [ 99 later ] ?
-\"rejects\" < 1 > [ boom ] ?
+.test \"resolves\" < 42 > 42 later ;
+.test \"mismatch\" < 42 > 99 later ;
+.test \"rejects\" < 1 > boom ;
 ",
         );
         let report = super::test_package(&temp.0, "**/*.ply").unwrap();
@@ -844,7 +835,7 @@ export function boom() {
         // Inner type mismatch is rejected at compile time.
         let bad_ty = crate::check(
             &crate::parse(
-                ".Promise ( a. ) *\n.later ( a. a -- ( Promise a ) ) **\n\"bad\" < \"hi\" > [ 42 later ] ?\n",
+                ".foreign Promise a ;\n.foreign later ( a. a -- ( Promise a ) ) ;\n.test \"bad\" < \"hi\" > 42 later ;\n",
                 crate::ParseMode::Source,
             )
             .unwrap(),

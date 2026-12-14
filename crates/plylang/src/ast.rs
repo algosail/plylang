@@ -122,7 +122,7 @@ impl Import {
             ImportKind::All => Some(local),
             ImportKind::Alias { name, .. } => {
                 let mut prefix = String::from(name);
-                prefix.push(':');
+                prefix.push('/');
                 local.strip_prefix(&prefix).filter(|rest| !rest.is_empty())
             }
             ImportKind::List(names) => names
@@ -141,7 +141,7 @@ impl Import {
                 .collect(),
             ImportKind::Alias { name, .. } => surface
                 .iter()
-                .map(|remote| (remote.clone(), format!("{name}:{remote}")))
+                .map(|remote| (remote.clone(), format!("{name}/{remote}")))
                 .collect(),
             ImportKind::List(names) => names
                 .iter()
@@ -169,13 +169,14 @@ pub enum Item {
     Exec(Vec<Term>),
 }
 
-/// Module-level variable signature (used in `.d.ply` interfaces).
+/// Module-level variable/constant signature (used in `.d.ply` interfaces).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Var {
     pub span: Span,
     pub name_span: Span,
     pub name: String,
     pub ty: Type,
+    pub mutable: bool,
     pub doc: String,
 }
 
@@ -185,11 +186,13 @@ pub struct Data {
     pub name: String,
     pub params: Vec<String>,
     pub ctors: Vec<Ctor>,
-    /// No constructors and no JavaScript (`*`). Values come from foreign words.
+    /// No constructors and no JavaScript (`.foreign`). Values come from foreign words.
     pub foreign: bool,
-    /// One constructor, one field, nominal, and free in JavaScript (`==`).
+    /// One constructor, one field, nominal, and free in JavaScript (`.newtype`).
     pub newtype: bool,
-    /// Text of the `//` lines directly above this declaration. Empty if there are none.
+    /// Type name is public, constructors stay private (`.pub .opaque`).
+    pub opaque: bool,
+    /// Text of the `''` lines directly above this declaration. Empty if there are none.
     pub doc: String,
 }
 
@@ -434,11 +437,12 @@ pub enum TermNode {
     },
     /// `< 1 2 3 >`. The terms are a program on an empty stack.
     Array(Vec<Term>),
-    /// `.name [ ( Type ) ] :` pops top of stack and declares a unique variable in current scope.
+    /// `.name [ ( Type ) ] :` (local) or `.val`/`.var` (module) pops top of stack and declares a variable.
     VarDecl {
         name: String,
         name_span: Span,
         ty: Option<Type>,
+        mutable: bool,
         doc: String,
     },
     /// `.name =` or `.Alias:name =` pops top of stack and updates the nearest variable.
@@ -483,6 +487,7 @@ impl Module {
                             name_span,
                             ty,
                             doc,
+                            ..
                         } = &term.node
                         {
                             out.push((name.as_str(), *name_span, ty.as_ref(), doc.as_str()));
@@ -525,16 +530,9 @@ impl Module {
 impl fmt::Display for Module {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(version) = self.language {
-            writeln!(formatter, "language {version}")?;
+            writeln!(formatter, ".language {version} ;")?;
         }
-        let mut need_break = false;
-        if let Exports::List(list) = &self.exports {
-            if need_break {
-                writeln!(formatter)?;
-            }
-            writeln!(formatter, "{list}")?;
-            need_break = true;
-        }
+        let mut need_break = self.language.is_some();
         for import in &self.imports {
             if need_break {
                 writeln!(formatter)?;
@@ -560,23 +558,19 @@ impl fmt::Display for PublicList {
             .iter()
             .map(|item| item.name.as_str())
             .collect::<Vec<_>>()
-            .join(", ");
-        if names.is_empty() {
-            write!(formatter, "() @")
-        } else {
-            write!(formatter, "( {names} ) @")
-        }
+            .join(" ");
+        write!(formatter, ".pub {names}")
     }
 }
 
 impl fmt::Display for Import {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rune = if self.reexport { "@" } else { "~" };
-        write!(formatter, "\"{}\"", escape_string(&self.path))?;
+        let prefix = if self.reexport { "..use" } else { ".use" };
+        write!(formatter, "{prefix} \"{}\"", escape_string(&self.path))?;
         match &self.kind {
-            ImportKind::All => write!(formatter, " {rune}"),
-            ImportKind::Alias { name, .. } => write!(formatter, " .{name} {rune}"),
-            ImportKind::List(names) if names.is_empty() => write!(formatter, " () {rune}"),
+            ImportKind::All => write!(formatter, " * ;"),
+            ImportKind::Alias { name, .. } => write!(formatter, " .{name} ;"),
+            ImportKind::List(names) if names.is_empty() => write!(formatter, " ;"),
             ImportKind::List(names) => {
                 let parts = names
                     .iter()
@@ -588,8 +582,8 @@ impl fmt::Display for Import {
                         }
                     })
                     .collect::<Vec<_>>()
-                    .join(", ");
-                write!(formatter, " ( {parts} ) {rune}")
+                    .join(" ");
+                write!(formatter, " {parts} ;")
             }
         }
     }
@@ -621,16 +615,17 @@ impl fmt::Display for Item {
 impl fmt::Display for Var {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, ".{} ( {} ) :", self.name, type_string(&self.ty))
+        let dir = if self.mutable { ".var" } else { ".val" };
+        write!(formatter, "{dir} {} ( {} ) ;", self.name, type_string(&self.ty))
     }
 }
 
 impl fmt::Display for Probe {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, "\"{}\" ", escape_string(&self.name))?;
+        let dir = if self.example { ".example" } else { ".test" };
+        write!(formatter, "{dir} \"{}\" ", escape_string(&self.name))?;
         write!(formatter, "{}", picture_string(&self.picture))?;
-        write!(formatter, " [")?;
         if !self.body.is_empty() {
             write!(formatter, " ")?;
             for (index, term) in self.body.iter().enumerate() {
@@ -639,10 +634,8 @@ impl fmt::Display for Probe {
                 }
                 write!(formatter, "{}", term_string(term, 0))?;
             }
-            write!(formatter, " ")?;
         }
-        let rune = if self.example { "??" } else { "?" };
-        write!(formatter, "] {rune}")
+        write!(formatter, " ;")
     }
 }
 
@@ -661,70 +654,114 @@ fn picture_string(terms: &[Term]) -> String {
 impl fmt::Display for Data {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, ".{} ", self.name)?;
+        let params = if self.params.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.params.join(" "))
+        };
         if self.foreign {
-            if self.params.is_empty() {
-                return write!(formatter, "() *");
-            }
-            return write!(formatter, "( {}. ) *", self.params.join(" "));
+            return write!(formatter, ".foreign {}{params} ;", self.name);
         }
-        write!(formatter, "( ")?;
-        if !self.params.is_empty() {
-            write!(formatter, "{}. ", self.params.join(" "))?;
-        }
-        for (index, ctor) in self.ctors.iter().enumerate() {
-            if index > 0 {
-                write!(formatter, " | ")?;
+        if self.opaque {
+            if self.newtype {
+                if let Some(ctor) = self.ctors.first() {
+                    let inner = type_string(&ctor.fields[0].ty);
+                    return write!(formatter, "..opaque {}{params} = {inner} ;", self.name);
+                }
+                return write!(formatter, "..opaque {}{params} ;", self.name);
             }
-            write!(formatter, "{}", ctor.name)?;
-            write_ctor_fields(formatter, &ctor.fields)?;
+            write!(formatter, "..opaque {}{params}", self.name)?;
+            if self.ctors.len() == 1
+                && self.ctors[0].name == self.name
+                && !self.ctors[0].fields.is_empty()
+                && self.ctors[0].fields.iter().all(|f| f.name.is_some())
+            {
+                write_ctor_fields(formatter, &self.ctors[0].fields)?;
+            } else {
+                for ctor in &self.ctors {
+                    write!(formatter, " | {}", ctor.name)?;
+                    write_ctor_fields(formatter, &ctor.fields)?;
+                }
+            }
+            return write!(formatter, " ;");
         }
         if self.newtype {
-            write!(formatter, " ) ==")
-        } else {
-            write!(formatter, " ) ;")
+            if let Some(ctor) = self.ctors.first() {
+                let inner = type_string(&ctor.fields[0].ty);
+                if ctor.name == self.name {
+                    return write!(formatter, ".newtype {}{params} = {inner} ;", self.name);
+                }
+                return write!(
+                    formatter,
+                    ".newtype {}{params} | {} {inner} ;",
+                    self.name, ctor.name
+                );
+            }
+            return write!(formatter, ".newtype {}{params} ;", self.name);
         }
+        write!(formatter, ".data {}{params}", self.name)?;
+        if self.ctors.len() == 1
+            && self.ctors[0].name == self.name
+            && !self.ctors[0].fields.is_empty()
+            && self.ctors[0].fields.iter().all(|f| f.name.is_some())
+        {
+            write_ctor_fields(formatter, &self.ctors[0].fields)?;
+        } else {
+            for ctor in &self.ctors {
+                write!(formatter, " | {}", ctor.name)?;
+                write_ctor_fields(formatter, &ctor.fields)?;
+            }
+        }
+        write!(formatter, " ;")
     }
 }
 
 impl fmt::Display for Synonym {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, ".{} ( ", self.name)?;
-        if !self.params.is_empty() {
-            write!(formatter, "{}. ", self.params.join(" "))?;
-        }
-        write!(formatter, "{} ) -", type_string(&self.rhs))
+        let params = if self.params.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.params.join(" "))
+        };
+        write!(
+            formatter,
+            ".alias {}{params} = {} ;",
+            self.name,
+            type_string(&self.rhs)
+        )
     }
 }
 
 impl fmt::Display for Def {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
+        if self.vis.foreign {
+            return write!(
+                formatter,
+                ".foreign {} ( {} ) ;",
+                self.name,
+                scheme_string(&self.scheme)
+            );
+        }
         write!(
             formatter,
-            ".{} ( {} )",
+            ".def {} ( {} )",
             self.name,
             scheme_string(&self.scheme)
         )?;
-        if self.vis.foreign {
-            return write!(formatter, " **");
-        }
         if !self.clauses.is_empty() {
-            write!(formatter, " [")?;
             for (index, clause) in self.clauses.iter().enumerate() {
                 if index > 0 {
                     write!(formatter, ",")?;
                 }
                 write!(formatter, "{}", clause_string(clause))?;
             }
-            write!(formatter, "\n] ::")
+            write!(formatter, "\n;")
         } else if !self.body.is_empty() {
-            write!(formatter, " [ {} ] ::", inline_terms(&self.body, 0))
-        } else if self.has_body {
-            write!(formatter, " [] ::")
+            write!(formatter, " {} ;", inline_terms(&self.body, 0))
         } else {
-            write!(formatter, " ::")
+            write!(formatter, " ;")
         }
     }
 }
@@ -732,10 +769,7 @@ impl fmt::Display for Def {
 impl fmt::Display for Class {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_doc(formatter, &self.doc)?;
-        write!(formatter, ".{} ( ", self.name)?;
-        if !self.params.is_empty() {
-            write!(formatter, "{}. ", self.params.join(" "))?;
-        }
+        write!(formatter, ".class ")?;
         if !self.supers.is_empty() {
             for (index, constraint) in self.supers.iter().enumerate() {
                 if index > 0 {
@@ -744,7 +778,11 @@ impl fmt::Display for Class {
                 write!(formatter, "{}", constraint.class_name)?;
                 write_slots(formatter, &constraint.args)?;
             }
-            write!(formatter, " =>")?;
+            write!(formatter, " => ")?;
+        }
+        write!(formatter, "{}", self.name)?;
+        if !self.params.is_empty() {
+            write!(formatter, " {}", self.params.join(" "))?;
         }
         for method in &self.methods {
             write_indented_doc(formatter, &method.doc)?;
@@ -756,9 +794,9 @@ impl fmt::Display for Class {
             )?;
         }
         if !self.methods.is_empty() {
-            write!(formatter, "\n) &")
+            write!(formatter, "\n;")
         } else {
-            write!(formatter, " ) &")
+            write!(formatter, " ;")
         }
     }
 }
@@ -778,7 +816,7 @@ fn write_indented_doc(formatter: &mut fmt::Formatter<'_>, doc: &str) -> fmt::Res
 
 impl fmt::Display for Instance {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "( ")?;
+        write!(formatter, ".impl ")?;
         if !self.constraints.is_empty() {
             for (index, constraint) in self.constraints.iter().enumerate() {
                 if index > 0 {
@@ -791,14 +829,12 @@ impl fmt::Display for Instance {
         }
         write!(formatter, "{}", self.class_names.join(", "))?;
         write_slots(formatter, &self.args)?;
-        write!(formatter, " )")?;
         if self.newtype {
-            return write!(formatter, " == #");
+            return write!(formatter, " == ;");
         }
         if self.methods.is_empty() {
-            return write!(formatter, " [] #");
+            return write!(formatter, " ;");
         }
-        write!(formatter, " [")?;
         for method in &self.methods {
             match &method.body {
                 MethodImpl::Word(word) => write!(formatter, "\n  .{} {word}", method.name)?,
@@ -807,7 +843,7 @@ impl fmt::Display for Instance {
                 }
             }
         }
-        write!(formatter, "\n] #")
+        write!(formatter, "\n;")
     }
 }
 

@@ -12,7 +12,7 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Ident(String),
-    /// `.name` or `.Alias:name` symbol literal (declaration name, variable, method, field, alias).
+    /// `.name` or `.Alias/name` symbol literal (directive, variable, method, field, alias).
     Sym(String),
     Int(String),
     Number(String),
@@ -27,24 +27,24 @@ pub enum TokenKind {
     All,
     /// Standalone `.` (empty stack or trailing quantifier `a.`).
     Dot,
+    /// `/` qualifies an alias member (`Alias/name`, `Alias/Type`).
+    Slash,
+    /// `;` terminates every directive declaration.
+    Semi,
     /// `--`
     StackArrow,
     /// `->` separates a pattern from its body.
     Arrow,
     /// `=>` in a scheme, class, or instance header.
     FatArrow,
-    /// `:` declares a variable or annotates a rename.
+    /// `:` declares a local variable (`.x :`).
     Colon,
-    /// `::` defines a word.
-    ColonColon,
-    /// `=` updates a variable.
+    /// `=` separates LHS/RHS in `.alias`/`.newtype`/`.def =` or updates a variable (`.x =`).
     Eq,
-    /// `==` declares a newtype or forwards an instance through a newtype.
+    /// `==` forwards an instance through a newtype (`.impl Eq Age == ;`).
     EqEq,
-    /// `*` declares a foreign type.
+    /// `*` imports all exports in `.use "Mod" * ;`.
     Star,
-    /// `**` declares a foreign word.
-    StarStar,
     Pipe,
     Comma,
     LParen,
@@ -57,39 +57,21 @@ pub enum TokenKind {
     LBrace,
     /// `}` closes a record literal or multi-field update.
     RBrace,
-    /// `<` opens an array or check picture.
+    /// `<` opens an array or test picture.
     LAngle,
-    /// `>` closes an array or check picture.
+    /// `>` closes an array or test picture.
     RAngle,
-    /// `@` declares the module's export list.
-    Export,
-    /// `~` declares an import.
-    Import,
-    Language,
-    /// `;` declares a data type.
-    Data,
-    /// `-` declares a type synonym.
-    Type,
-    /// `&` declares a type class.
-    Class,
-    /// `#` declares an instance.
-    Instance,
-    /// `?` declares a check.
-    Probe,
-    /// `??` declares a doc-example check shown in docs and editor hover.
-    ExampleProbe,
     True,
     False,
     /// The one value of type `Unit`. JavaScript emits `undefined`.
     Unit,
-    /// A `//` doc comment line. One leading space is already stripped.
+    /// A `''` doc comment line. One leading space is already stripped.
     Doc(String),
     Eof,
 }
 
 pub fn keyword(name: &str) -> Option<TokenKind> {
     Some(match name {
-        "language" => TokenKind::Language,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "unit" => TokenKind::Unit,

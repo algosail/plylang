@@ -52,10 +52,9 @@ fn serve(connection: Connection) -> Result<(), String> {
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![
                 ".".to_string(),
-                ":".to_string(),
+                "/".to_string(),
                 ">".to_string(),
                 "\"".to_string(),
-                "/".to_string(),
                 "(".to_string(),
                 ",".to_string(),
             ]),

@@ -2,6 +2,19 @@ use plylang::span::Span;
 use plylang::token::{Token, TokenKind};
 use plylang::{is_lower, is_upper};
 
+const TOP_DIRECTIVES: &[&str] = &[
+    "use", "def", "val", "var", "run", "data", "newtype", "alias", "class", "impl", "foreign",
+    "test", "example", "language",
+];
+
+const PUB_DIRECTIVES: &[&str] = &[
+    "use", "def", "val", "var", "data", "newtype", "opaque", "alias", "class", "foreign",
+];
+
+const NON_LOCAL_DIRECTIVES: &[&str] = &[
+    "use", "val", "var", "run", "class", "impl", "foreign", "test", "example", "language",
+];
+
 pub(super) struct Walk {
     pub(super) state: Place,
     pub(super) path: String,
@@ -9,7 +22,7 @@ pub(super) struct Walk {
     pub(super) closed: bool,
     pub(super) vars: Vec<String>,
     pub(super) params: Vec<String>,
-    /// Class names already written on this instance, including `Alias:Name`.
+    /// Class names already written on this instance, including `Alias/Name`.
     pub(super) classes: Vec<String>,
     /// Method names already bound on this instance.
     pub(super) bound: Vec<String>,
@@ -22,8 +35,13 @@ pub(super) struct Walk {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Place {
     Top,
+    UsePath,
     ImportList,
+    DeclName,
+    DeclParams,
+    TestName,
     Signature,
+    TypeExpr,
     Body,
     Record,
     RecordTarget,
@@ -33,7 +51,6 @@ pub(super) enum Place {
     InstanceHead,
     InstanceBody,
     InstanceWord,
-    Export,
     ProbePicture,
 }
 
@@ -46,89 +63,46 @@ pub(crate) enum NameSpace {
     Class,
 }
 
-/// The cursor is on the string of `"Path" ... ~`.
+/// The cursor is on the string of `.use "Path" ... ;` or `..use "Path" ... ;`.
 pub(crate) fn is_import_path(tokens: &[Token], index: usize) -> bool {
-    if !matches!(tokens.get(index).map(|t| &t.kind), Some(TokenKind::String(_))) {
+    if !matches!(
+        tokens.get(index).map(|t| &t.kind),
+        Some(TokenKind::String(_))
+    ) {
         return false;
     }
-    match tokens.get(index + 1).map(|t| &t.kind) {
-        Some(TokenKind::Import | TokenKind::Export) => true,
-        Some(TokenKind::Sym(_)) => matches!(
-            tokens.get(index + 2).map(|t| &t.kind),
-            Some(TokenKind::Import)
-        ),
-        Some(TokenKind::LParen) => skip_balanced(tokens, index + 1, &TokenKind::LParen, &TokenKind::RParen)
-            .is_some_and(|after| {
-                matches!(
-                    tokens.get(after).map(|t| &t.kind),
-                    Some(TokenKind::Import | TokenKind::Export)
-                )
-            }),
-        _ => false,
-    }
+    walk_full(tokens, index, None).state == Place::UsePath
 }
 
-/// Like [`is_import_path`], plus an incomplete top-level string being typed
-/// left-to-right before `~` or `@` has been written (e.g. `""` or `"@plylang/"`
-/// on its own line, or `"Mod" ( ... )` / `"Mod" .Alias` before `~`).
-pub(super) fn is_import_path_completion(
-    tokens: &[Token],
-    index: usize,
-    walked: &Walk,
-) -> bool {
-    if is_import_path(tokens, index) {
-        return true;
-    }
-    if walked.state != Place::Top {
-        return false;
-    }
-    let Some(token) = tokens.get(index) else {
-        return false;
-    };
-    if !matches!(token.kind, TokenKind::String(_)) || !token.line_start {
-        return false;
-    }
-    match tokens.get(index + 1) {
-        None => true,
-        Some(next) if matches!(next.kind, TokenKind::Eof) || next.line_start => true,
-        Some(next) if matches!(next.kind, TokenKind::LParen) => true,
-        Some(next) if matches!(next.kind, TokenKind::Sym(_)) => match tokens.get(index + 2) {
-            None => true,
-            Some(after) => {
-                matches!(after.kind, TokenKind::Eof | TokenKind::Import) || after.line_start
-            }
-        },
-        _ => false,
-    }
+/// Like [`is_import_path`], using an already-computed `Walk` at `index`.
+pub(super) fn is_import_path_completion(tokens: &[Token], index: usize, walked: &Walk) -> bool {
+    matches!(
+        tokens.get(index).map(|t| &t.kind),
+        Some(TokenKind::String(_))
+    ) && walked.state == Place::UsePath
 }
 
-/// The namespace of the token at `index` in a Ply v2 token stream.
+/// The namespace of the token at `index` in a Ply v3 token stream.
 pub(crate) fn name_space_at(tokens: &[Token], index: usize) -> NameSpace {
-    let tok = match tokens.get(index) {
-        Some(tok) => tok,
-        None => return NameSpace::Either,
+    let Some(tok) = tokens.get(index) else {
+        return NameSpace::Either;
     };
-    // `.Name` symbol directly:
-    if let TokenKind::Sym(name) = &tok.kind {
-        // Inside an instance method block `[ .method word ] #`:
-        if is_inside_instance_methods(tokens, index) {
-            return NameSpace::Value;
-        }
-        // `.Upper ( ... ) ; / == / - / * / &`:
-        if is_upper(name) {
-            if matches!(tokens.get(index + 1).map(|t| &t.kind), Some(TokenKind::LParen)) {
-                return NameSpace::Type;
-            }
-            return NameSpace::Either;
-        }
-        return NameSpace::Value;
+    let walked = walk_full(tokens, index, None);
+    if matches!(&tok.kind, TokenKind::Sym(_)) {
+        return match walked.state {
+            Place::Body
+            | Place::Record
+            | Place::ProbePicture
+            | Place::InstanceBody
+            | Place::InstanceHead
+            | Place::Signature => NameSpace::Value,
+            _ => NameSpace::Either,
+        };
     }
-
-    // Find the innermost enclosing `(` ... `)` or `[` ... `]` containing `index`.
-    let before = prefix(tokens, index);
-    let walked = walk_full(tokens, index);
     match walked.state {
-        Place::Signature | Place::DataFields | Place::InstanceHead => NameSpace::Type,
+        Place::Signature | Place::DataFields | Place::TypeExpr | Place::InstanceHead => {
+            NameSpace::Type
+        }
         Place::InstanceClass => NameSpace::Class,
         Place::Body
         | Place::Record
@@ -137,41 +111,1248 @@ pub(crate) fn name_space_at(tokens: &[Token], index: usize) -> NameSpace {
         | Place::InstanceBody
         | Place::InstanceWord
         | Place::ProbePicture => NameSpace::Value,
-        Place::ImportList | Place::Export | Place::Top => {
-            let _ = before;
-            NameSpace::Either
-        }
+        Place::Top
+        | Place::UsePath
+        | Place::ImportList
+        | Place::DeclName
+        | Place::DeclParams
+        | Place::TestName => NameSpace::Either,
     }
 }
 
-fn is_inside_instance_methods(tokens: &[Token], index: usize) -> bool {
-    let mut depth = 0i32;
-    let mut i = index;
-    while i > 0 {
-        i -= 1;
-        match tokens[i].kind {
-            TokenKind::RBrack => depth += 1,
-            TokenKind::LBrack => {
-                if depth == 0 {
-                    // Check if `[` is directly after `)` of an instance head and closed by `] #`.
-                    if i > 0 && matches!(tokens[i - 1].kind, TokenKind::RParen) {
-                        if let Some(after) =
-                            skip_balanced(tokens, i, &TokenKind::LBrack, &TokenKind::RBrack)
-                        {
-                            return matches!(
-                                tokens.get(after).map(|t| &t.kind),
-                                Some(TokenKind::Instance)
-                            );
+pub(super) fn walk(tokens: &[&Token]) -> Walk {
+    let owned: Vec<Token> = tokens.iter().map(|t| (*t).clone()).collect();
+    walk_full(&owned, owned.len(), None)
+}
+
+#[derive(Debug)]
+enum Frame {
+    Use(UseState),
+    Def(DefState),
+    Val(ValState),
+    Run,
+    Test(TestState),
+    Foreign(ForeignState),
+    Alias(AliasState),
+    Newtype(NewtypeState),
+    Data(DataState),
+    Opaque(OpaqueState),
+    Class(ClassState),
+    Impl(ImplFrame),
+    Language,
+    Brack,
+    Angle,
+    Brace { open_idx: usize },
+    ParenSig { vars: Vec<String>, depth: u32 },
+    ParenType { vars: Vec<String>, depth: u32 },
+    ParenImplHead { depth: u32 },
+}
+
+#[derive(Debug)]
+enum UseState {
+    Path,
+    Items {
+        path: String,
+        path_idx: usize,
+        closed: bool,
+        has_ident: bool,
+    },
+}
+
+#[derive(Debug)]
+enum DefState {
+    Name,
+    BeforeSig,
+    Body,
+}
+
+#[derive(Debug)]
+enum ValState {
+    Name,
+    AfterName,
+    Body,
+}
+
+#[derive(Debug)]
+enum TestState {
+    Name,
+    BeforePicture,
+    Body,
+}
+
+#[derive(Debug)]
+enum ForeignState {
+    Name,
+    TypeParams,
+    WordSig,
+}
+
+#[derive(Debug)]
+enum AliasState {
+    Name,
+    Params { params: Vec<String> },
+    Rhs { params: Vec<String> },
+}
+
+#[derive(Debug)]
+enum NewtypeState {
+    Name,
+    Params { params: Vec<String> },
+    CtorName { params: Vec<String> },
+    Rhs { params: Vec<String> },
+}
+
+#[derive(Debug)]
+enum DataState {
+    Name,
+    Params { params: Vec<String> },
+    CtorName { params: Vec<String> },
+    Fields { params: Vec<String> },
+}
+
+#[derive(Debug)]
+enum OpaqueState {
+    Name,
+    Params { params: Vec<String> },
+    CtorName { params: Vec<String> },
+    Fields { params: Vec<String> },
+    Rhs { params: Vec<String> },
+}
+
+#[derive(Debug)]
+enum ClassState {
+    Header {
+        params: Vec<String>,
+        in_super: bool,
+    },
+    MethodSig {
+        params: Vec<String>,
+    },
+}
+
+#[derive(Debug)]
+struct ImplFrame {
+    start_idx: usize,
+    classes: Vec<String>,
+    vars: Vec<String>,
+    qualifier: Option<String>,
+    phase: ImplPhase,
+    has_arg: bool,
+    last_header_end: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ImplPhase {
+    Class,
+    Head,
+    Body,
+    MethodWord,
+    NewtypeEq,
+}
+
+pub(super) fn walk_full(
+    tokens: &[Token],
+    cursor_idx: usize,
+    source_and_offset: Option<(&str, usize)>,
+) -> Walk {
+    let mut walked = Walk {
+        state: Place::Top,
+        path: String::new(),
+        seen: Vec::new(),
+        closed: false,
+        vars: Vec::new(),
+        params: Vec::new(),
+        classes: Vec::new(),
+        bound: Vec::new(),
+        record_ctor: None,
+        record_open: 0,
+    };
+
+    let limit = cursor_idx.min(tokens.len());
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0;
+
+    while i < limit {
+        let tok = &tokens[i];
+        if matches!(tok.kind, TokenKind::Doc(_) | TokenKind::Eof) {
+            i += 1;
+            continue;
+        }
+
+        // Recover if an unclosed top-level declaration is followed by a column-0 top-level directive.
+        if tok.line_start && tok.col == 0 && !stack.is_empty() && !in_delimiter(&stack) {
+            let should_recover = match &tok.kind {
+                TokenKind::Sym(dir) => match stack.last() {
+                    Some(
+                        Frame::Def(DefState::Body)
+                        | Frame::Val(ValState::Body)
+                        | Frame::Run
+                        | Frame::Test(TestState::Body),
+                    ) => NON_LOCAL_DIRECTIVES.contains(&dir.as_str()),
+                    _ => TOP_DIRECTIVES.contains(&dir.as_str()),
+                },
+                TokenKind::Tail(dir) => PUB_DIRECTIVES.contains(&dir.as_str()),
+                _ => false,
+            };
+            if should_recover {
+                stack.clear();
+            }
+        }
+
+        // Handle top-level (empty stack).
+        if stack.is_empty() {
+            match &tok.kind {
+                TokenKind::Sym(dir) => {
+                    if let Some(frame) = start_top_directive(dir, false, tokens, i) {
+                        stack.push(frame);
+                    }
+                }
+                TokenKind::Tail(dir) => {
+                    if let Some(frame) = start_top_directive(dir, true, tokens, i) {
+                        stack.push(frame);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+
+        // Handle delimiter frames first.
+        match stack.last_mut().unwrap() {
+            Frame::ParenSig { vars, depth } => {
+                match &tok.kind {
+                    TokenKind::LParen => *depth += 1,
+                    TokenKind::RParen => {
+                        if *depth == 0 {
+                            stack.pop();
+                        } else {
+                            *depth -= 1;
                         }
                     }
+                    TokenKind::Ident(name) if is_lower(name) => {
+                        if !vars.contains(name) {
+                            vars.push(name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            Frame::ParenType { vars, depth } => {
+                match &tok.kind {
+                    TokenKind::LParen => *depth += 1,
+                    TokenKind::RParen => {
+                        if *depth == 0 {
+                            stack.pop();
+                        } else {
+                            *depth -= 1;
+                        }
+                    }
+                    TokenKind::Ident(name) if is_lower(name) => {
+                        if !vars.contains(name) {
+                            vars.push(name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            Frame::ParenImplHead { depth } => {
+                match &tok.kind {
+                    TokenKind::LParen => *depth += 1,
+                    TokenKind::RParen => {
+                        let end = tok.span.end as usize;
+                        if *depth == 0 {
+                            stack.pop();
+                            if let Some(Frame::Impl(imp)) = stack.last_mut() {
+                                imp.last_header_end = end;
+                            }
+                        } else {
+                            *depth -= 1;
+                        }
+                    }
+                    TokenKind::Ident(name) if is_lower(name) => {
+                        let name = name.clone();
+                        let len = stack.len();
+                        if len >= 2 {
+                            if let Some(Frame::Impl(imp)) = stack.get_mut(len - 2) {
+                                if !imp.vars.contains(&name) {
+                                    imp.vars.push(name);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            Frame::Brace { .. } => {
+                match &tok.kind {
+                    TokenKind::RBrace => {
+                        stack.pop();
+                    }
+                    TokenKind::LBrack => stack.push(Frame::Brack),
+                    TokenKind::LAngle => stack.push(Frame::Angle),
+                    TokenKind::LBrace => stack.push(Frame::Brace { open_idx: i }),
+                    TokenKind::LParen => stack.push(Frame::ParenSig {
+                        vars: Vec::new(),
+                        depth: 0,
+                    }),
+                    TokenKind::Sym(dir) if is_local_directive_ahead(tokens, i) => {
+                        if let Some(frame) = start_local_directive(dir) {
+                            stack.push(frame);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            Frame::Brack => {
+                match &tok.kind {
+                    TokenKind::RBrack => {
+                        stack.pop();
+                    }
+                    TokenKind::LBrack => stack.push(Frame::Brack),
+                    TokenKind::LAngle => stack.push(Frame::Angle),
+                    TokenKind::LBrace => stack.push(Frame::Brace { open_idx: i }),
+                    TokenKind::LParen => stack.push(Frame::ParenSig {
+                        vars: Vec::new(),
+                        depth: 0,
+                    }),
+                    TokenKind::Sym(dir) if is_body_local_directive(tokens, i, limit) => {
+                        if let Some(frame) = start_local_directive(dir) {
+                            stack.push(frame);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            Frame::Angle => {
+                match &tok.kind {
+                    TokenKind::RAngle => {
+                        if is_record_update_arrows(tokens, i) {
+                            i += 2;
+                            continue;
+                        }
+                        stack.pop();
+                    }
+                    TokenKind::LBrack => stack.push(Frame::Brack),
+                    TokenKind::LAngle => stack.push(Frame::Angle),
+                    TokenKind::LBrace => stack.push(Frame::Brace { open_idx: i }),
+                    TokenKind::LParen => stack.push(Frame::ParenSig {
+                        vars: Vec::new(),
+                        depth: 0,
+                    }),
+                    TokenKind::Sym(dir) if is_body_local_directive(tokens, i, limit) => {
+                        if let Some(frame) = start_local_directive(dir) {
+                            stack.push(frame);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        // Declaration frames at delimiter depth 0.
+        match stack.last_mut().unwrap() {
+            Frame::Language => {
+                if matches!(tok.kind, TokenKind::Semi) {
+                    stack.pop();
+                }
+            }
+            Frame::Use(state) => match state {
+                UseState::Path => match &tok.kind {
+                    TokenKind::String(path) => {
+                        *state = UseState::Items {
+                            path: path.clone(),
+                            path_idx: i,
+                            closed: false,
+                            has_ident: false,
+                        };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                UseState::Items {
+                    closed, has_ident, ..
+                } => match &tok.kind {
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    TokenKind::Star => {
+                        *closed = true;
+                    }
+                    TokenKind::Sym(_) => {
+                        if !*has_ident {
+                            *closed = true;
+                        }
+                    }
+                    TokenKind::Ident(_) => {
+                        *has_ident = true;
+                    }
+                    _ => {}
+                },
+            },
+            Frame::Def(state) => match state {
+                DefState::Name => match &tok.kind {
+                    TokenKind::Ident(_) => *state = DefState::BeforeSig,
+                    TokenKind::LParen => {
+                        *state = DefState::Body;
+                        stack.push(Frame::ParenSig {
+                            vars: Vec::new(),
+                            depth: 0,
+                        });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                DefState::BeforeSig => match &tok.kind {
+                    TokenKind::LParen => {
+                        *state = DefState::Body;
+                        stack.push(Frame::ParenSig {
+                            vars: Vec::new(),
+                            depth: 0,
+                        });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                DefState::Body => {
+                    if step_body_token(tokens, i, limit, &mut stack) {
+                        i += 2;
+                        continue;
+                    }
+                }
+            },
+            Frame::Val(state) => match state {
+                ValState::Name => match &tok.kind {
+                    TokenKind::Ident(_) => *state = ValState::AfterName,
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                ValState::AfterName => match &tok.kind {
+                    TokenKind::LParen => {
+                        *state = ValState::Body;
+                        stack.push(Frame::ParenSig {
+                            vars: Vec::new(),
+                            depth: 0,
+                        });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {
+                        *state = ValState::Body;
+                        if step_body_token(tokens, i, limit, &mut stack) {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                },
+                ValState::Body => {
+                    if step_body_token(tokens, i, limit, &mut stack) {
+                        i += 2;
+                        continue;
+                    }
+                }
+            },
+            Frame::Run => {
+                if step_body_token(tokens, i, limit, &mut stack) {
+                    i += 2;
+                    continue;
+                }
+            }
+            Frame::Test(state) => match state {
+                TestState::Name => match &tok.kind {
+                    TokenKind::String(_) => *state = TestState::BeforePicture,
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                TestState::BeforePicture => match &tok.kind {
+                    TokenKind::LAngle => {
+                        *state = TestState::Body;
+                        stack.push(Frame::Angle);
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                TestState::Body => {
+                    if step_body_token(tokens, i, limit, &mut stack) {
+                        i += 2;
+                        continue;
+                    }
+                }
+            },
+            Frame::Foreign(state) => match state {
+                ForeignState::Name => match &tok.kind {
+                    TokenKind::Ident(name) if is_upper(name) => {
+                        *state = ForeignState::TypeParams;
+                    }
+                    TokenKind::Ident(_) => {
+                        *state = ForeignState::WordSig;
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                ForeignState::TypeParams => {
+                    if matches!(tok.kind, TokenKind::Semi) {
+                        stack.pop();
+                    }
+                }
+                ForeignState::WordSig => match &tok.kind {
+                    TokenKind::LParen => {
+                        stack.push(Frame::ParenSig {
+                            vars: Vec::new(),
+                            depth: 0,
+                        });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+            },
+            Frame::Alias(state) => match state {
+                AliasState::Name => match &tok.kind {
+                    TokenKind::Ident(_) => *state = AliasState::Params { params: Vec::new() },
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                AliasState::Params { params } => match &tok.kind {
+                    TokenKind::Ident(p) if is_lower(p) => {
+                        if !params.contains(p) {
+                            params.push(p.clone());
+                        }
+                    }
+                    TokenKind::Eq => {
+                        let params = std::mem::take(params);
+                        *state = AliasState::Rhs { params };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                AliasState::Rhs { params } => match &tok.kind {
+                    TokenKind::LParen => {
+                        let vars = params.clone();
+                        stack.push(Frame::ParenType { vars, depth: 0 });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+            },
+            Frame::Newtype(state) => match state {
+                NewtypeState::Name => match &tok.kind {
+                    TokenKind::Ident(_) => *state = NewtypeState::Params { params: Vec::new() },
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                NewtypeState::Params { params } => match &tok.kind {
+                    TokenKind::Ident(p) if is_lower(p) => {
+                        if !params.contains(p) {
+                            params.push(p.clone());
+                        }
+                    }
+                    TokenKind::Eq => {
+                        let params = std::mem::take(params);
+                        *state = NewtypeState::Rhs { params };
+                    }
+                    TokenKind::Pipe => {
+                        let params = std::mem::take(params);
+                        *state = NewtypeState::CtorName { params };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                NewtypeState::CtorName { params } => match &tok.kind {
+                    TokenKind::Ident(_) => {
+                        let params = std::mem::take(params);
+                        *state = NewtypeState::Rhs { params };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                NewtypeState::Rhs { params } => match &tok.kind {
+                    TokenKind::LParen => {
+                        let vars = params.clone();
+                        stack.push(Frame::ParenType { vars, depth: 0 });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+            },
+            Frame::Data(state) => match state {
+                DataState::Name => match &tok.kind {
+                    TokenKind::Ident(_) => *state = DataState::Params { params: Vec::new() },
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                DataState::Params { params } => match &tok.kind {
+                    TokenKind::Ident(p) if is_lower(p) => {
+                        if !params.contains(p) {
+                            params.push(p.clone());
+                        }
+                    }
+                    TokenKind::Pipe => {
+                        let params = std::mem::take(params);
+                        *state = DataState::CtorName { params };
+                    }
+                    TokenKind::Sym(_) => {
+                        let params = std::mem::take(params);
+                        *state = DataState::Fields { params };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                DataState::CtorName { params } => match &tok.kind {
+                    TokenKind::Ident(_) => {
+                        let params = std::mem::take(params);
+                        *state = DataState::Fields { params };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                DataState::Fields { params } => match &tok.kind {
+                    TokenKind::Pipe => {
+                        let params = std::mem::take(params);
+                        *state = DataState::CtorName { params };
+                    }
+                    TokenKind::LParen => {
+                        let vars = params.clone();
+                        stack.push(Frame::ParenType { vars, depth: 0 });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+            },
+            Frame::Opaque(state) => match state {
+                OpaqueState::Name => match &tok.kind {
+                    TokenKind::Ident(_) => *state = OpaqueState::Params { params: Vec::new() },
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                OpaqueState::Params { params } => match &tok.kind {
+                    TokenKind::Ident(p) if is_lower(p) => {
+                        if !params.contains(p) {
+                            params.push(p.clone());
+                        }
+                    }
+                    TokenKind::Eq => {
+                        let params = std::mem::take(params);
+                        *state = OpaqueState::Rhs { params };
+                    }
+                    TokenKind::Pipe => {
+                        let params = std::mem::take(params);
+                        *state = OpaqueState::CtorName { params };
+                    }
+                    TokenKind::Sym(_) => {
+                        let params = std::mem::take(params);
+                        *state = OpaqueState::Fields { params };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                OpaqueState::CtorName { params } => match &tok.kind {
+                    TokenKind::Ident(_) => {
+                        let params = std::mem::take(params);
+                        *state = OpaqueState::Fields { params };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                OpaqueState::Fields { params } => match &tok.kind {
+                    TokenKind::Pipe => {
+                        let params = std::mem::take(params);
+                        *state = OpaqueState::CtorName { params };
+                    }
+                    TokenKind::LParen => {
+                        let vars = params.clone();
+                        stack.push(Frame::ParenType { vars, depth: 0 });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                OpaqueState::Rhs { params } => match &tok.kind {
+                    TokenKind::LParen => {
+                        let vars = params.clone();
+                        stack.push(Frame::ParenType { vars, depth: 0 });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+            },
+            Frame::Class(state) => match state {
+                ClassState::Header { params, in_super } => match &tok.kind {
+                    TokenKind::FatArrow => {
+                        params.clear();
+                        *in_super = false;
+                    }
+                    TokenKind::Ident(p) if is_lower(p) => {
+                        if !*in_super && !params.contains(p) {
+                            params.push(p.clone());
+                        }
+                    }
+                    TokenKind::Sym(_) => {
+                        let params = std::mem::take(params);
+                        *state = ClassState::MethodSig { params };
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+                ClassState::MethodSig { params } => match &tok.kind {
+                    TokenKind::LParen => {
+                        let vars = params.clone();
+                        stack.push(Frame::ParenSig { vars, depth: 0 });
+                    }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+            },
+            Frame::Impl(imp) => {
+                if matches!(tok.kind, TokenKind::Semi) {
+                    stack.pop();
+                } else {
+                    let next = tokens.get(i + 1);
+                    match imp.phase {
+                        ImplPhase::Class => match &tok.kind {
+                            TokenKind::Ident(name) if glued_slash(tok, next.as_ref()) => {
+                                imp.qualifier = Some(name.clone());
+                                imp.last_header_end = tok.span.end as usize;
+                            }
+                            TokenKind::Slash => {
+                                imp.last_header_end = tok.span.end as usize;
+                            }
+                            TokenKind::Ident(name) => {
+                                let full = match imp.qualifier.take() {
+                                    Some(alias) => format!("{alias}/{name}"),
+                                    None => name.clone(),
+                                };
+                                imp.classes.push(full);
+                                imp.has_arg = false;
+                                imp.last_header_end = tok.span.end as usize;
+                                imp.phase = ImplPhase::Head;
+                            }
+                            TokenKind::EqEq => imp.phase = ImplPhase::NewtypeEq,
+                            TokenKind::Sym(_) => imp.phase = ImplPhase::MethodWord,
+                            _ => {}
+                        },
+                        ImplPhase::Head => match &tok.kind {
+                            TokenKind::LParen => {
+                                imp.has_arg = true;
+                                imp.last_header_end = tok.span.end as usize;
+                                stack.push(Frame::ParenImplHead { depth: 0 });
+                            }
+                            TokenKind::Comma => {
+                                imp.qualifier = None;
+                                imp.last_header_end = tok.span.end as usize;
+                                imp.phase = ImplPhase::Class;
+                            }
+                            TokenKind::FatArrow => {
+                                imp.classes.clear();
+                                imp.qualifier = None;
+                                imp.has_arg = false;
+                                imp.last_header_end = tok.span.end as usize;
+                                imp.phase = ImplPhase::Class;
+                            }
+                            TokenKind::EqEq => imp.phase = ImplPhase::NewtypeEq,
+                            TokenKind::Sym(_) => imp.phase = ImplPhase::MethodWord,
+                            TokenKind::Ident(name) => {
+                                imp.has_arg = true;
+                                imp.last_header_end = tok.span.end as usize;
+                                if is_lower(name) && !imp.vars.contains(name) {
+                                    imp.vars.push(name.clone());
+                                }
+                            }
+                            TokenKind::Slash => {
+                                imp.last_header_end = tok.span.end as usize;
+                            }
+                            _ => {}
+                        },
+                        ImplPhase::Body => {
+                            if matches!(tok.kind, TokenKind::Sym(_)) {
+                                imp.phase = ImplPhase::MethodWord;
+                            }
+                        }
+                        ImplPhase::MethodWord => match &tok.kind {
+                            TokenKind::LBrack => {
+                                imp.phase = ImplPhase::Body;
+                                stack.push(Frame::Brack);
+                            }
+                            TokenKind::Ident(_) if glued_slash(tok, next.as_ref()) => {}
+                            TokenKind::Slash => {}
+                            TokenKind::Ident(_) => {
+                                imp.phase = ImplPhase::Body;
+                            }
+                            TokenKind::Sym(_) => {}
+                            _ => {}
+                        },
+                        ImplPhase::NewtypeEq => {}
+                    }
+                }
+            }
+            Frame::Brack
+            | Frame::Angle
+            | Frame::Brace { .. }
+            | Frame::ParenSig { .. }
+            | Frame::ParenType { .. }
+            | Frame::ParenImplHead { .. } => unreachable!(),
+        }
+        i += 1;
+    }
+
+    // Translate the final frame stack into `Walk`.
+    match stack.last() {
+        None => {
+            walked.state = Place::Top;
+        }
+        Some(Frame::Language) => {
+            walked.state = Place::DeclParams;
+        }
+        Some(Frame::Use(UseState::Path)) => {
+            walked.state = Place::UsePath;
+        }
+        Some(Frame::Use(UseState::Items {
+            path,
+            path_idx,
+            closed,
+            ..
+        })) => {
+            walked.state = Place::ImportList;
+            walked.path = path.clone();
+            walked.closed = *closed;
+            walked.seen = collect_import_seen(tokens, *path_idx + 1, cursor_idx);
+        }
+        Some(
+            Frame::Def(DefState::Name)
+            | Frame::Val(ValState::Name)
+            | Frame::Foreign(ForeignState::Name)
+            | Frame::Alias(AliasState::Name)
+            | Frame::Newtype(NewtypeState::Name)
+            | Frame::Data(DataState::Name)
+            | Frame::Opaque(OpaqueState::Name),
+        ) => {
+            walked.state = Place::DeclName;
+        }
+        Some(
+            Frame::Def(DefState::BeforeSig)
+            | Frame::Foreign(ForeignState::TypeParams | ForeignState::WordSig)
+            | Frame::Alias(AliasState::Params { .. })
+            | Frame::Newtype(NewtypeState::Params { .. })
+            | Frame::Data(DataState::Params { .. })
+            | Frame::Opaque(OpaqueState::Params { .. })
+            | Frame::Class(ClassState::MethodSig { .. }),
+        ) => {
+            walked.state = Place::DeclParams;
+        }
+        Some(Frame::Class(ClassState::Header { in_super, .. })) => {
+            walked.state = if *in_super {
+                Place::InstanceClass
+            } else {
+                Place::DeclName
+            };
+        }
+        Some(Frame::Test(TestState::Name | TestState::BeforePicture)) => {
+            walked.state = Place::TestName;
+        }
+        Some(
+            Frame::Alias(AliasState::Rhs { params })
+            | Frame::Newtype(NewtypeState::Rhs { params })
+            | Frame::Opaque(OpaqueState::Rhs { params }),
+        ) => {
+            walked.state = Place::TypeExpr;
+            walked.vars = params.clone();
+        }
+        Some(
+            Frame::Newtype(NewtypeState::CtorName { params })
+            | Frame::Data(DataState::CtorName { params })
+            | Frame::Opaque(OpaqueState::CtorName { params }),
+        ) => {
+            walked.state = Place::DataCtor;
+            walked.params = params.clone();
+        }
+        Some(Frame::Data(DataState::Fields { params }) | Frame::Opaque(OpaqueState::Fields { params })) => {
+            walked.state = Place::DataFields;
+            walked.params = params.clone();
+        }
+        Some(Frame::ParenSig { vars, .. }) => {
+            walked.state = Place::Signature;
+            walked.vars = vars.clone();
+        }
+        Some(Frame::ParenType { vars, .. }) => {
+            walked.state = Place::TypeExpr;
+            walked.vars = vars.clone();
+        }
+        Some(Frame::ParenImplHead { .. }) => {
+            walked.state = Place::InstanceHead;
+            if stack.len() >= 2 {
+                if let Some(Frame::Impl(imp)) = stack.get(stack.len() - 2) {
+                    walked.classes = imp.classes.clone();
+                    walked.vars = imp.vars.clone();
+                }
+            }
+        }
+        Some(Frame::Impl(imp)) => {
+            walked.classes = imp.classes.clone();
+            walked.vars = imp.vars.clone();
+            walked.bound = collect_impl_bound(tokens, imp.start_idx, cursor_idx);
+            walked.state = match imp.phase {
+                ImplPhase::Class => Place::InstanceClass,
+                ImplPhase::Head => {
+                    let on_new_line = if let Some((source, offset)) = source_and_offset {
+                        imp.last_header_end <= offset
+                            && source[imp.last_header_end..offset].contains('\n')
+                    } else {
+                        tokens
+                            .get(cursor_idx)
+                            .is_some_and(|t| !matches!(t.kind, TokenKind::Eof) && t.line_start)
+                    };
+                    if imp.has_arg && on_new_line {
+                        Place::InstanceBody
+                    } else {
+                        Place::InstanceHead
+                    }
+                }
+                ImplPhase::Body => Place::InstanceBody,
+                ImplPhase::MethodWord => Place::InstanceWord,
+                ImplPhase::NewtypeEq => Place::DeclParams,
+            };
+        }
+        Some(Frame::Brace { open_idx }) => {
+            let open = *open_idx;
+            walked.state = Place::Record;
+            walked.record_open = tokens[open].span.start as usize;
+            let after_brace = skip_balanced(tokens, open, &TokenKind::LBrace, &TokenKind::RBrace);
+            let end_idx = after_brace.map(|p| p - 1).unwrap_or(tokens.len());
+            walked.seen = collect_record_fields(tokens, open + 1, end_idx, cursor_idx);
+            if let Some(after) = after_brace {
+                walked.record_ctor = read_ctor_after(tokens, after);
+            }
+        }
+        Some(Frame::Angle) => {
+            if !set_record_target_if_after_rbrace(tokens, cursor_idx, &mut walked) {
+                walked.state = Place::ProbePicture;
+            }
+        }
+        Some(Frame::Def(DefState::Body) | Frame::Val(ValState::AfterName | ValState::Body) | Frame::Run | Frame::Test(TestState::Body) | Frame::Brack) => {
+            if !set_record_target_if_after_rbrace(tokens, cursor_idx, &mut walked) {
+                walked.state = Place::Body;
+            }
+        }
+    }
+
+    walked
+}
+
+fn in_delimiter(stack: &[Frame]) -> bool {
+    stack.iter().any(|frame| {
+        matches!(
+            frame,
+            Frame::Brack
+                | Frame::Angle
+                | Frame::Brace { .. }
+                | Frame::ParenSig { .. }
+                | Frame::ParenType { .. }
+                | Frame::ParenImplHead { .. }
+        )
+    })
+}
+
+fn start_top_directive(dir: &str, is_pub: bool, tokens: &[Token], index: usize) -> Option<Frame> {
+    Some(match (dir, is_pub) {
+        ("language", false) => Frame::Language,
+        ("use", _) => Frame::Use(UseState::Path),
+        ("def", _) => Frame::Def(DefState::Name),
+        ("val" | "var", _) => Frame::Val(ValState::Name),
+        ("run", false) => Frame::Run,
+        ("test" | "example", false) => Frame::Test(TestState::Name),
+        ("foreign", _) => Frame::Foreign(ForeignState::Name),
+        ("alias", _) => Frame::Alias(AliasState::Name),
+        ("newtype", _) => Frame::Newtype(NewtypeState::Name),
+        ("data", _) => Frame::Data(DataState::Name),
+        ("opaque", true) => Frame::Opaque(OpaqueState::Name),
+        ("class", _) => Frame::Class(ClassState::Header {
+            params: Vec::new(),
+            in_super: fat_arrow_ahead_in_header(tokens, index + 1),
+        }),
+        ("impl", false) => Frame::Impl(ImplFrame {
+            start_idx: index + 1,
+            classes: Vec::new(),
+            vars: Vec::new(),
+            qualifier: None,
+            phase: ImplPhase::Class,
+            has_arg: false,
+            last_header_end: tokens[index].span.end as usize,
+        }),
+        _ => return None,
+    })
+}
+
+fn start_local_directive(dir: &str) -> Option<Frame> {
+    Some(match dir {
+        "def" => Frame::Def(DefState::Name),
+        "data" => Frame::Data(DataState::Name),
+        "newtype" => Frame::Newtype(NewtypeState::Name),
+        "alias" => Frame::Alias(AliasState::Name),
+        _ => return None,
+    })
+}
+
+/// Process a token inside a body frame (`Def::Body`, `Val::Body`, `Run`, `Test::Body`).
+/// Returns `true` when `i` should advance by 2 (for `} >>`).
+fn step_body_token(tokens: &[Token], i: usize, limit: usize, stack: &mut Vec<Frame>) -> bool {
+    match &tokens[i].kind {
+        TokenKind::Semi => {
+            stack.pop();
+        }
+        TokenKind::LBrack => stack.push(Frame::Brack),
+        TokenKind::LAngle => stack.push(Frame::Angle),
+        TokenKind::LBrace => stack.push(Frame::Brace { open_idx: i }),
+        TokenKind::LParen => stack.push(Frame::ParenSig {
+            vars: Vec::new(),
+            depth: 0,
+        }),
+        TokenKind::RAngle if is_record_update_arrows(tokens, i) => {
+            return true;
+        }
+        TokenKind::Sym(dir) if is_body_local_directive(tokens, i, limit) => {
+            if let Some(frame) = start_local_directive(dir) {
+                stack.push(frame);
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn is_record_update_arrows(tokens: &[Token], i: usize) -> bool {
+    i > 0
+        && matches!(tokens[i - 1].kind, TokenKind::RBrace)
+        && tokens.get(i + 1).is_some_and(|next| {
+            matches!(next.kind, TokenKind::RAngle) && tokens[i].span.end == next.span.start
+        })
+}
+
+fn is_var_sym(tokens: &[Token], index: usize) -> bool {
+    let Some(next) = tokens.get(index + 1) else {
+        return false;
+    };
+    match next.kind {
+        TokenKind::Colon | TokenKind::Eq => true,
+        TokenKind::LParen => skip_balanced(tokens, index + 1, &TokenKind::LParen, &TokenKind::RParen)
+            .is_some_and(|after| matches!(tokens.get(after).map(|t| &t.kind), Some(TokenKind::Colon))),
+        _ => false,
+    }
+}
+
+fn is_local_directive_ahead(tokens: &[Token], index: usize) -> bool {
+    let Some(TokenKind::Sym(dir)) = tokens.get(index).map(|t| &t.kind) else {
+        return false;
+    };
+    if is_var_sym(tokens, index) {
+        return false;
+    }
+    let next = tokens.get(index + 1).map(|t| &t.kind);
+    match dir.as_str() {
+        "def" => matches!(next, Some(TokenKind::Ident(_))),
+        "data" | "newtype" | "alias" => {
+            matches!(next, Some(TokenKind::Ident(n)) if is_upper(n))
+        }
+        _ => false,
+    }
+}
+
+fn is_body_local_directive(tokens: &[Token], index: usize, limit: usize) -> bool {
+    let Some(TokenKind::Sym(dir)) = tokens.get(index).map(|t| &t.kind) else {
+        return false;
+    };
+    if !matches!(dir.as_str(), "def" | "data" | "newtype" | "alias") {
+        return false;
+    }
+    if is_var_sym(tokens, index) {
+        return false;
+    }
+    is_local_directive_ahead(tokens, index) || index + 1 == limit
+}
+
+fn fat_arrow_ahead_in_header(tokens: &[Token], start: usize) -> bool {
+    let mut index = start;
+    let mut depth = 0u32;
+    while let Some(token) = tokens.get(index) {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+                if depth == 0 {
                     return false;
                 }
                 depth -= 1;
             }
+            TokenKind::FatArrow if depth == 0 => return true,
+            TokenKind::Sym(_) | TokenKind::EqEq | TokenKind::Semi | TokenKind::Eof
+                if depth == 0 =>
+            {
+                return false;
+            }
             _ => {}
         }
+        index += 1;
     }
     false
+}
+
+fn set_record_target_if_after_rbrace(tokens: &[Token], cursor_idx: usize, walked: &mut Walk) -> bool {
+    let Some(prev_idx) = cursor_idx.checked_sub(1) else {
+        return false;
+    };
+    if !matches!(tokens.get(prev_idx).map(|t| &t.kind), Some(TokenKind::RBrace)) {
+        return false;
+    }
+    let Some(brace_open) =
+        find_matching_open(tokens, prev_idx, &TokenKind::LBrace, &TokenKind::RBrace)
+    else {
+        return false;
+    };
+    walked.state = Place::RecordTarget;
+    walked.record_open = tokens[brace_open].span.start as usize;
+    walked.seen = collect_record_fields(tokens, brace_open + 1, prev_idx, cursor_idx);
+    true
+}
+
+fn collect_import_seen(tokens: &[Token], start: usize, cursor_idx: usize) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut i = start;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        match &tok.kind {
+            TokenKind::Semi | TokenKind::Eof => break,
+            TokenKind::Sym(s)
+                if tok.line_start && tok.col == 0 && TOP_DIRECTIVES.contains(&s.as_str()) =>
+            {
+                break;
+            }
+            TokenKind::Tail(s)
+                if tok.line_start && tok.col == 0 && PUB_DIRECTIVES.contains(&s.as_str()) =>
+            {
+                break;
+            }
+            TokenKind::Ident(name) if i != cursor_idx => {
+                if !seen.contains(name) {
+                    seen.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    seen
+}
+
+fn collect_impl_bound(tokens: &[Token], start: usize, cursor_idx: usize) -> Vec<String> {
+    let mut bound = Vec::new();
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        match &tok.kind {
+            TokenKind::Eof => break,
+            TokenKind::Semi if depth == 0 => break,
+            TokenKind::Sym(s)
+                if depth == 0
+                    && tok.line_start
+                    && tok.col == 0
+                    && TOP_DIRECTIVES.contains(&s.as_str()) =>
+            {
+                break;
+            }
+            TokenKind::Tail(s)
+                if depth == 0
+                    && tok.line_start
+                    && tok.col == 0
+                    && PUB_DIRECTIVES.contains(&s.as_str()) =>
+            {
+                break;
+            }
+            TokenKind::LBrack | TokenKind::LParen | TokenKind::LBrace | TokenKind::LAngle => {
+                depth += 1;
+            }
+            TokenKind::RBrack | TokenKind::RParen | TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            TokenKind::RAngle => {
+                if is_record_update_arrows(tokens, i) {
+                    i += 2;
+                    continue;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            TokenKind::Sym(method) if depth == 0 && i != cursor_idx => {
+                if !bound.contains(method) {
+                    bound.push(method.clone());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bound
 }
 
 fn skip_balanced(
@@ -186,13 +1367,7 @@ fn skip_balanced(
         if &tokens[i].kind == open {
             depth += 1;
         } else if &tokens[i].kind == close {
-            if matches!(close, TokenKind::RAngle)
-                && i > 0
-                && matches!(tokens[i - 1].kind, TokenKind::RBrace)
-                && tokens.get(i + 1).is_some_and(|next| {
-                    matches!(next.kind, TokenKind::RAngle) && tokens[i].span.end == next.span.start
-                })
-            {
+            if matches!(close, TokenKind::RAngle) && is_record_update_arrows(tokens, i) {
                 i += 2;
                 continue;
             }
@@ -204,296 +1379,6 @@ fn skip_balanced(
         i += 1;
     }
     None
-}
-
-fn prefix(tokens: &[Token], index: usize) -> Vec<&Token> {
-    tokens[..index.min(tokens.len())]
-        .iter()
-        .filter(|token| !matches!(token.kind, TokenKind::Eof))
-        .collect()
-}
-
-pub(super) fn walk(tokens: &[&Token]) -> Walk {
-    let owned: Vec<Token> = tokens.iter().map(|t| (*t).clone()).collect();
-    walk_full(&owned, owned.len())
-}
-
-pub(super) fn walk_full(tokens: &[Token], cursor_idx: usize) -> Walk {
-    let mut walked = Walk {
-        state: Place::Top,
-        path: String::new(),
-        seen: Vec::new(),
-        closed: false,
-        vars: Vec::new(),
-        params: Vec::new(),
-        classes: Vec::new(),
-        bound: Vec::new(),
-        record_ctor: None,
-        record_open: 0,
-    };
-
-    // Find the innermost open delimiter before `cursor_idx`: `(`, `[`, `<`, or `{`.
-    let mut paren_stack: Vec<usize> = Vec::new();
-    let mut brack_stack: Vec<usize> = Vec::new();
-    let mut angle_stack: Vec<usize> = Vec::new();
-    let mut brace_stack: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while i < cursor_idx && i < tokens.len() {
-        let tok = &tokens[i];
-        match tok.kind {
-            TokenKind::LParen => paren_stack.push(i),
-            TokenKind::RParen => {
-                paren_stack.pop();
-            }
-            TokenKind::LBrack => brack_stack.push(i),
-            TokenKind::RBrack => {
-                brack_stack.pop();
-            }
-            TokenKind::LBrace => brace_stack.push(i),
-            TokenKind::RBrace => {
-                brace_stack.pop();
-            }
-            TokenKind::LAngle => angle_stack.push(i),
-            TokenKind::RAngle => {
-                // Skip `} >>` multi-field record update operator.
-                if i > 0
-                    && matches!(tokens[i - 1].kind, TokenKind::RBrace)
-                    && tokens.get(i + 1).is_some_and(|next| {
-                        matches!(next.kind, TokenKind::RAngle) && tok.span.end == next.span.start
-                    })
-                {
-                    i += 2;
-                    continue;
-                }
-                angle_stack.pop();
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let last_paren = paren_stack.last().copied();
-    let last_brack = brack_stack.last().copied();
-    let last_angle = angle_stack.last().copied();
-    let last_brace = brace_stack.last().copied();
-
-    // Innermost delimiter wins.
-    let innermost = [
-        last_paren.map(|p| (p, '(')),
-        last_brack.map(|p| (p, '[')),
-        last_angle.map(|p| (p, '<')),
-        last_brace.map(|p| (p, '{')),
-    ]
-    .into_iter()
-    .flatten()
-    .max_by_key(|(pos, _)| *pos);
-
-    match innermost {
-        Some((open, '{')) => {
-            walked.state = Place::Record;
-            walked.record_open = tokens[open].span.start as usize;
-            let after_brace = skip_balanced(tokens, open, &TokenKind::LBrace, &TokenKind::RBrace);
-            let end_idx = after_brace.map(|p| p - 1).unwrap_or(tokens.len());
-            walked.seen = collect_record_fields(tokens, open + 1, end_idx, cursor_idx);
-            if let Some(after) = after_brace {
-                walked.record_ctor = read_ctor_after(tokens, after);
-            }
-            return walked;
-        }
-        Some((open, '<')) => {
-            walked.state = Place::ProbePicture;
-            let _ = open;
-            return walked;
-        }
-        Some((open, '[')) => {
-            // Check if this `[` is an instance method block: `( ... ) [ ... ] #`
-            // (and not a nested `[ ... ]` inside an inline method body).
-            if open > 0 && matches!(tokens[open - 1].kind, TokenKind::RParen) {
-                if let Some(head_open) = find_matching_open(tokens, open - 1, &TokenKind::LParen, &TokenKind::RParen) {
-                    let is_inst_head = head_open == 0
-                        || !matches!(
-                            tokens[head_open - 1].kind,
-                            TokenKind::Sym(_) | TokenKind::String(_)
-                        );
-                    if is_inst_head {
-                        let classes = extract_instance_classes(&tokens[head_open + 1..open - 1]);
-                        if !classes.is_empty() {
-                            walked.classes = classes;
-                            let end_idx = skip_balanced(tokens, open, &TokenKind::LBrack, &TokenKind::RBrack)
-                                .map(|p| p - 1)
-                                .unwrap_or(tokens.len());
-                            classify_instance_body(
-                                &tokens[open + 1..cursor_idx],
-                                &tokens[open + 1..end_idx],
-                                cursor_idx.saturating_sub(open + 1),
-                                &mut walked,
-                            );
-                            return walked;
-                        }
-                    }
-                }
-            }
-            // Right after `}` inside a body: `{ ... } |` -> suggest constructors / `>>`.
-            if let Some(prev_idx) = cursor_idx.checked_sub(1) {
-                if matches!(tokens.get(prev_idx).map(|t| &t.kind), Some(TokenKind::RBrace)) {
-                    if let Some(brace_open) =
-                        find_matching_open(tokens, prev_idx, &TokenKind::LBrace, &TokenKind::RBrace)
-                    {
-                        walked.state = Place::RecordTarget;
-                        walked.record_open = tokens[brace_open].span.start as usize;
-                        walked.seen =
-                            collect_record_fields(tokens, brace_open + 1, prev_idx, cursor_idx);
-                        return walked;
-                    }
-                }
-            }
-            walked.state = Place::Body;
-            return walked;
-        }
-        Some((_open, '(')) => {
-            // Find the outermost `(` inside the enclosing non-paren delimiter (e.g. local def inside `[ ... ]`).
-            let enclosing = [last_brack, last_angle, last_brace]
-                .into_iter()
-                .flatten()
-                .max();
-            let outer_paren = paren_stack
-                .iter()
-                .copied()
-                .find(|p| enclosing.is_none_or(|e| *p > e))
-                .unwrap_or(paren_stack[0]);
-            let prev = outer_paren.checked_sub(1).and_then(|p| tokens.get(p));
-            let after_outer = skip_balanced(tokens, outer_paren, &TokenKind::LParen, &TokenKind::RParen);
-            let after_kind = after_outer.and_then(|pos| tokens.get(pos)).map(|t| &t.kind);
-            let list_end = after_outer.map(|p| p - 1).unwrap_or(tokens.len());
-
-            // 1. `"Path" ( ... ) ~` -> import list
-            if let Some(Token {
-                kind: TokenKind::String(path),
-                ..
-            }) = prev
-            {
-                walked.path = path.clone();
-                walked.state = Place::ImportList;
-                let mut rename = false;
-                for (idx, tok) in tokens[outer_paren + 1..list_end].iter().enumerate() {
-                    let abs = outer_paren + 1 + idx;
-                    match &tok.kind {
-                        TokenKind::Ident(name) => {
-                            if !rename && abs != cursor_idx {
-                                walked.seen.push(name.clone());
-                            }
-                            rename = false;
-                        }
-                        TokenKind::Sym(_) => rename = false,
-                        TokenKind::Comma => rename = false,
-                        _ => {}
-                    }
-                }
-                return walked;
-            }
-
-            // 2. `( ... ) @` -> export list
-            if matches!(after_kind, Some(TokenKind::Export)) {
-                walked.state = Place::Export;
-                for (idx, tok) in tokens[outer_paren + 1..list_end].iter().enumerate() {
-                    let abs = outer_paren + 1 + idx;
-                    if abs != cursor_idx {
-                        if let TokenKind::Ident(name) = &tok.kind {
-                            walked.seen.push(name.clone());
-                        }
-                    }
-                }
-                return walked;
-            }
-
-            // 3. `.Sym ( ... )` -> data / newtype / synonym / class / word / var
-            if let Some(Token {
-                kind: TokenKind::Sym(sym_name),
-                ..
-            }) = prev
-            {
-                if is_upper(sym_name) {
-                    // Check if we're inside a class method signature `.method ( ... )`
-                    let active_parens: Vec<usize> = paren_stack
-                        .iter()
-                        .copied()
-                        .filter(|p| *p >= outer_paren)
-                        .collect();
-                    if active_parens.len() >= 2 {
-                        let inner_open = *active_parens.last().unwrap();
-                        if inner_open > 0 && matches!(tokens[inner_open - 1].kind, TokenKind::Sym(_)) {
-                            walked.state = Place::Signature;
-                            collect_type_vars(&tokens[outer_paren + 1..cursor_idx], &mut walked.vars);
-                            return walked;
-                        }
-                    }
-                    // Data/newtype/synonym/class body:
-                    let inner = &tokens[outer_paren + 1..cursor_idx];
-                    collect_quant_params(inner, &mut walked.params);
-                    // Determine if we're at a constructor name or field type in a data decl:
-                    if matches!(after_kind, Some(TokenKind::Type | TokenKind::Class | TokenKind::Star)) {
-                        walked.state = Place::Signature;
-                        walked.vars = walked.params.clone();
-                        return walked;
-                    }
-                    // Inside `.Maybe ( a. Nothing | Just a ) ;`:
-                    // Check if we are right after `(`, `a.`, or `|` at depth 0 inside outer_paren.
-                    if is_at_ctor_position(tokens, outer_paren, cursor_idx) {
-                        walked.state = Place::DataCtor;
-                    } else {
-                        walked.state = Place::DataFields;
-                    }
-                    return walked;
-                } else {
-                    // `.word ( ... )` -> word signature or var type
-                    walked.state = Place::Signature;
-                    collect_type_vars(&tokens[outer_paren + 1..cursor_idx], &mut walked.vars);
-                    return walked;
-                }
-            }
-
-            // 4. Bare `( ... )`: could be instance head `( Eq Int ) [ ... ] #` or unfinished export list.
-            let before_cursor = &tokens[outer_paren + 1..cursor_idx];
-            let is_instance = matches!(
-                after_kind,
-                Some(TokenKind::Instance | TokenKind::LBrack | TokenKind::EqEq)
-            );
-            let space_after_class = !before_cursor.is_empty()
-                && !before_cursor.iter().any(|t| matches!(t.kind, TokenKind::Comma))
-                && matches!(
-                    before_cursor.first().map(|t| &t.kind),
-                    Some(TokenKind::Ident(name)) if is_upper(name)
-                );
-            if is_instance || has_instance_hint(before_cursor) || space_after_class {
-                classify_instance_head(before_cursor, &mut walked);
-                return walked;
-            }
-            // Fallback: inside an unclosed `(` at top level (e.g. typing `( a, ` before `@`)
-            walked.state = Place::Export;
-            for (idx, tok) in tokens[outer_paren + 1..list_end].iter().enumerate() {
-                let abs = outer_paren + 1 + idx;
-                if abs != cursor_idx {
-                    if let TokenKind::Ident(name) = &tok.kind {
-                        walked.seen.push(name.clone());
-                    }
-                }
-            }
-            return walked;
-        }
-        _ => {}
-    }
-
-    // At top level (outside any delimiter):
-    // Check if cursor is right on a string before `~` or inside a string at top level.
-    if let Some(prev) = cursor_idx.checked_sub(1).and_then(|i| tokens.get(i)) {
-        if matches!(prev.kind, TokenKind::String(_)) {
-            if let TokenKind::String(path) = &prev.kind {
-                walked.path = path.clone();
-            }
-        }
-    }
-    walked.state = Place::Top;
-    walked
 }
 
 fn find_matching_open(
@@ -518,217 +1403,7 @@ fn find_matching_open(
     None
 }
 
-fn collect_quant_params(tokens: &[Token], out: &mut Vec<String>) {
-    let mut i = 0;
-    let mut candidate = Vec::new();
-    while i < tokens.len() {
-        match &tokens[i].kind {
-            TokenKind::Ident(name) if is_lower(name) => candidate.push(name.clone()),
-            TokenKind::Dot => {
-                for name in candidate {
-                    if !out.contains(&name) {
-                        out.push(name);
-                    }
-                }
-                return;
-            }
-            _ => return,
-        }
-        i += 1;
-    }
-}
-
-fn collect_type_vars(tokens: &[Token], out: &mut Vec<String>) {
-    for tok in tokens {
-        if let TokenKind::Ident(name) = &tok.kind {
-            if is_lower(name) && !out.contains(name) {
-                out.push(name.clone());
-            }
-        }
-    }
-}
-
-fn is_at_ctor_position(tokens: &[Token], outer_paren: usize, cursor_idx: usize) -> bool {
-    let slice = &tokens[outer_paren + 1..cursor_idx];
-    let mut depth = 0i32;
-    let mut last_top: Option<&TokenKind> = None;
-    for tok in slice {
-        match &tok.kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => depth = depth.saturating_sub(1),
-            other if depth == 0 => last_top = Some(other),
-            _ => {}
-        }
-    }
-    if depth > 0 {
-        return false;
-    }
-    matches!(last_top, None | Some(TokenKind::Dot) | Some(TokenKind::Pipe))
-}
-
-fn has_instance_hint(tokens: &[Token]) -> bool {
-    tokens
-        .iter()
-        .any(|t| matches!(t.kind, TokenKind::FatArrow | TokenKind::LParen))
-}
-
-fn extract_instance_classes(tokens: &[Token]) -> Vec<String> {
-    let mut classes = Vec::new();
-    let mut depth = 0i32;
-    let mut expect_class = true;
-    let mut qualifier: Option<String> = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = &tokens[i];
-        let next = tokens.get(i + 1);
-        match &tok.kind {
-            TokenKind::LParen => {
-                depth += 1;
-                expect_class = false;
-            }
-            TokenKind::RParen => depth = depth.saturating_sub(1),
-            TokenKind::FatArrow if depth == 0 => {
-                classes.clear();
-                expect_class = true;
-                qualifier = None;
-            }
-            TokenKind::Comma if depth == 0 => {
-                expect_class = true;
-                qualifier = None;
-            }
-            TokenKind::Ident(name) if depth == 0 && expect_class => {
-                if glued_colon(tok, next.as_ref()) {
-                    qualifier = Some(name.clone());
-                } else {
-                    let full = match qualifier.take() {
-                        Some(alias) => format!("{alias}:{name}"),
-                        None => name.clone(),
-                    };
-                    if is_upper(name) {
-                        classes.push(full);
-                        expect_class = false;
-                    }
-                }
-            }
-            TokenKind::Colon if depth == 0 => {}
-            _ if depth == 0 => {
-                expect_class = false;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    classes
-}
-
-fn classify_instance_head(tokens: &[Token], walked: &mut Walk) {
-    let mut depth = 0i32;
-    let mut state = Place::InstanceClass;
-    let mut qualifier: Option<String> = None;
-    for (i, tok) in tokens.iter().enumerate() {
-        let next = tokens.get(i + 1);
-        match state {
-            Place::InstanceClass => match &tok.kind {
-                TokenKind::Ident(name) if glued_colon(tok, next.as_ref()) => {
-                    qualifier = Some(name.clone());
-                }
-                TokenKind::Colon => {}
-                TokenKind::Ident(name) => {
-                    let full = match qualifier.take() {
-                        Some(alias) => format!("{alias}:{name}"),
-                        None => name.clone(),
-                    };
-                    walked.classes.push(full);
-                    walked.vars.clear();
-                    depth = 0;
-                    state = Place::InstanceHead;
-                }
-                _ => {}
-            },
-            Place::InstanceHead => match &tok.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => depth = depth.saturating_sub(1),
-                TokenKind::Comma if depth == 0 => {
-                    walked.vars.clear();
-                    state = Place::InstanceClass;
-                }
-                TokenKind::FatArrow if depth == 0 => {
-                    walked.classes.clear();
-                    walked.vars.clear();
-                    state = Place::InstanceClass;
-                }
-                TokenKind::Ident(name) if is_lower(name) => {
-                    if !walked.vars.contains(name) {
-                        walked.vars.push(name.clone());
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    walked.state = state;
-}
-
-fn classify_instance_body(
-    before: &[Token],
-    full: &[Token],
-    cursor_rel: usize,
-    walked: &mut Walk,
-) {
-    // Collect all bound methods across the entire `[ ... ]` block (excluding cursor).
-    let mut depth = 0i32;
-    for (idx, tok) in full.iter().enumerate() {
-        match &tok.kind {
-            TokenKind::LBrack => depth += 1,
-            TokenKind::RBrack => depth = depth.saturating_sub(1),
-            TokenKind::Sym(method) if depth == 0 && idx != cursor_rel => {
-                if !walked.bound.contains(method) {
-                    walked.bound.push(method.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut state = Place::InstanceBody;
-    let mut i = 0;
-    while i < before.len() {
-        match state {
-            Place::InstanceBody => {
-                if matches!(before[i].kind, TokenKind::Sym(_)) {
-                    state = Place::InstanceWord;
-                }
-            }
-            Place::InstanceWord => match &before[i].kind {
-                TokenKind::Ident(name) if glued_colon(&before[i], before.get(i + 1).as_ref()) => {
-                    let _ = name;
-                }
-                TokenKind::Colon => {}
-                TokenKind::Ident(_) => {
-                    state = Place::InstanceBody;
-                }
-                TokenKind::LBrack => {
-                    if let Some(after) =
-                        skip_balanced(before, i, &TokenKind::LBrack, &TokenKind::RBrack)
-                    {
-                        i = after;
-                        state = Place::InstanceBody;
-                        continue;
-                    } else {
-                        state = Place::Body;
-                        break;
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        i += 1;
-    }
-    walked.state = state;
-}
-
-/// Collect top-level `.field` names already assigned inside `{ ... }` (ignoring local `:`, `=`, `::` forms).
+/// Collect top-level `.field` names already assigned inside `{ ... }` (ignoring local `:`, `=`, directives).
 fn collect_record_fields(
     tokens: &[Token],
     start: usize,
@@ -748,10 +1423,7 @@ fn collect_record_fields(
                 depth = depth.saturating_sub(1);
             }
             TokenKind::Sym(name) if depth == 0 && abs != cursor_idx && is_lower(name) => {
-                let next_is_decl = matches!(
-                    tokens.get(abs + 1).map(|t| &t.kind),
-                    Some(TokenKind::Colon | TokenKind::Eq | TokenKind::LParen)
-                );
+                let next_is_decl = is_var_sym(tokens, abs) || is_local_directive_ahead(tokens, abs);
                 if !next_is_decl && !out.contains(name) {
                     out.push(name.clone());
                 }
@@ -762,7 +1434,7 @@ fn collect_record_fields(
     out
 }
 
-/// Read an uppercase (optionally `Alias:Ctor`) constructor name right after `}`.
+/// Read an uppercase (optionally `Alias/Ctor`) constructor name right after `}`.
 fn read_ctor_after(tokens: &[Token], index: usize) -> Option<String> {
     let TokenKind::Ident(first) = &tokens.get(index)?.kind else {
         return None;
@@ -770,20 +1442,20 @@ fn read_ctor_after(tokens: &[Token], index: usize) -> Option<String> {
     if !is_upper(first) {
         return None;
     }
-    if glued_colon(&tokens[index], tokens.get(index + 1).as_ref()) {
+    if glued_slash(&tokens[index], tokens.get(index + 1).as_ref()) {
         if let Some(TokenKind::Ident(member)) = tokens.get(index + 2).map(|t| &t.kind) {
             if is_upper(member) {
-                return Some(format!("{first}:{member}"));
+                return Some(format!("{first}/{member}"));
             }
         }
     }
     Some(first.clone())
 }
 
-/// `Alias:` with no space.
-pub(super) fn glued_colon(token: &Token, next: Option<&&Token>) -> bool {
+/// `Alias/` with no space.
+pub(super) fn glued_slash(token: &Token, next: Option<&&Token>) -> bool {
     next.is_some_and(|next| {
-        matches!(next.kind, TokenKind::Colon) && token.span.end == next.span.start
+        matches!(next.kind, TokenKind::Slash) && token.span.end == next.span.start
     })
 }
 
@@ -794,9 +1466,12 @@ pub(super) fn is_partial(token: &Token, offset: usize) -> bool {
         return false;
     }
     match &token.kind {
-        TokenKind::Ident(_) | TokenKind::Sym(_) | TokenKind::Field(_) | TokenKind::Dot => {
-            start <= offset && offset <= end
-        }
+        TokenKind::Ident(_)
+        | TokenKind::Sym(_)
+        | TokenKind::Tail(_)
+        | TokenKind::Field(_)
+        | TokenKind::Dot
+        | TokenKind::All => start <= offset && offset <= end,
         TokenKind::String(_) => start < offset && offset < end,
         _ => false,
     }
@@ -828,9 +1503,12 @@ pub(super) fn replace_span(source: &str, offset: usize, partial: Option<&Token>)
         return Span::new(offset, offset);
     };
     match &token.kind {
-        TokenKind::Ident(_) | TokenKind::Sym(_) | TokenKind::Field(_) | TokenKind::Dot => {
-            token.span
-        }
+        TokenKind::Ident(_)
+        | TokenKind::Sym(_)
+        | TokenKind::Tail(_)
+        | TokenKind::Field(_)
+        | TokenKind::Dot
+        | TokenKind::All => token.span,
         TokenKind::String(_) => string_interior(source, token),
         _ => Span::new(offset, offset),
     }

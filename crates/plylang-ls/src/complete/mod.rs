@@ -1,13 +1,13 @@
-//! Completions at the cursor: words, types, import paths, import names, alias members,
-//! names on an `@` list, product fields, and the class, head, methods, and words
-//! of an instance.
+//! Completions at the cursor: top-level directives, words, types, import paths,
+//! import names, alias members, product fields, and the class, head, methods,
+//! and words of an instance.
 //! A file that does not parse still completes from the lines above the cursor.
 
 mod fields;
 mod items;
-mod walk;
 #[cfg(test)]
 mod tests;
+mod walk;
 
 use std::path::Path;
 
@@ -19,8 +19,8 @@ pub(crate) use walk::{is_import_path, name_space_at, NameSpace};
 
 use fields::{complete_fields, reader_fields, record_fields, record_targets};
 use items::{
-    complete_alias, entry, export_names, import_names, import_paths, instance_classes,
-    instance_methods, parsed_module, push, type_names, word_names,
+    complete_alias, entry, import_names, import_paths, instance_classes, instance_methods,
+    parsed_module, pub_directives, push, top_directives, type_names, word_names,
 };
 use walk::{
     in_comment, is_import_path_completion, is_partial, replace_span, tokens_before, walk_full,
@@ -74,7 +74,7 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
     let cursor_idx = partial
         .and_then(|p| tokens.iter().position(|t| std::ptr::eq(t, p)))
         .unwrap_or_else(|| tokens_before(&tokens, offset, None).len());
-    let walked = walk_full(&tokens, cursor_idx);
+    let walked = walk_full(&tokens, cursor_idx, Some((source, offset)));
     if is_silent_trigger(source, &tokens, offset, cursor_idx, &walked, partial) {
         return Vec::new();
     }
@@ -82,16 +82,14 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
     let context = context_of(&tokens, cursor_idx, &walked, partial);
     let mut items = match context {
         Context::None => Vec::new(),
+        Context::TopDirectives => top_directives(replace),
+        Context::PubDirectives => pub_directives(replace),
         Context::ImportPath { quoted } => import_paths(path, replace, quoted),
         Context::ImportName {
             path: import,
             seen,
             closed,
         } => import_names(path, &import, &seen, closed, replace),
-        Context::Export { seen } => {
-            let module = parsed_module(source, path, offset);
-            export_names(path, module.as_ref(), &seen, replace)
-        }
         Context::Type { vars } => {
             let module = parsed_module(source, path, offset);
             type_names(path, module.as_ref(), &vars, replace)
@@ -123,9 +121,7 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
             seen,
         } => {
             let mut items = Vec::new();
-            for (name, detail) in
-                record_fields(path, source, brace_open, ctor.as_deref(), &seen)
-            {
+            for (name, detail) in record_fields(path, source, brace_open, ctor.as_deref(), &seen) {
                 let insert = format!(".{name}");
                 push(
                     &mut items,
@@ -199,6 +195,8 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
 
 enum Context {
     None,
+    TopDirectives,
+    PubDirectives,
     ImportPath {
         quoted: bool,
     },
@@ -206,10 +204,6 @@ enum Context {
         path: String,
         seen: Vec<String>,
         closed: bool,
-    },
-    /// Names this module can publish. `seen` is already written on the `@` list.
-    Export {
-        seen: Vec<String>,
     },
     Type {
         vars: Vec<String>,
@@ -236,9 +230,9 @@ enum Context {
     Word,
 }
 
-/// Suppress spurious completion popups right after postfix declaration runes (`@`, `#`,
-/// `;`, `::`, `**`, `~`, `==`, `?`, `??`), closing delimiters (`)`, `]`, `}`, `>`),
-/// standalone `:`, or `,` inside bodies/top-level.
+/// Suppress spurious completion popups right after postfix punctuation (`;`, `=`, `==`,
+/// `:`, `*`, closing delimiters `)`, `]`, `}`, `>`, arrows, strings) or `,` inside
+/// bodies/top-level.
 fn is_silent_trigger(
     source: &str,
     tokens: &[Token],
@@ -259,23 +253,20 @@ fn is_silent_trigger(
     if directly_after {
         if matches!(
             prev.kind,
-            TokenKind::Export
-                | TokenKind::Instance
-                | TokenKind::Data
-                | TokenKind::Import
-                | TokenKind::ColonColon
-                | TokenKind::StarStar
+            TokenKind::Semi
+                | TokenKind::Eq
                 | TokenKind::EqEq
-                | TokenKind::Probe
-                | TokenKind::ExampleProbe
+                | TokenKind::Star
                 | TokenKind::RAngle
                 | TokenKind::Arrow
                 | TokenKind::FatArrow
+                | TokenKind::StackArrow
                 | TokenKind::Field(_)
                 | TokenKind::FieldSet(_)
                 | TokenKind::RBrace
                 | TokenKind::RBrack
                 | TokenKind::RParen
+                | TokenKind::String(_)
         ) {
             return true;
         }
@@ -288,24 +279,8 @@ fn is_silent_trigger(
             return true;
         }
     }
-    if same_line && walked.state == Place::Top {
-        if matches!(
-            prev.kind,
-            TokenKind::Export
-                | TokenKind::Instance
-                | TokenKind::Data
-                | TokenKind::Import
-                | TokenKind::ColonColon
-                | TokenKind::StarStar
-                | TokenKind::EqEq
-                | TokenKind::Probe
-                | TokenKind::ExampleProbe
-                | TokenKind::Type
-                | TokenKind::Star
-                | TokenKind::Class
-        ) {
-            return true;
-        }
+    if same_line && walked.state == Place::Top && matches!(prev.kind, TokenKind::Semi) {
+        return true;
     }
     false
 }
@@ -322,13 +297,29 @@ fn context_of(
         }
         return Context::None;
     }
-    // Typing `.` or `.name` only completes in instance method blocks and `{ ... }` records.
+    // Typing `..` or `..name` at top-level completes public directives.
+    if matches!(
+        partial.map(|token| &token.kind),
+        Some(TokenKind::All | TokenKind::Tail(_))
+    ) {
+        return match walked.state {
+            Place::Top => Context::PubDirectives,
+            _ => Context::None,
+        };
+    }
+    // Typing `.` or `.name` completes top-level private directives,
+    // instance methods, or record fields.
     if matches!(
         partial.map(|token| &token.kind),
         Some(TokenKind::Dot | TokenKind::Sym(_))
     ) {
         return match walked.state {
+            Place::Top => Context::TopDirectives,
             Place::InstanceBody => Context::InstanceMethod {
+                classes: walked.classes.clone(),
+                seen: walked.bound.clone(),
+            },
+            Place::InstanceHead if !walked.classes.is_empty() => Context::InstanceMethod {
                 classes: walked.classes.clone(),
                 seen: walked.bound.clone(),
             },
@@ -341,12 +332,14 @@ fn context_of(
         };
     }
     match walked.state {
+        Place::Top => Context::TopDirectives,
+        Place::UsePath => Context::ImportPath { quoted: false },
         Place::ImportList => Context::ImportName {
             path: walked.path.clone(),
             seen: walked.seen.clone(),
             closed: walked.closed,
         },
-        Place::Signature => Context::Type {
+        Place::Signature | Place::TypeExpr => Context::Type {
             vars: walked.vars.clone(),
         },
         Place::DataFields => Context::Type {
@@ -363,15 +356,12 @@ fn context_of(
             seen: walked.bound.clone(),
         },
         Place::InstanceWord => Context::Word,
-        Place::Export => Context::Export {
-            seen: walked.seen.clone(),
-        },
         Place::RecordTarget => Context::RecordTarget {
             brace_open: walked.record_open,
             seen: walked.seen.clone(),
         },
-        Place::Body | Place::Record | Place::ProbePicture | Place::Top => Context::Word,
-        Place::DataCtor => Context::None,
+        Place::Body | Place::Record | Place::ProbePicture => Context::Word,
+        Place::DataCtor | Place::DeclName | Place::DeclParams | Place::TestName => Context::None,
     }
 }
 
@@ -381,12 +371,12 @@ fn unclosed_import(source: &str, offset: usize) -> Option<Span> {
     if head[quote_at + 1..].contains('\n') {
         return None;
     }
-    // Only treat an unclosed string as an import path when it starts its line.
-    let line_start = head[..quote_at].rfind('\n').map_or(0, |i| i + 1);
-    if !head[line_start..quote_at]
-        .chars()
-        .all(|ch| ch == ' ' || ch == '\t')
-    {
+    let before = tokenize(&source[..quote_at]).ok()?;
+    let len = before
+        .iter()
+        .take_while(|tok| !matches!(tok.kind, TokenKind::Eof))
+        .count();
+    if walk_full(&before, len, None).state != Place::UsePath {
         return None;
     }
     Some(Span::new(quote_at + 1, offset))

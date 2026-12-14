@@ -1,14 +1,17 @@
-//! Lossless, idempotent Ply v2 spaced-style formatter (`textDocument/formatting`).
+//! Lossless, idempotent Ply v3 spaced-style formatter (`textDocument/formatting`).
 //!
-//! Enforces Ply v2 spacing conventions without discarding comments or intentional
+//! Enforces Ply v3 spacing conventions without discarding comments or intentional
 //! line breaks:
-//! - Non-empty `( ... )`, `[ ... ]`, `< ... >` have a single interior space on each side.
-//! - Empty delimiters stay compact: `()`, `[]`, `<>`.
-//! - Glued forms stay glued: `Mod:name`, `Mod:Type`, `Mod:Ctor>>`, `.Mod:var`,
-//!   `name>>`, `>>name`, `Ctor>>`, `a.`, `..s`, `.inc`, `.Maybe`.
+//! - Non-empty `( ... )`, `[ ... ]`, `< ... >`, `{ ... }` have a single interior space on each side.
+//! - Empty delimiters stay compact: `()`, `[]`, `<>`, `{}`.
+//! - Glued forms stay glued: `Mod/name`, `Mod/Type`, `Mod/Ctor>>`, `.Mod/var`,
+//!   `name>>`, `>>name`, `Ctor>>`, `a.`, `..s`, `.inc`, `.Maybe`, `{ ... } >>`.
 //! - Commas have no leading space (except after `->` in an empty match arm: `Just -> ,`)
 //!   and one trailing space when followed by another token on the same line.
-//! - Indentation follows open delimiter nesting (`(`, `[`, `<`).
+//! - Indentation follows open delimiter nesting (`(`, `[`, `<`, `{`) and multi-line
+//!   directive declarations (`.def`, `..def`, `.val`, `..val`, `.var`, `..var`, `.run`,
+//!   `.data`, `..data`, `.newtype`, `..newtype`, `..opaque`, `.alias`, `..alias`,
+//!   `.class`, `..class`, `.impl`, `.foreign`, `..foreign`, `.test`, `.example`, `.use`, `..use`).
 //! - Returns `None` if lexing fails or delimiters are unbalanced so broken code is never mangled.
 
 use plylang::lexer::tokenize;
@@ -43,7 +46,40 @@ enum Piece {
     },
 }
 
-/// Format `source` in Ply v2 spaced style. Returns `None` if the source has a
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirKind {
+    Body,
+    Decl,
+}
+
+fn classify_top_directive(name: &str) -> Option<DirKind> {
+    match name {
+        "def" | "val" | "var" | "run" | "test" | "example" => Some(DirKind::Body),
+        "use" | "data" | "newtype" | "alias" | "class" | "impl" | "foreign" | "language" => {
+            Some(DirKind::Decl)
+        }
+        _ => None,
+    }
+}
+
+fn classify_pub_directive(name: &str) -> Option<DirKind> {
+    match name {
+        "def" | "val" | "var" => Some(DirKind::Body),
+        "use" | "data" | "newtype" | "opaque" | "alias" | "class" | "foreign" => {
+            Some(DirKind::Decl)
+        }
+        _ => None,
+    }
+}
+
+fn next_token_in_line(line: &[Piece], idx: usize) -> Option<&TokenKind> {
+    line[idx + 1..].iter().find_map(|p| match p {
+        Piece::Token { kind, .. } => Some(kind),
+        Piece::Comment { .. } => None,
+    })
+}
+
+/// Format `source` in Ply v3 spaced style. Returns `None` if the source has a
 /// lexer error or unbalanced delimiters.
 pub fn format_document(source: &str, options: FormatOptions) -> Option<String> {
     if source.trim().is_empty() {
@@ -62,7 +98,8 @@ pub fn format_document(source: &str, options: FormatOptions) -> Option<String> {
     };
 
     let mut out = String::with_capacity(source.len() + 64);
-    let mut depth: usize = 0;
+    let mut delim_stack: Vec<char> = Vec::new();
+    let mut dir_stack: Vec<DirKind> = Vec::new();
     let mut blank_run: usize = 0;
     let mut wrote_any = false;
 
@@ -77,7 +114,8 @@ pub fn format_document(source: &str, options: FormatOptions) -> Option<String> {
             out.push('\n');
             blank_run = 0;
         }
-        let leading_close = count_leading_closers(line);
+        let depth = delim_stack.len() + dir_stack.len();
+        let leading_close = count_leading_closers(line, dir_stack.len());
         let line_depth = depth.saturating_sub(leading_close);
         for _ in 0..line_depth {
             out.push_str(&indent_unit);
@@ -96,15 +134,47 @@ pub fn format_document(source: &str, options: FormatOptions) -> Option<String> {
                     continue;
                 }
                 match kind {
-                    TokenKind::LParen
-                    | TokenKind::LBrack
-                    | TokenKind::LAngle
-                    | TokenKind::LBrace => depth += 1,
+                    TokenKind::LParen => delim_stack.push('('),
+                    TokenKind::LBrack => delim_stack.push('['),
+                    TokenKind::LAngle => delim_stack.push('<'),
+                    TokenKind::LBrace => delim_stack.push('{'),
                     TokenKind::RParen
                     | TokenKind::RBrack
                     | TokenKind::RAngle
                     | TokenKind::RBrace => {
-                        depth = depth.saturating_sub(1);
+                        delim_stack.pop();
+                    }
+                    TokenKind::Semi => {
+                        dir_stack.pop();
+                    }
+                    TokenKind::Tail(name) => {
+                        if delim_stack.is_empty() && dir_stack.is_empty() {
+                            if let Some(dir_kind) = classify_pub_directive(name) {
+                                dir_stack.push(dir_kind);
+                            }
+                        }
+                    }
+                    TokenKind::Sym(name) => {
+                        if delim_stack.is_empty() && dir_stack.is_empty() {
+                            if let Some(dir_kind) = classify_top_directive(name) {
+                                dir_stack.push(dir_kind);
+                            }
+                        } else if delim_stack.last() == Some(&'[')
+                            || (delim_stack.is_empty() && dir_stack.last() == Some(&DirKind::Body))
+                        {
+                            let next = next_token_in_line(line, idx);
+                            match name.as_str() {
+                                "def" if matches!(next, Some(TokenKind::Ident(_))) => {
+                                    dir_stack.push(DirKind::Body);
+                                }
+                                "data" | "newtype" | "alias"
+                                    if matches!(next, Some(TokenKind::Ident(n)) if is_upper(n)) =>
+                                {
+                                    dir_stack.push(DirKind::Decl);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -258,17 +328,31 @@ fn line_index_of(line_starts: &[usize], offset: usize) -> usize {
     }
 }
 
-fn count_leading_closers(line: &[Piece]) -> usize {
+fn count_leading_closers(line: &[Piece], mut open_dirs: usize) -> usize {
     let mut count = 0;
-    for piece in line {
-        match piece {
+    let mut idx = 0;
+    while idx < line.len() {
+        match &line[idx] {
+            Piece::Token {
+                kind: TokenKind::RAngle,
+                span,
+                ..
+            } if is_record_update_gt_in_line(line, idx, *span) => break,
             Piece::Token {
                 kind:
                     TokenKind::RParen | TokenKind::RBrack | TokenKind::RAngle | TokenKind::RBrace,
                 ..
             } => count += 1,
+            Piece::Token {
+                kind: TokenKind::Semi,
+                ..
+            } if open_dirs > 0 => {
+                count += 1;
+                open_dirs -= 1;
+            }
             _ => break,
         }
+        idx += 1;
     }
     count
 }
@@ -330,33 +414,29 @@ fn needs_space(line: &[Piece], prev_idx: usize, curr_idx: usize) -> bool {
             {
                 return false;
             }
-            // Glued module qualifier (`Mod:name`, `Mod:Type`, `Mod:Ctor>>`).
-            if matches!(ck, TokenKind::Colon)
+            // Glued module qualifier (`Alias/name`, `Alias/Type`, `Alias/Ctor>>`).
+            if matches!(ck, TokenKind::Slash)
                 && matches!(pk, TokenKind::Ident(name) if is_upper(name))
-                && pspan.end == cspan.start
             {
-                if let Some(Piece::Token {
-                    kind: TokenKind::Ident(_) | TokenKind::Field(_),
-                    span: nspan,
-                    ..
-                }) = line.get(curr_idx + 1)
-                {
-                    if cspan.end == nspan.start {
-                        return false;
-                    }
+                if matches!(
+                    line.get(curr_idx + 1),
+                    Some(Piece::Token {
+                        kind: TokenKind::Ident(_) | TokenKind::Field(_),
+                        ..
+                    })
+                ) {
+                    return false;
                 }
             }
-            if matches!(pk, TokenKind::Colon)
+            if matches!(pk, TokenKind::Slash)
                 && matches!(ck, TokenKind::Ident(_) | TokenKind::Field(_))
-                && pspan.end == cspan.start
             {
                 if let Some(Piece::Token {
                     kind: TokenKind::Ident(name),
-                    span: ppspan,
                     ..
                 }) = prev_idx.checked_sub(1).and_then(|idx| line.get(idx))
                 {
-                    if is_upper(name) && ppspan.end == pspan.start {
+                    if is_upper(name) {
                         return false;
                     }
                 }
@@ -376,41 +456,122 @@ mod tests {
     }
 
     #[test]
-    fn enforces_ply_v2_spaced_style() {
-        let input = "(Maybe,Just,Nothing)@\n\"Data/Maybe\" (Maybe,fromMaybe .unwrap)~\n.Maybe (a. Just a|Nothing);\n.fromJust ((Maybe a)--a) [\nJust->Just>>,\n_->\"err\" throw\n]::\n\"q\" <<\"a\" \"b\">> [ <\"a\" Just> justs ]?\n";
+    fn enforces_ply_v3_spaced_style() {
+        let input = "\
+.use \"Data/Maybe\" Maybe fromMaybe .unwrap ;
+..data Maybe a|Just a|Nothing;
+..def fromJust ((Maybe a)--a)
+Just->Just>>,
+_->\"err\" throw
+;
+.test \"q\" <<\"a\" \"b\">> <\"a\" Just> justs;
+";
         let got = fmt(input);
         let expected = "\
-( Maybe, Just, Nothing ) @
-\"Data/Maybe\" ( Maybe, fromMaybe .unwrap ) ~
-.Maybe ( a. Just a | Nothing ) ;
-.fromJust ( ( Maybe a ) -- a ) [
+.use \"Data/Maybe\" Maybe fromMaybe .unwrap ;
+..data Maybe a | Just a | Nothing ;
+..def fromJust ( ( Maybe a ) -- a )
   Just -> Just>>,
   _ -> \"err\" throw
-] ::
-\"q\" < < \"a\" \"b\" > > [ < \"a\" Just > justs ] ?
+;
+.test \"q\" < < \"a\" \"b\" > > < \"a\" Just > justs ;
 ";
         assert_eq!(got, expected);
         // Idempotent!
         assert_eq!(fmt(&got), got);
 
-        let rec = ".f ( User -- User ) [\n{\"Ada\" .name 42 .age} >>\n] ::\n";
+        let rec = ".def f ( User -- User )\n{\"Ada\" .name 42 .age} >>\n;\n";
         assert_eq!(
             fmt(rec),
-            ".f ( User -- User ) [\n  { \"Ada\" .name 42 .age } >>\n] ::\n"
+            ".def f ( User -- User )\n  { \"Ada\" .name 42 .age } >>\n;\n"
         );
     }
 
     #[test]
     fn preserves_empty_delimiters_qualifiers_fields_and_comments() {
-        let input = "'' Doc comment.\n.Gate () *\n.zero ( . -- Num ) [ ' inline\n  0\n] ::\n.f ( (Array Num) -- (Array Num) ) [ [] traverse <> M:fromMaybe M:Sum>> name>> >>age ] ::\n";
+        let input = "\
+'' Doc comment.
+.foreign Gate ;
+.def zero ( . -- Num ) ' inline
+0
+;
+.def f ( (Array Num) -- (Array Num) ) [] traverse <> M/fromMaybe M / Sum>> name>> >>age .M/counter = ;
+";
         let got = fmt(input);
         let expected = "\
 '' Doc comment.
-.Gate () *
-.zero ( . -- Num ) [ ' inline
+.foreign Gate ;
+.def zero ( . -- Num ) ' inline
   0
-] ::
-.f ( ( Array Num ) -- ( Array Num ) ) [ [] traverse <> M:fromMaybe M:Sum>> name>> >>age ] ::
+;
+.def f ( ( Array Num ) -- ( Array Num ) ) [] traverse <> M/fromMaybe M/Sum>> name>> >>age .M/counter = ;
+";
+        assert_eq!(got, expected);
+        assert_eq!(fmt(&got), got);
+    }
+
+    #[test]
+    fn indents_multiline_directives_and_nested_local_defs() {
+        let input = "\
+..data Box a
+.done ( ..s -- ..s a )
+.run Num
+;
+
+..opaque User
+.id Str
+.name Str
+;
+
+..class Eq a
+'' Equality.
+.eq ( a a -- Bool )
+;
+
+.impl Eq User
+.eq [
+drop drop true
+]
+;
+
+.def outer ( Int -- Int )
+.def helper ( Int -- Int ) dup ;
+.def multi ( Int -- Int )
+dup drop
+;
+dup drop
+;
+";
+        let got = fmt(input);
+        let expected = "\
+..data Box a
+  .done ( ..s -- ..s a )
+  .run Num
+;
+
+..opaque User
+  .id Str
+  .name Str
+;
+
+..class Eq a
+  '' Equality.
+  .eq ( a a -- Bool )
+;
+
+.impl Eq User
+  .eq [
+    drop drop true
+  ]
+;
+
+.def outer ( Int -- Int )
+  .def helper ( Int -- Int ) dup ;
+  .def multi ( Int -- Int )
+    dup drop
+  ;
+  dup drop
+;
 ";
         assert_eq!(got, expected);
         assert_eq!(fmt(&got), got);
@@ -418,31 +579,29 @@ mod tests {
 
     #[test]
     fn returns_none_on_unbalanced_delimiters() {
-        assert!(format_document(".bad ( Num -- Num ) [ 1 add", FormatOptions::default()).is_none());
+        assert!(format_document(".def bad ( Num -- Num ) [ 1 add ;", FormatOptions::default()).is_none());
     }
 
     #[test]
     fn formats_real_module_idempotently_and_stays_parseable() {
         let source = concat!(
             "' Module comment\n",
-            "(Maybe,Just,Nothing,fromJust)@\n",
-            "\n",
             "'' Optional value.\n",
-            ".Maybe (a. Just a|Nothing);\n",
+            "..data Maybe a|Just a|Nothing;\n",
             "\n",
-            ".fromJust ((Maybe a)--a) [\n",
+            "..def fromJust ((Maybe a)--a)\n",
             "  (Just _)->Just>>,\n",
             "  _->\"fromJust :: value is Nothing\" throw\n",
-            "]::\n",
+            ";\n",
             "\n",
-            ".keepFirst (Int Int--Int) [\n",
+            ".def keepFirst (Int Int--Int)\n",
             "  ' drop second\n",
             "  .b:\n",
             "  .a:\n",
             "  a\n",
-            "]::\n",
+            ";\n",
             "\n",
-            "\"fromJust\" <42> [42 Just fromJust]?\n",
+            ".test \"fromJust\" <42> 42 Just fromJust;\n",
         );
         let formatted = fmt(source);
         assert_eq!(fmt(&formatted), formatted, "formatter must be idempotent");
@@ -450,11 +609,10 @@ mod tests {
             plylang::parse(&formatted, plylang::ParseMode::Source).is_ok(),
             "formatted output must parse cleanly:\n{formatted}"
         );
-        assert!(formatted.contains("( Maybe, Just, Nothing, fromJust ) @"));
-        assert!(formatted.contains(".Maybe ( a. Just a | Nothing ) ;"));
+        assert!(formatted.contains("..data Maybe a | Just a | Nothing ;"));
         assert!(formatted.contains("  ( Just _ ) -> Just>>,"));
         assert!(formatted.contains("  ' drop second"));
         assert!(formatted.contains("  .b :"));
-        assert!(formatted.contains("\"fromJust\" < 42 > [ 42 Just fromJust ] ?"));
+        assert!(formatted.contains(".test \"fromJust\" < 42 > 42 Just fromJust ;"));
     }
 }

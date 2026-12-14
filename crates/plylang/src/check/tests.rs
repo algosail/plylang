@@ -24,199 +24,215 @@ fn err_code(body: &str, code: &str, message: &str) {
     assert_eq!(diag.message, message, "{body}");
 }
 
+const SERVICE_CHECKS: &str = "\
+.foreign isNum ( b. b -- Bool ) ;
+.foreign isInt ( b. b -- Bool ) ;
+.foreign isStr ( b. b -- Bool ) ;
+.foreign isBool ( b. b -- Bool ) ;
+.foreign isUnit ( b. b -- Bool ) ;
+.foreign isArray ( b. b -- Bool ) ;
+.foreign everyArray ( a. (Array a) (a -- Bool) -- Bool ) ;
+.impl Nullary Num .checkNullary isNum ;
+.impl Nullary Int .checkNullary isInt ;
+.impl Nullary Str .checkNullary isStr ;
+.impl Nullary Bool .checkNullary isBool ;
+.impl Nullary Unit .checkNullary isUnit ;
+.impl Unary Array .checkUnary isArray .checkUnary_1 everyArray ;
+";
+
 fn checks(body: &str) -> String {
-    format!("{}{body}", super::SERVICE_CHECKS)
+    format!("{SERVICE_CHECKS}{body}")
 }
 
 #[test]
 fn checks_the_maybe_example() {
-    let source = ".Maybe ( a. Nothing | Just a ) ;\n\n.fromMaybe ( a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> nip\n] ::\n\n.mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) ) [\n  Nothing _ -> drop2 Nothing,\n  Just _ -> [ Just>> ] dip call Just\n] ::\n";
+    let source = ".data Maybe a | Nothing | Just a ;\n\n.def fromMaybe ( a (Maybe a) -- a )\n  Nothing -> drop,\n  Just -> Just>> nip ;\n\n.def mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) )\n  Nothing _ -> drop2 Nothing,\n  Just _ -> [ Just>> ] dip call Just ;\n";
     check_source(source, ParseMode::Source).unwrap_or_else(|error| panic!("{error}\n{source}"));
 }
 
 #[test]
 fn named_fields_of_one_constructor() {
-    ok(".Pair ( a b. Pair .frs a .snd b ) ;\n\n.frs ( a b. (Pair a b) -- a ) [ frs>> ] ::\n");
-    ok(".Entry ( Entry .id Num .at Num ) ;\n\n.get ( Entry -- Num ) [ at>> ] ::\n");
-    ok(".Entry ( Entry .id Num .at Num ) ;\n\n.set ( Entry Num -- Entry ) [ >>at ] ::\n");
-    ok(".Entry ( Entry .id Num .at Num ) ;\n\n.shift ( Entry -- Entry ) [ dup at>> over id>> drop >>at ] ::\n");
-    ok(".Entry ( Entry .id Num .at Num ) ;\n\n.taken ( Entry Bool -- Num ) [ [ at>> ] [ id>> ] if ] ::\n");
+    ok(".data Pair a b .frs a .snd b ;\n\n.def frs ( a b. (Pair a b) -- a ) frs>> ;\n");
+    ok(".data Entry .id Num .at Num ;\n\n.def get ( Entry -- Num ) at>> ;\n");
+    ok(".data Entry .id Num .at Num ;\n\n.def set ( Entry Num -- Entry ) >>at ;\n");
+    ok(".data Entry .id Num .at Num ;\n\n.def shift ( Entry -- Entry ) dup at>> over id>> drop >>at ;\n");
+    ok(".data Entry .id Num .at Num ;\n\n.def taken ( Entry Bool -- Num ) [ at>> ] [ id>> ] if ;\n");
     err(
-        ".Shape ( Circle Num | Rect .w Num .h Num ) ;\n\n.width ( Shape -- Num ) [ w>> ] ::\n",
+        ".data Shape | Circle Num | Rect .w Num .h Num ;\n\n.def width ( Shape -- Num ) w>> ;\n",
         "field w is not the same on every constructor",
     );
     err(
-        ".Effect ( a. Effect ( -- a ) ) ;\n\n.act ( a. (Effect a) -- ( -- a ) ) [ act>> ] ::\n",
+        ".data Effect a | Effect ( -- a ) ;\n\n.def act ( a. (Effect a) -- ( -- a ) ) act>> ;\n",
         "Effect has no field act",
     );
     err(
-        ".Entry ( Entry .id Num .at Num ) ;\n\n.city ( Entry -- Str ) [ city>> ] ::\n",
+        ".data Entry .id Num .at Num ;\n\n.def city ( Entry -- Str ) city>> ;\n",
         "Entry has no field city",
     );
 }
 
 #[test]
 fn builtins_match_dip_and_if() {
-    ok(".double ( Int -- Int ) [ dup drop ] ::");
-    ok(".swapped ( a b. a b -- b a ) [ swap ] ::");
-    ok(".nipped ( a b. a b -- b ) [ nip ] ::");
-    ok(".overed ( a b. a b -- a b a ) [ over ] ::");
-    ok(".wrap ( a. a -- (-- a) ) [ quote ] ::");
-    ok(".held ( a. a -- a ) [ [ ] dip ] ::");
-    ok(".held2 ( a b. a b -- a b ) [ [ ] dip ] ::");
-    ok(".chosen ( a. a a Bool -- a ) [ [ nip ] [ nip ] if ] ::");
-    ok(".either ( a. a a Bool -- a ) [ [ drop ] [ nip ] if ] ::");
-    ok(".from_just ( a. a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> nip\n] ::\n\n.Maybe ( a. Nothing | Just a ) ;");
-    ok(".fact ( Int -- Int ) [ fact ] ::");
-    ok(".even ( Int -- Bool ) [ odd ] ::\n\n.odd ( Int -- Bool ) [ even ] ::");
-    ok(".flag ( -- Bool ) [ true ] ::");
-    ok(".label ( -- Str ) [ \"hi\" ] ::");
-    ok(".half ( (Num) (Num) -- Num ) [ drop ] ::");
-    ok(".unit_value ( -- Unit ) [ unit ] ::");
-    ok(".match_unit ( Unit -- Int ) [ unit -> drop 1n ] ::");
-    ok(".maybe_int ( (Maybe Int) -- Int ) [\n  Nothing -> drop 0n,\n  Just -> Just>>\n] ::\n\n.Maybe ( a. Nothing | Just a ) ;");
-    ok(".add ( (Int) (Int) -- Int ) **\n\n.use ( (Int) (Int) -- Int ) [ add ] ::");
-    ok(".ignore_quote ( a. a -- a ) [ [ drop ] drop ] ::");
-    ok(".run_dup ( a. a -- a a ) [ [ dup ] call ] ::");
-    ok(".run_drop ( a. a -- ) [ [ drop ] call ] ::");
+    ok(".def double ( Int -- Int ) dup drop ;");
+    ok(".def swapped ( a b. a b -- b a ) swap ;");
+    ok(".def nipped ( a b. a b -- b ) nip ;");
+    ok(".def overed ( a b. a b -- a b a ) over ;");
+    ok(".def wrap ( a. a -- (-- a) ) quote ;");
+    ok(".def held ( a. a -- a ) [ ] dip ;");
+    ok(".def held2 ( a b. a b -- a b ) [ ] dip ;");
+    ok(".def chosen ( a. a a Bool -- a ) [ nip ] [ nip ] if ;");
+    ok(".def either ( a. a a Bool -- a ) [ drop ] [ nip ] if ;");
+    ok(".def from_just ( a. a (Maybe a) -- a )\n  Nothing -> drop,\n  Just -> Just>> nip ;\n\n.data Maybe a | Nothing | Just a ;");
+    ok(".def fact ( Int -- Int ) fact ;");
+    ok(".def even ( Int -- Bool ) odd ;\n\n.def odd ( Int -- Bool ) even ;");
+    ok(".def flag ( -- Bool ) true ;");
+    ok(".def label ( -- Str ) \"hi\" ;");
+    ok(".def half ( (Num) (Num) -- Num ) drop ;");
+    ok(".def unit_value ( -- Unit ) unit ;");
+    ok(".def match_unit ( Unit -- Int ) unit -> drop 1n ;");
+    ok(".def maybe_int ( (Maybe Int) -- Int )\n  Nothing -> drop 0n,\n  Just -> Just>> ;\n\n.data Maybe a | Nothing | Just a ;");
+    ok(".foreign add ( (Int) (Int) -- Int ) ;\n\n.def use ( (Int) (Int) -- Int ) add ;");
+    ok(".def ignore_quote ( a. a -- a ) [ drop ] drop ;");
+    ok(".def run_dup ( a. a -- a a ) [ dup ] call ;");
+    ok(".def run_drop ( a. a -- ) [ drop ] call ;");
 }
 
 #[test]
 fn stack_words_follow_factor() {
-    ok(".r ( a b c. a b c -- b c a ) [ rot ] ::");
-    ok(".r ( a b c. a b c -- c a b ) [ unrot ] ::");
-    ok(".r ( a b. a b -- a a b ) [ dupd ] ::");
-    ok(".r ( a b c. a b c -- b a c ) [ swapd ] ::");
-    ok(".r ( a b c. a b c -- a b c a ) [ pick ] ::");
-    ok(".r ( a b. a b -- b a b ) [ tuck ] ::");
-    ok(".r ( a b. a b -- a b a b ) [ dup2 ] ::");
-    ok(".r ( a b. a b -- ) [ drop2 ] ::");
-    ok(".r ( a b c. a b c -- c ) [ nip2 ] ::");
-    ok(".r ( a b c d. a b c d -- c d a b ) [ swap2 ] ::");
-    ok(".r ( a b c d. a b c d -- a b c d a b ) [ over2 ] ::");
-    ok(".r ( a b. a b -- a b ) [ [ ] dip2 ] ::");
-    ok(".r ( a b c. a b c -- a b c ) [ [ ] dip3 ] ::");
-    ok(".r ( a. a (a -- b) -- b a ) [ keep ] ::");
-    ok(".r ( a b. a b (a b -- c) -- c a b ) [ keep2 ] ::");
-    ok(".r ( a. a (a -- b) (a -- c) -- b c ) [ bi ] ::");
-    ok(".r ( a. a (a -- b) (a -- c) (a -- d) -- b c d ) [ tri ] ::");
-    ok(".r ( a b. a b (a -- c) (b -- d) -- c d ) [ bis ] ::");
-    ok(".r ( a. a a (a -- b) -- b b ) [ bia ] ::");
-    ok(".r ( a. a (a -- b) -- ( -- b) ) [ cons ] ::");
-    ok(".test ( a (a -- Bool) -- a (a -- Bool) Bool ) [ dup2 call ] ::");
-    ok(".testLiteral ( a -- a (a -- Bool) Bool ) [ [ drop true ] dup2 call ] ::");
+    ok(".def r ( a b c. a b c -- b c a ) rot ;");
+    ok(".def r ( a b c. a b c -- c a b ) unrot ;");
+    ok(".def r ( a b. a b -- a a b ) dupd ;");
+    ok(".def r ( a b c. a b c -- b a c ) swapd ;");
+    ok(".def r ( a b c. a b c -- a b c a ) pick ;");
+    ok(".def r ( a b. a b -- b a b ) tuck ;");
+    ok(".def r ( a b. a b -- a b a b ) dup2 ;");
+    ok(".def r ( a b. a b -- ) drop2 ;");
+    ok(".def r ( a b c. a b c -- c ) nip2 ;");
+    ok(".def r ( a b c d. a b c d -- c d a b ) swap2 ;");
+    ok(".def r ( a b c d. a b c d -- a b c d a b ) over2 ;");
+    ok(".def r ( a b. a b -- a b ) [ ] dip2 ;");
+    ok(".def r ( a b c. a b c -- a b c ) [ ] dip3 ;");
+    ok(".def r ( a. a (a -- b) -- b a ) keep ;");
+    ok(".def r ( a b. a b (a b -- c) -- c a b ) keep2 ;");
+    ok(".def r ( a. a (a -- b) (a -- c) -- b c ) bi ;");
+    ok(".def r ( a. a (a -- b) (a -- c) (a -- d) -- b c d ) tri ;");
+    ok(".def r ( a b. a b (a -- c) (b -- d) -- c d ) bis ;");
+    ok(".def r ( a. a a (a -- b) -- b b ) bia ;");
+    ok(".def r ( a. a (a -- b) -- ( -- b) ) cons ;");
+    ok(".def test ( a (a -- Bool) -- a (a -- Bool) Bool ) dup2 call ;");
+    ok(".def testLiteral ( a -- a (a -- Bool) Bool ) [ drop true ] dup2 call ;");
 
-    ok(".testCons ( a (a -- Bool) -- Bool ) [ cons call ] ::");
-    ok(".testConsCopy ( a (a -- Bool) -- ( -- Bool ) Bool ) [ cons dup call ] ::");
-    ok(".testConsTwice ( a (a -- Bool) -- Bool Bool ) [ cons dup call swap call ] ::");
+    ok(".def testCons ( a (a -- Bool) -- Bool ) cons call ;");
+    ok(".def testConsCopy ( a (a -- Bool) -- ( -- Bool ) Bool ) cons dup call ;");
+    ok(".def testConsTwice ( a (a -- Bool) -- Bool Bool ) cons dup call swap call ;");
 
-    ok(".r ( a b. b (a b -- c) -- (a -- c) ) [ cons ] ::");
-    ok(".r ( a. a -- ( -- a) ) [ [ ] cons ] ::");
-    ok(".r ( a. a -- ( -- a Num) ) [ [ 1 ] cons ] ::");
+    ok(".def r ( a b. b (a b -- c) -- (a -- c) ) cons ;");
+    ok(".def r ( a. a -- ( -- a) ) [ ] cons ;");
+    ok(".def r ( a. a -- ( -- a Num) ) [ 1 ] cons ;");
     err(
-        ".bad ( a. (a -- b) -- ( -- b) ) [ cons ] ::",
+        ".def bad ( a. (a -- b) -- ( -- b) ) cons ;",
         "stack underflow",
     );
     ok(
-        ".nmul ( Num Num -- Num ) **\n.nadd ( Num Num -- Num ) **\n\n.both ( Num -- Num Num ) [ [ 2 nmul ] [ 3 nadd ] bi ] ::",
+        ".foreign nmul ( Num Num -- Num ) ;\n.foreign nadd ( Num Num -- Num ) ;\n\n.def both ( Num -- Num Num ) [ 2 nmul ] [ 3 nadd ] bi ;",
     );
-    err(".bad ( a. a -- a ) [ rot ] ::", "stack underflow");
+    err(".def bad ( a. a -- a ) rot ;", "stack underflow");
     err(
-        ".bad ( Num -- Num ) [ [ dup ] [ drop ] bi ] ::",
+        ".def bad ( Num -- Num ) [ dup ] [ drop ] bi ;",
         "occurs check failed",
     );
 }
 
 #[test]
 fn a_second_check_repeats_the_first() {
-    let bad = ".bad ( Str -- Int ) [ dup drop ] ::";
+    let bad = ".def bad ( Str -- Int ) dup drop ;";
     err(bad, "type mismatch: expected Int, found Str");
     err(bad, "type mismatch: expected Int, found Str");
-    ok(".double ( Int -- Int ) [ dup drop ] ::");
-    ok(".double ( Int -- Int ) [ dup drop ] ::");
+    ok(".def double ( Int -- Int ) dup drop ;");
+    ok(".def double ( Int -- Int ) dup drop ;");
 }
 
 #[test]
 fn rejects_the_spec_errors() {
-    err(".bad ( ..s -- ..s ) [ drop ] ::", "stack underflow");
-    err(".bad ( ..s -- ..s ) [ [ dup ] call ] ::", "stack underflow");
+    err(".def bad ( ..s -- ..s ) drop ;", "stack underflow");
+    err(".def bad ( ..s -- ..s ) [ dup ] call ;", "stack underflow");
     err(
-        ".bad ( Str -- Int ) [ dup drop ] ::",
+        ".def bad ( Str -- Int ) dup drop ;",
         "type mismatch: expected Int, found Str",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( a. a (Maybe a) -- a ) [ Nothing -> drop ] ::",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( a. a (Maybe a) -- a ) Nothing -> drop ;",
         "non-exhaustive match: Just",
     );
     err(
-        ".bad ( ..s -- ..s ) [ [ [ dup ] call ] drop ] ::",
+        ".def bad ( ..s -- ..s ) [ [ dup ] call ] drop ;",
         "quotation arity is not known",
     );
-    ok(".run ( a b. a (a -- b) -- b ) [ [ call ] call ] ::");
+    ok(".def run ( a b. a (a -- b) -- b ) [ call ] call ;");
     err(
-        ".Person ( Person .name Str .name Int ) ;\n",
+        ".data Person .name Str .name Int ;\n",
         "duplicate field name",
     );
     err(
-        ".bad ( Int -- Int ) [ name>> ] ::",
+        ".def bad ( Int -- Int ) name>> ;",
         "type mismatch: expected a data type, found Int",
     );
-    err(".bad ( Int -- Int ) [ nope ] ::", "undefined word nope");
+    err(".def bad ( Int -- Int ) nope ;", "undefined word nope");
     err(
-        ".dup ( Int -- Int ) [ dup drop ] ::",
+        ".def dup ( Int -- Int ) dup drop ;",
         "cannot redefine builtin dup",
     );
-    err(".Int ( Int ) ;", "cannot redefine builtin Int");
+    err(".data Int | Int ;", "cannot redefine builtin Int");
     err(
-        ".bad ( Int -- Num ) [ dup drop ] ::",
+        ".def bad ( Int -- Num ) dup drop ;",
         "type mismatch: expected Num, found Int",
     );
     err(
-        ".bad ( Num -- Int ) [ dup drop ] ::",
+        ".def bad ( Num -- Int ) dup drop ;",
         "type mismatch: expected Int, found Num",
     );
     err(
-        ".bad ( Int -- Int ! {} ) [ dup drop ] ::",
+        ".def bad ( Int -- Int ! {} ) dup drop ;",
         "unexpected character",
     );
     err(
-        ".bad ( a b. a -- b ) [ dup drop ] ::",
+        ".def bad ( a b. a -- b ) dup drop ;",
         "type mismatch: expected b, found a",
     );
     err(
-        ".bad ( (Int Int) -- Int ) [ drop ] ::",
+        ".def bad ( (Int Int) -- Int ) drop ;",
         "type constructor Int expects 0 arguments",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( Maybe -- Maybe ) [ drop ] ::",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( Maybe -- Maybe ) drop ;",
         "type constructor Maybe expects 1 argument",
     );
     err(
-        ".bad ( a b f. (a -- b) (f a) -- (f b) ) [ drop ] ::",
+        ".def bad ( a b f. (a -- b) (f a) -- (f b) ) drop ;",
         "type mismatch: expected (f b), found (.._ a -- .._ b)",
     );
-    err(".bad ( Foo -- Foo ) [ drop ] ::", "undefined type Foo");
-    ok(".id ( a -- a ) [ dup drop ] ::");
-    err(".Box ( Mk a ) ;", "type variable a is not quantified");
-    err(".bad ( a. a -- a a ) [ [ dup ] dip ] ::", "stack underflow");
+    err(".def bad ( Foo -- Foo ) drop ;", "undefined type Foo");
+    ok(".def id ( a -- a ) dup drop ;");
+    err(".data Box | Mk a ;", "type variable a is not quantified");
+    err(".def bad ( a. a -- a a ) [ dup ] dip ;", "stack underflow");
     err(
-        ".bad ( Int -- Int ) [ Nothing -> ] ::",
+        ".def bad ( Int -- Int ) Nothing -> ;",
         "type mismatch: expected a data type, found Int",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.Either ( a b. Left a | Right b ) ;\n\n.bad ( a. (Maybe a) -- a ) [\n  Left -> ,\n  Nothing -> ,\n  Just -> Just>>\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n\n.data Either a b | Left a | Right b ;\n\n.def bad ( a. (Maybe a) -- a )\n  Left -> ,\n  Nothing -> ,\n  Just -> Just>> ;",
         "constructor Left is not a constructor of Maybe",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( a. (Maybe a) -- a ) [\n  Nothing -> ,\n  Nothing -> ,\n  Just -> Just>>\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( a. (Maybe a) -- a )\n  Nothing -> ,\n  Nothing -> ,\n  Just -> Just>> ;",
         "redundant pattern",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( a. (Maybe a) -- a ) [\n  (Nothing _) -> ,\n  Just -> Just>>\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( a. (Maybe a) -- a )\n  (Nothing _) -> ,\n  Just -> Just>> ;",
         "pattern Nothing expects 0 fields",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( a. (Maybe a) -- a ) [\n  Nothing -> ,\n  (Just _ _) -> Just>>\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( a. (Maybe a) -- a )\n  Nothing -> ,\n  (Just _ _) -> Just>> ;",
         "pattern Just expects 1 field",
     );
 }
@@ -224,125 +240,110 @@ fn rejects_the_spec_errors() {
 #[test]
 fn a_constructor_check_keeps_the_value() {
     ok("\
-.Response ( Sent .status Num .headers Str .body Str | Redirect .status Num .headers Str .location Str | Failure .status Num .headers Str .message Str ) ;
-.Option ( a. None | Some a ) ;
-.Entry ( Entry .id Num .at Num ) ;
-.Effect ( a. Effect ( -- a ) ) ;
-.Cancel ( Cancel (Effect Unit) ) ==
-.Side ( Left Str | Right Str ) ;
+.data Response | Sent .status Num .headers Str .body Str | Redirect .status Num .headers Str .location Str | Failure .status Num .headers Str .message Str ;
+.data Option a | None | Some a ;
+.data Entry .id Num .at Num ;
+.data Effect a | Effect ( -- a ) ;
+.newtype Cancel = (Effect Unit) ;
+.data Side | Left Str | Right Str ;
 
-.emptied ( Response -- Response ) [
+.def emptied ( Response -- Response )
   Sent -> \"\" >>body,
   Redirect -> ,
-  Failure ->
-] ::
+  Failure -> ;
 
-.bodyOf ( Response -- Str ) [
+.def bodyOf ( Response -- Str )
   Sent -> body>>,
   Redirect -> location>>,
-  Failure -> message>>
-] ::
+  Failure -> message>> ;
 
-.headersOf ( Response -- Str ) [
-  headers>>
-] ::
+.def headersOf ( Response -- Str )
+  headers>> ;
 
-.setStatus ( Response Num -- Response ) [
-  >>status
-] ::
+.def setStatus ( Response Num -- Response )
+  >>status ;
 
-.atOf ( (Option Entry) -- (Option Num) ) [
+.def atOf ( (Option Entry) -- (Option Num) )
   None -> drop None,
-  Some -> Some>> at>> Some
-] ::
+  Some -> Some>> at>> Some ;
 
-.stop ( Cancel -- (Effect Unit) ) [
-  Cancel -> Cancel>>
-] ::
+.def stop ( Cancel -- (Effect Unit) )
+  Cancel -> Cancel>> ;
 
-.again ( Response -- Response ) [
+.def again ( Response -- Response )
   Sent -> Sent>> Sent,
   Redirect -> Redirect>> Redirect,
-  Failure -> Failure>> Failure
-] ::
+  Failure -> Failure>> Failure ;
 
-.named ( Response -- Str ) [
+.def named ( Response -- Str )
   Sent -> headers>>,
   Redirect -> location>>,
-  Failure -> message>>
-] ::
+  Failure -> message>> ;
 
-.one ( a. a (Option a) -- a ) [
+.def one ( a. a (Option a) -- a )
   _ Some -> Some>> nip,
-  _ None -> drop
-] ::
+  _ None -> drop ;
 
-.nested ( (Option Side) -- Str ) [
+.def nested ( (Option Side) -- Str )
   (Some (Right _)) -> Some>> Right>>,
   (Some (Left _)) -> Some>> Left>>,
-  None -> drop \"\"
-] ::
+  None -> drop \"\" ;
 
-.kept ( Str Response -- Response ) [
-  _ _ -> nip
-] ::
+.def kept ( Str Response -- Response )
+  _ _ -> nip ;
 
-.copied ( Response -- Str Str ) [
+.def copied ( Response -- Str Str )
   Sent -> dup body>> swap body>>,
   Redirect -> location>> dup,
-  Failure -> message>> dup
-] ::
+  Failure -> message>> dup ;
 ");
     ok("\
-.Person ( Person .name Str .age Num ) ;
+.data Person .name Str .age Num ;
 
-.swapped ( Person -- Num Str ) [
-  Person -> Person>> swap
-] ::
+.def swapped ( Person -- Num Str )
+  Person -> Person>> swap ;
 ");
     ok("\
-.Age ( Age Num ) ==
+.newtype Age = Num ;
 
-.kept ( Age -- Age ) [
-  Age ->
-] ::
+.def kept ( Age -- Age )
+  Age -> ;
 
-.years ( Age -- Num ) [
-  Age -> Age>>
-] ::
+.def years ( Age -- Num )
+  Age -> Age>> ;
 ");
     err(
-        ".Page ( Page .id Num .paths Str ) ;\n\n.bad ( Page -- Num ) [ (Page a) -> a ] ::\n",
+        ".data Page .id Num .paths Str ;\n\n.def bad ( Page -- Num ) (Page a) -> a ;\n",
         "expected pattern",
     );
     err(
-        ".Page ( Page .id Num .paths Str ) ;\n\n.bad ( Page -- Page ) [ (Page) -> ] ::\n",
+        ".data Page .id Num .paths Str ;\n\n.def bad ( Page -- Page ) (Page) -> ;\n",
         "pattern Page needs a field name or ..",
     );
     err(
-        ".Option ( a. None | Some a ) ;\n\n.bad ( a. (Option a) -- a ) [ (None _) -> None>> ] ::\n",
+        ".data Option a | None | Some a ;\n\n.def bad ( a. (Option a) -- a ) (None _) -> None>> ;\n",
         "pattern None expects 0 fields",
     );
     err(
-        &checks(".Option ( a. None | Some a ) ;\n\n.bad ( a. (Option a) -- a ) [ (Some (Array Num)) -> ] ::\n"),
+        &checks(".data Option a | None | Some a ;\n\n.def bad ( a. (Option a) -- a ) (Some (Array Num)) -> ;\n"),
         "non-exhaustive match: None, Some",
     );
     err(
         &checks(
-            ".Option ( a. None | Some a ) ;\n\n.bad ( a. (Option a) -- a ) [ (Some Array) -> ] ::\n",
+            ".data Option a | None | Some a ;\n\n.def bad ( a. (Option a) -- a ) (Some Array) -> ;\n",
         ),
         "non-exhaustive match: None, Some",
     );
     err(
-        ".Response ( Sent .status Num .body Str | Failure .code Num .message Str ) ;\n\n.bad ( Response -- Str ) [ [ body>> ] call ] ::\n",
+        ".data Response | Sent .status Num .body Str | Failure .code Num .message Str ;\n\n.def bad ( Response -- Str ) [ body>> ] call ;\n",
         "field body is not the same on every constructor",
     );
     err(
-        ".Response ( Sent .status Num .body Str | Failure .code Num .message Str ) ;\n\n.bad ( Response -- Str ) [\n  Sent -> [ body>> ] call,\n  Failure -> drop \"\"\n] ::\n",
+        ".data Response | Sent .status Num .body Str | Failure .code Num .message Str ;\n\n.def bad ( Response -- Str )\n  Sent -> [ body>> ] call,\n  Failure -> drop \"\" ;\n",
         "field body is not the same on every constructor",
     );
     err(
-        ".Response ( Sent .status Num .body Str | Failure .code Num .body Num ) ;\n\n.bad ( Response -- Str ) [ body>> ] ::\n",
+        ".data Response | Sent .status Num .body Str | Failure .code Num .body Num ;\n\n.def bad ( Response -- Str ) body>> ;\n",
         "field body is not the same on every constructor",
     );
 }
@@ -351,108 +352,97 @@ fn a_constructor_check_keeps_the_value() {
 fn a_type_test_names_the_array() {
     ok(&checks(
         "\
-.Option ( a. None | Some a ) ;
+.data Option a | None | Some a ;
 
-.normalizedItems ( (Option a) -- (Array Num) ) [
+.def normalizedItems ( (Option a) -- (Array Num) )
   (Some (Array Num)) -> Some>>,
   (Some (Array Str)) -> drop < 0 >,
-  _ -> drop < >
-] ::
+  _ -> drop < > ;
 
-.strings ( (Option a) -- (Array Str) ) [
+.def strings ( (Option a) -- (Array Str) )
   (Some (Array Str)) -> Some>>,
-  _ -> drop < >
-] ::
+  _ -> drop < > ;
 
-.amount ( (Option a) -- Num ) [
+.def amount ( (Option a) -- Num )
   (Some (Num)) -> Some>>,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 
-.code ( (Option a) -- Int ) [
+.def code ( (Option a) -- Int )
   (Some (Int)) -> Some>>,
-  _ -> drop 0n
-] ::
+  _ -> drop 0n ;
 
-.anyArray ( (Option a) -- Bool ) [
+.def anyArray ( (Option a) -- Bool )
   (Some (Array _)) -> drop true,
-  _ -> drop false
-] ::
+  _ -> drop false ;
 
-.take ( (Option (Array Num)) -- (Array Num) ) [
+.def take ( (Option (Array Num)) -- (Array Num) )
   (Some (Array Num)) -> Some>>,
-  None -> drop < >
-] ::
+  None -> drop < > ;
 
-.both ( (Option a) -- (Array Num) ) [
+.def both ( (Option a) -- (Array Num) )
   (Some (Array Num)) -> Some>>,
   (Some (Array _)) -> drop < >,
-  _ -> drop < >
-] ::
+  _ -> drop < > ;
 ",
     ));
     ok(&checks(
         "\
-.Option ( a. None | Some a ) ;
-.Pair ( a b. Pair .frs a .snd b ) ;
-.Time ( Num ) -
+.data Option a | None | Some a ;
+.data Pair a b .frs a .snd b ;
+.alias Time = Num ;
 
-.saved ( (Option (Pair Num Str)) -- (Option (Pair Num Str)) ) [
+.def saved ( (Option (Pair Num Str)) -- (Option (Pair Num Str)) )
   (Some (Pair Num Str)) -> ,
-  None -> drop None
-] ::
+  None -> drop None ;
 
-.time ( (Option a) -- Num ) [
+.def time ( (Option a) -- Num )
   (Some (Time)) -> Some>>,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 ",
     ));
     ok(&checks(
         "\
-.Option ( a. None | Some a ) ;
-.Person ( Person .who (Option Str) .age Num ) ;
+.data Option a | None | Some a ;
+.data Person .who (Option Str) .age Num ;
 
-.years ( Person -- Num ) [
+.def years ( Person -- Num )
   (Person (Some _) (Num)) -> age>>,
-  (Person None _) -> drop 0
-] ::
+  (Person None _) -> drop 0 ;
 
-.nested ( Person -- Str ) [
+.def nested ( Person -- Str )
   (Person (Some _) _) -> Person>> drop Some>>,
-  (Person None _) -> drop \"\"
-] ::
+  (Person None _) -> drop \"\" ;
 ",
     ));
     err(
-        &checks(".Option ( a. None | Some a ) ;\n\n.bad ( (Option a) -- (Array Num) ) [ (Some (Array Num)) -> Some>> ] ::\n"),
+        &checks(".data Option a | None | Some a ;\n\n.def bad ( (Option a) -- (Array Num) ) (Some (Array Num)) -> Some>> ;\n"),
         "non-exhaustive match: None, Some",
     );
     err(
-        &checks(".Option ( a. None | Some a ) ;\n\n.bad ( (Option (Array Str)) -- (Array Num) ) [\n  (Some (Array Num)) -> Some>>,\n  None -> drop < >\n] ::\n"),
+        &checks(".data Option a | None | Some a ;\n\n.def bad ( (Option (Array Str)) -- (Array Num) )\n  (Some (Array Num)) -> Some>>,\n  None -> drop < > ;\n"),
         "type mismatch: expected Str, found Num",
     );
     err(
-        ".Option ( a. None | Some a ) ;\n\n.bad ( (Option a) -- (Option Num) ) [\n  (Some (Option Num)) -> Some>>,\n  _ -> drop None\n] ::\n",
+        ".data Option a | None | Some a ;\n\n.def bad ( (Option a) -- (Option Num) )\n  (Some (Option Num)) -> Some>>,\n  _ -> drop None ;\n",
         "type mismatch: expected a data type, found a",
     );
     err(
-        ".StrMap ( a. ) *\n.Option ( a. None | Some a ) ;\n\n.bad ( (Option a) -- Num ) [\n  (Some (StrMap Num)) -> drop 0,\n  _ -> drop 0\n] ::\n",
+        ".foreign StrMap a ;\n.data Option a | None | Some a ;\n\n.def bad ( (Option a) -- Num )\n  (Some (StrMap Num)) -> drop 0,\n  _ -> drop 0 ;\n",
         "no instance for Unary StrMap",
     );
     ok(&checks(
-        ".Option ( a. None | Some a ) ;\n\n.seen ( (Option a) -- Num ) [\n  (Some (Unit)) -> drop 0,\n  _ -> drop 1\n] ::\n",
+        ".data Option a | None | Some a ;\n\n.def seen ( (Option a) -- Num )\n  (Some (Unit)) -> drop 0,\n  _ -> drop 1 ;\n",
     ));
     err(
-        ".Option ( a. None | Some a ) ;\n\n.bad ( (Option a) -- Num ) [\n  (Some (Array)) -> drop 0,\n  _ -> drop 0\n] ::\n",
+        ".data Option a | None | Some a ;\n\n.def bad ( (Option a) -- Num )\n  (Some (Array)) -> drop 0,\n  _ -> drop 0 ;\n",
         "type mismatch: expected a data type, found a",
     );
     err(
-        ".Option ( a. None | Some a ) ;\n.Side ( Left Str | Right Str ) ;\n\n.bad ( (Option Side) -- Str ) [\n  (Some (Right _) _) -> Some>> Right>>\n] ::\n",
+        ".data Option a | None | Some a ;\n.data Side | Left Str | Right Str ;\n\n.def bad ( (Option Side) -- Str )\n  (Some (Right _) _) -> Some>> Right>> ;\n",
         "pattern Some expects 1 field",
     );
     err(
-        &checks(".Option ( a. None | Some a ) ;\n\n.bad ( (Option (Array Num)) -- (Array Num) ) [\n  (Some (Array Num)) -> Some>>,\n  (Some (Array Num)) -> Some>>,\n  None -> drop < >\n] ::\n"),
+        &checks(".data Option a | None | Some a ;\n\n.def bad ( (Option (Array Num)) -- (Array Num) )\n  (Some (Array Num)) -> Some>>,\n  (Some (Array Num)) -> Some>>,\n  None -> drop < > ;\n"),
         "redundant pattern",
     );
 }
@@ -461,69 +451,62 @@ fn a_type_test_names_the_array() {
 fn a_type_test_spills_the_value() {
     ok(&checks(
         "\
-.Option ( a. None | Some a ) ;
-.Pair ( a b. Pair .frs a .snd b ) ;
-.Age ( Age Num ) ==
+.data Option a | None | Some a ;
+.data Pair a b .frs a .snd b ;
+.newtype Age = Num ;
 
-.amount ( (Option a) -- Num ) [
+.def amount ( (Option a) -- Num )
   (Some (Num)) -> Some>>,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 
-.items ( (Option a) -- (Array Num) ) [
+.def items ( (Option a) -- (Array Num) )
   (Some (Array Num)) -> Some>>,
-  _ -> drop < >
-] ::
+  _ -> drop < > ;
 
-.halves ( a b. (Pair a b) -- Num Str ) [
+.def halves ( a b. (Pair a b) -- Num Str )
   (Pair (Num) (Str)) -> Pair>>,
-  _ -> drop 0 \"\"
-] ::
+  _ -> drop 0 \"\" ;
 
-.take ( (Option Num) -- Num ) [
+.def take ( (Option Num) -- Num )
   (Some (Num)) -> Some>>,
-  None -> drop 0
-] ::
+  None -> drop 0 ;
 
-.years ( Age -- Num ) [
-  (Age (Num)) -> Age>>
-] ::
+.def years ( Age -- Num )
+  (Age (Num)) -> Age>> ;
 
-.checked ( (Option a) -- Num ) [
+.def checked ( (Option a) -- Num )
   (Some (Num)) -> drop 1,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 
-.plain ( a. a (Option a) -- a ) [
+.def plain ( a. a (Option a) -- a )
   _ Some -> Some>> nip,
-  _ None -> drop
-] ::
+  _ None -> drop ;
 ",
     ));
     err(
         &checks(
-            ".Option ( a. None | Some a ) ;\n\n.bad ( (Option a) -- Num ) [ (Some (Num)) -> Some>> ] ::\n",
+            ".data Option a | None | Some a ;\n\n.def bad ( (Option a) -- Num ) (Some (Num)) -> Some>> ;\n",
         ),
         "non-exhaustive match: None, Some",
     );
     err(
-        ".Pair ( a b. Pair .frs a .snd b ) ;\n\n.bad ( a b. (Pair a b) -- Num ) [ (Pair (Num) ..) -> drop 0 ] ::\n",
+        ".data Pair a b .frs a .snd b ;\n\n.def bad ( a b. (Pair a b) -- Num ) (Pair (Num) ..) -> drop 0 ;\n",
         "expected pattern",
     );
     err(
-        ".Option ( a. None | Some a ) ;\n.Side ( Left Str | Right Str ) ;\n\n.bad ( (Option Side) -- Str ) [ (Some (Right _) ..) -> Some>> Right>> ] ::\n",
+        ".data Option a | None | Some a ;\n.data Side | Left Str | Right Str ;\n\n.def bad ( (Option Side) -- Str ) (Some (Right _) ..) -> Some>> Right>> ;\n",
         "expected pattern",
     );
     err(
-        ".Pair ( a b. Pair .frs a .snd b ) ;\n\n.bad ( a b. (Pair a b) -- a ) [ (Pair x ..) -> x ] ::\n",
+        ".data Pair a b .frs a .snd b ;\n\n.def bad ( a b. (Pair a b) -- a ) (Pair x ..) -> x ;\n",
         "expected pattern",
     );
     err(
-        ".Option ( a. None | Some a ) ;\n\n.bad ( (Option a) -- Num ) [\n  (Some (Num) n ..) -> n,\n  _ -> drop 0\n] ::\n",
+        ".data Option a | None | Some a ;\n\n.def bad ( (Option a) -- Num )\n  (Some (Num) n ..) -> n,\n  _ -> drop 0 ;\n",
         "expected pattern",
     );
     err(
-        ".Option ( a. None | Some a ) ;\n\n.bad ( (Option a) -- Num ) [\n  (Some (Num) .. ..) -> ,\n  _ -> drop 0\n] ::\n",
+        ".data Option a | None | Some a ;\n\n.def bad ( (Option a) -- Num )\n  (Some (Num) .. ..) -> ,\n  _ -> drop 0 ;\n",
         "expected pattern",
     );
 }
@@ -532,294 +515,272 @@ fn a_type_test_spills_the_value() {
 fn a_shape_specializes_only_its_arm() {
     ok(&checks(
         "\
-.held ( a. a -- a ) [
+.def held ( a. a -- a )
   Num -> ,
-  _ ->
-] ::
+  _ -> ;
 
-.fromNum ( -- Num ) [
-  1 held
-] ::
+.def fromNum ( -- Num )
+  1 held ;
 
-.fromStr ( -- Str ) [
-  \"hi\" held
-] ::
+.def fromStr ( -- Str )
+  \"hi\" held ;
 
-.nadd ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
 
-.sum ( a. a a -- a ) [
+.def sum ( a. a a -- a )
   _ Num -> nadd,
-  _ _ -> drop
-] ::
+  _ _ -> drop ;
 
-.two ( -- Num ) [
-  1 2 sum
-] ::
+.def two ( -- Num )
+  1 2 sum ;
 
-.text ( -- Str ) [
-  \"a\" \"b\" sum
-] ::
+.def text ( -- Str )
+  \"a\" \"b\" sum ;
 ",
     ));
     ok(&checks(
         "\
-.Option ( a. None | Some a ) ;
+.data Option a | None | Some a ;
 
-.chosen ( a. a (Option a) -- a ) [
+.def chosen ( a. a (Option a) -- a )
   _ (Some (Num)) -> Some>> nip,
   _ Some -> Some>> nip,
-  _ None -> drop
-] ::
+  _ None -> drop ;
 
-.fromNum ( -- Num ) [
-  0 1 Some chosen
-] ::
+.def fromNum ( -- Num )
+  0 1 Some chosen ;
 
-.fromStr ( -- Str ) [
-  \"z\" \"hi\" Some chosen
-] ::
+.def fromStr ( -- Str )
+  \"z\" \"hi\" Some chosen ;
 ",
     ));
     err(
-        &checks(".Option ( a. None | Some a ) ;\n\n.bad ( a. a (Option a) -- a ) [\n  _ (Some (Num)) -> Some>> nip,\n  _ Some -> Some>> nip,\n  _ None -> drop drop 0\n] ::\n"),
+        &checks(".data Option a | None | Some a ;\n\n.def bad ( a. a (Option a) -- a )\n  _ (Some (Num)) -> Some>> nip,\n  _ Some -> Some>> nip,\n  _ None -> drop drop 0 ;\n"),
         "type mismatch: expected a, found Num",
     );
     ok(&checks(
         "\
-.Foldable ( f. .fold ( (f a) b (b a -- b) -- b ) ) &
+.class Foldable f .fold ( (f a) b (b a -- b) -- b ) ;
 
-.foldArray ( (Array a) b (b a -- b) -- b ) **
-.size_array ( (Array a) -- Num ) **
+.foreign foldArray ( (Array a) b (b a -- b) -- b ) ;
+.foreign size_array ( (Array a) -- Num ) ;
 
-( Foldable Array ) [ .fold foldArray ] #
+.impl Foldable Array .fold foldArray ;
 
-.size ( Foldable f => (f a) -- Num ) [
+.def size ( Foldable f => (f a) -- Num )
   Array -> size_array,
-  _ -> 0 [ drop ] fold
-] ::
+  _ -> 0 [ drop ] fold ;
 
-.counted ( (Array Num) -- Num ) [
-  size
-] ::
+.def counted ( (Array Num) -- Num )
+  size ;
 
-.take ( f a. (f a) -- (Array Num) ) [
+.def take ( f a. (f a) -- (Array Num) )
   (Array Num) -> ,
-  _ -> drop < >
-] ::
+  _ -> drop < > ;
 ",
     ));
     err(
-        &checks(".Foldable ( f. .fold ( (f a) b (b a -- b) -- b ) ) &\n\n.foldArray ( (Array a) b (b a -- b) -- b ) **\n\n( Foldable Array ) [ .fold foldArray ] #\n\n.bad ( Foldable f => (f a) -- Num ) [\n  Array -> drop 0,\n  _ -> fold\n] ::\n"),
+        &checks(".class Foldable f .fold ( (f a) b (b a -- b) -- b ) ;\n\n.foreign foldArray ( (Array a) b (b a -- b) -- b ) ;\n\n.impl Foldable Array .fold foldArray ;\n\n.def bad ( Foldable f => (f a) -- Num )\n  Array -> drop 0,\n  _ -> fold ;\n"),
         "type mismatch: expected (.._ _ _ -- .._ _), found (f a)",
     );
     err(
-        &checks(".Option ( a. None | Some a ) ;\n\n.bad ( a. (Option a) -- a ) [\n  Array -> ,\n  _ ->\n] ::\n"),
+        &checks(".data Option a | None | Some a ;\n\n.def bad ( a. (Option a) -- a )\n  Array -> ,\n  _ -> ;\n"),
         "type mismatch: expected (Option a), found (Array _)",
     );
     err(
-        ".StrMap ( a. ) *\n\n.bad ( a. (StrMap a) -- a ) [\n  StrMap -> ,\n  _ ->\n] ::\n",
+        ".foreign StrMap a ;\n\n.def bad ( a. (StrMap a) -- a )\n  StrMap -> ,\n  _ -> ;\n",
         "no instance for Unary StrMap",
     );
     ok(&checks(
         "\
-.id ( Num -- Num ) [
+.def id ( Num -- Num )
   1 -> drop 1,
-  Num ->
-] ::
+  Num -> ;
 
-.flag ( Bool -- Bool ) [
-  Bool ->
-] ::
+.def flag ( Bool -- Bool )
+  Bool -> ;
 
-.nothing ( Unit -- Unit ) [
-  Unit ->
-] ::
+.def nothing ( Unit -- Unit )
+  Unit -> ;
 
-.same ( (Array a) -- (Array a) ) [
-  Array ->
-] ::
+.def same ( (Array a) -- (Array a) )
+  Array -> ;
 ",
     ));
     err(
-        &checks(".bad ( a. a -- a ) [ Num -> ] ::\n"),
+        &checks(".def bad ( a. a -- a ) Num -> ;\n"),
         "non-exhaustive match: _",
     );
     err(
-        &checks(".bad ( Num -- Num ) [ Num -> , _ -> drop 0 ] ::\n"),
+        &checks(".def bad ( Num -- Num ) Num -> , _ -> drop 0 ;\n"),
         "redundant pattern",
     );
     err(
-        &checks(".size_array ( (Array a) -- Num ) **\n\n.bad ( a. a -- Num ) [\n  (Array x) -> x,\n  _ -> drop 0\n] ::\n"),
+        &checks(".foreign size_array ( (Array a) -- Num ) ;\n\n.def bad ( a. a -- Num )\n  (Array x) -> x,\n  _ -> drop 0 ;\n"),
         "expected pattern",
     );
     ok(&checks(
         "\
-.size_array ( (Array a) -- Num ) **
+.foreign size_array ( (Array a) -- Num ) ;
 
-.size ( a. a -- Num ) [
+.def size ( a. a -- Num )
   (Array _) -> size_array,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 ",
     ));
     err(
-        &checks(".bad ( a. a -- a ) [ Num -> , Num -> , _ -> ] ::\n"),
+        &checks(".def bad ( a. a -- a ) Num -> , Num -> , _ -> ;\n"),
         "redundant pattern",
     );
     ok(&checks(
         "\
-.kind ( a. a -- Num ) [
+.def kind ( a. a -- Num )
   Num -> drop 1,
   Str -> drop 2,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 ",
     ));
     err(
-        ".bad ( a. a -- Bool ) [ checkNullary ] ::\n",
+        ".def bad ( a. a -- Bool ) checkNullary ;\n",
         "ambiguous constraint Nullary _",
     );
     err(
-        ".Buffer () *\n\n.bad ( a. a -- a ) [ Buffer -> , _ -> ] ::\n",
+        ".foreign Buffer ;\n\n.def bad ( a. a -- a ) Buffer -> , _ -> ;\n",
         "no instance for Nullary Buffer",
     );
     err(
-        ".Hub ( a. ) *\n.Option ( a. None | Some a ) ;\n\n.bad ( a. (Option a) -- Num ) [\n  (Some (Hub Num)) -> drop 0,\n  _ -> drop 0\n] ::\n",
+        ".foreign Hub a ;\n.data Option a | None | Some a ;\n\n.def bad ( a. (Option a) -- Num )\n  (Some (Hub Num)) -> drop 0,\n  _ -> drop 0 ;\n",
         "no instance for Unary Hub",
     );
     err(
-        ".Map ( k a. ) *\n.Option ( a. None | Some a ) ;\n\n.bad ( a. (Option a) -- Num ) [\n  (Some (Map Str)) -> drop 0,\n  _ -> drop 0\n] ::\n",
+        ".foreign Map k a ;\n.data Option a | None | Some a ;\n\n.def bad ( a. (Option a) -- Num )\n  (Some (Map Str)) -> drop 0,\n  _ -> drop 0 ;\n",
         "type mismatch: expected a data type, found a",
     );
     err(
-        ".Map ( k a. ) *\n.Option ( a. None | Some a ) ;\n\n.bad ( a. (Option a) -- Num ) [\n  (Some (Map Str Num)) -> drop 0,\n  _ -> drop 0\n] ::\n",
+        ".foreign Map k a ;\n.data Option a | None | Some a ;\n\n.def bad ( a. (Option a) -- Num )\n  (Some (Map Str Num)) -> drop 0,\n  _ -> drop 0 ;\n",
         "no instance for Binary Map",
     );
     ok(&checks(
         "\
-.Buffer () *
-.isBuffer ( b. b -- Bool ) **
-.sizeBuffer ( Buffer -- Num ) **
-( Nullary Buffer ) [ .checkNullary isBuffer ] #
+.foreign Buffer ;
+.foreign isBuffer ( b. b -- Bool ) ;
+.foreign sizeBuffer ( Buffer -- Num ) ;
+.impl Nullary Buffer .checkNullary isBuffer ;
 
-.bytes ( b. b -- Num ) [
+.def bytes ( b. b -- Num )
   Buffer -> sizeBuffer,
   Array -> drop 0,
   Num -> ,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 
-.held ( a. a -- a ) [
+.def held ( a. a -- a )
   Num -> ,
-  _ ->
-] ::
+  _ -> ;
 
-.Map ( k a. ) *
-.isMap ( b. b -- Bool ) **
-.keyMap ( k a. (Map k a) (k -- Bool) -- Bool ) **
-.valMap ( k a. (Map k a) (a -- Bool) -- Bool ) **
-( Binary Map ) [ .checkBinary isMap .checkBinary_1 keyMap .checkBinary_2 valMap ] #
+.foreign Map k a ;
+.foreign isMap ( b. b -- Bool ) ;
+.foreign keyMap ( k a. (Map k a) (k -- Bool) -- Bool ) ;
+.foreign valMap ( k a. (Map k a) (a -- Bool) -- Bool ) ;
+.impl Binary Map .checkBinary isMap .checkBinary_1 keyMap .checkBinary_2 valMap ;
 
-.picked ( f a. (f a) -- Num ) [
+.def picked ( f a. (f a) -- Num )
   (Map Str Num) -> drop 1,
   Map -> drop 2,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 
-.values ( a. (Map Str a) -- Num ) [
+.def values ( a. (Map Str a) -- Num )
   (Map _ Num) -> drop 1,
-  _ -> drop 0
-] ::
+  _ -> drop 0 ;
 ",
     ));
 }
 
 #[test]
 fn fields_read_a_product() {
-    ok(".Person ( Person .name Str .age Num ) ;\n.Human ( Person ) -\n\n.older ( Human -- Human ) [ 37 >>age ] ::\n");
-    ok(".Pair ( a b. Pair .frs a .snd b ) ;\n\n.frs ( (Pair Int Str) -- Int ) [ frs>> ] ::\n");
+    ok(".data Person .name Str .age Num ;\n.alias Human = Person ;\n\n.def older ( Human -- Human ) 37 >>age ;\n");
+    ok(".data Pair a b .frs a .snd b ;\n\n.def frs ( (Pair Int Str) -- Int ) frs>> ;\n");
     err(
-        ".bad ( a. a -- Str ) [ name>> ] ::",
+        ".def bad ( a. a -- Str ) name>> ;",
         "type mismatch: expected a data type, found a",
     );
     err(
-        ".Time ( Num ) -\n\n.bad ( Time -- Str ) [ name>> ] ::",
+        ".alias Time = Num ;\n\n.def bad ( Time -- Str ) name>> ;",
         "type mismatch: expected a data type, found Num",
     );
     err(
-        ".bad ( Int -- Int ) [ 1 >>age ] ::",
+        ".def bad ( Int -- Int ) 1 >>age ;",
         "type mismatch: expected a data type, found Int",
     );
     err(
-        ".bad ( -- Str ) [ { name: \"Ada\" } ] ::",
+        ".def bad ( -- Str ) { name: \"Ada\" } ;",
         "expected term",
     );
-    err(".bad ( Int -- Int ) [ +city ] ::", "unexpected character");
+    err(".def bad ( Int -- Int ) +city ;", "unexpected character");
     err(
-        ".Person ( Person .name Str .age Num ) ;\n\n.bad ( Person -- Str ) [ age>> ] ::",
+        ".data Person .name Str .age Num ;\n\n.def bad ( Person -- Str ) age>> ;",
         "type mismatch: expected Str, found Num",
     );
 }
 
 #[test]
 fn checks_classes() {
-    ok(".Show ( a. .show ( a -- Str ) ) &\n");
-    ok(".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n\n.same ( a. Eq a => a a -- Bool ) [ eq ] ::\n\n.useSame ( Int Int -- Bool ) [ same ] ::\n\n.eqBool ( Bool Bool -- Bool ) [ drop drop true ] ::\n\n( Eq Bool ) [ .eq eqBool ] #\n");
-    ok(".Maybe ( a. Nothing | Just a ) ;\n\n.Functor ( f. .map ( a b. (f a) (a -- b) -- (f b) ) ) &\n\n.mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) ) [\n  Nothing _ -> drop2 Nothing,\n  Just _ -> [ Just>> ] dip call Just\n] ::\n\n( Functor Maybe ) [ .map mapMaybe ] #\n\n.use ( (Maybe Int) -- (Maybe Int) ) [ [ dup drop ] map ] ::\n");
-    ok(".idf ( f a. (f a) -- (f a) ) [ dup drop ] ::");
-    err("( Show Int ) [ .show showInt ] #", "undefined class Show");
+    ok(".class Show a .show ( a -- Str ) ;\n");
+    ok(".class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Eq Int .eq eqInt ;\n\n.def use ( Int Int -- Bool ) eq ;\n\n.def same ( a. Eq a => a a -- Bool ) eq ;\n\n.def useSame ( Int Int -- Bool ) same ;\n\n.def eqBool ( Bool Bool -- Bool ) drop drop true ;\n\n.impl Eq Bool .eq eqBool ;\n");
+    ok(".data Maybe a | Nothing | Just a ;\n\n.class Functor f .map ( a b. (f a) (a -- b) -- (f b) ) ;\n\n.def mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) )\n  Nothing _ -> drop2 Nothing,\n  Just _ -> [ Just>> ] dip call Just ;\n\n.impl Functor Maybe .map mapMaybe ;\n\n.def use ( (Maybe Int) -- (Maybe Int) ) [ dup drop ] map ;\n");
+    ok(".def idf ( f a. (f a) -- (f a) ) dup drop ;");
+    err(".impl Show Int .show showInt ;", "undefined class Show");
     err(
-        ".bad ( a. Show a => a -- a ) [ dup drop ] ::",
+        ".def bad ( a. Show a => a -- a ) dup drop ;",
         "undefined class Show",
     );
     err(
-        ".Eq ( .eq ( Int -- Int ) ) &\n",
-        "expected type variable",
+        ".class Eq .eq ( Int -- Int ) ;\n",
+        "class Eq expects a parameter",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) .differ ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) .differ ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Eq Int .eq eqInt ;\n",
         "Eq Int is missing method differ",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) .differ ( a a -- Bool ) ) &\n\n( Eq Int ) #\n",
+        ".class Eq a .eq ( a a -- Bool ) .differ ( a a -- Bool ) ;\n\n.impl Eq Int ;\n",
         "Eq Int is missing methods eq, differ",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Show ( a. .show ( a -- Str ) ) &\n\n( Eq, Show Int ) #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.class Show a .show ( a -- Str ) ;\n\n.impl Eq, Show Int ;\n",
         "Eq Int is missing method eq",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.bad ( Int -- Int ) [ dup drop ] ::\n\n( Eq Int ) [ .eq bad ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.def bad ( Int -- Int ) dup drop ;\n\n.impl Eq Int .eq bad ;\n",
         "Eq Int method eq: type mismatch: expected Bool, found Int",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n( Eq Int ) [ .eq missing ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.impl Eq Int .eq missing ;\n",
         "Eq Int method eq: undefined word missing",
     );
-    ok(".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n");
-    ok(".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) **\n\n( Eq Int ) [ .eq eqInt ] #\n");
+    ok(".class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Eq Int .eq eqInt ;\n");
+    ok(".class Eq a .eq ( a a -- Bool ) ;\n\n.foreign eqInt ( Int Int -- Bool ) ;\n\n.impl Eq Int .eq eqInt ;\n");
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.use ( Str Str -- Bool ) [ eq ] ::\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.def use ( Str Str -- Bool ) eq ;\n",
         "no instance for Eq Str",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n( Eq Int ) [ .eq eqInt ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Eq Int .eq eqInt ;\n\n.impl Eq Int .eq eqInt ;\n",
         "incoherent instance Eq Int",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Maybe ( a. Nothing | Just a ) ;\n\n.eqMaybe ( a. (Maybe a) (Maybe a) -- Bool ) [ drop drop true ] ::\n\n( Eq (Maybe a) ) [ .eq eqMaybe ] #\n\n( Eq (Maybe Int) ) [ .eq eqMaybe ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.data Maybe a | Nothing | Just a ;\n\n.def eqMaybe ( a. (Maybe a) (Maybe a) -- Bool ) drop drop true ;\n\n.impl Eq (Maybe a) .eq eqMaybe ;\n\n.impl Eq (Maybe Int) .eq eqMaybe ;\n",
         "incoherent instance Eq (Maybe Int)",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Maybe ( a. Nothing | Just a ) ;\n\n.eqMaybe ( a. Eq (Maybe a) => (Maybe a) (Maybe a) -- Bool ) [ drop drop true ] ::\n\n( Eq (Maybe a) ) [ .eq eqMaybe ] #\n\n.use ( (Maybe Int) (Maybe Int) -- Bool ) [ eq ] ::\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.data Maybe a | Nothing | Just a ;\n\n.def eqMaybe ( a. Eq (Maybe a) => (Maybe a) (Maybe a) -- Bool ) drop drop true ;\n\n.impl Eq (Maybe a) .eq eqMaybe ;\n\n.def use ( (Maybe Int) (Maybe Int) -- Bool ) eq ;\n",
         "cyclic instance: Eq (Maybe Int)",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqWeird ( b. Eq b => Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqWeird ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.def eqWeird ( b. Eq b => Int Int -- Bool ) drop drop true ;\n\n.impl Eq Int .eq eqWeird ;\n",
         "Eq Int method eq: ambiguous constraint Eq _",
     );
     err(
-        ".Neutral ( a. .empty ( -- a ) ) &\n\n.emptyString ( -- Str ) [ \"\" ] ::\n\n( Neutral Str ) [ .empty emptyString ] #\n\n.bad ( -- Int ) [ empty drop 1n ] ::\n",
+        ".class Neutral a .empty ( -- a ) ;\n\n.def emptyString ( -- Str ) \"\" ;\n\n.impl Neutral Str .empty emptyString ;\n\n.def bad ( -- Int ) empty drop 1n ;\n",
         "ambiguous constraint Neutral _",
     );
 }
@@ -827,11 +788,11 @@ fn checks_classes() {
 #[test]
 fn bang_is_not_syntax() {
     err(
-        ".bad ( Int -- Int ! {} ) [ dup drop ] ::",
+        ".def bad ( Int -- Int ! {} ) dup drop ;",
         "unexpected character",
     );
     err(
-        ".print ( Str -- ! { console } ) **\n",
+        ".foreign print ( Str -- ! { console } ) ;\n",
         "unexpected character",
     );
 }
@@ -839,22 +800,23 @@ fn bang_is_not_syntax() {
 #[test]
 fn different_branch_effects_fail_the_occurs_check() {
     err(
-        ".bad ( a. a Bool -- a ) [ [ drop ] [ dup ] if ] ::",
+        ".def bad ( a. a Bool -- a ) [ drop ] [ dup ] if ;",
         "occurs check failed",
     );
 }
 
 #[test]
 fn interface_checks_signatures_only() {
-    check_source("language 2\n.id ( a. a -- a ) ::\n", ParseMode::Interface).unwrap();
+    check_source(".language 3 ;\n.def id ( a. a -- a ) ;\n", ParseMode::Interface).unwrap();
     check_source(
-        "language 2\n.read ( -- Str ) **\n",
+        ".language 3 ;\n.foreign read ( -- Str ) ;\n",
         ParseMode::Interface,
     )
     .unwrap();
-    check_source("language 2\n.x ( Num ) :\n", ParseMode::Interface).unwrap();
+    check_source(".language 3 ;\n.var x ( Num ) ;\n", ParseMode::Interface).unwrap();
+    check_source(".language 3 ;\n.val y ( Num ) ;\n", ParseMode::Interface).unwrap();
     check_source(
-        "language 2\n.hidden ( Int -- Int ) [ dup drop ] ::\n",
+        ".language 3 ;\n.def hidden ( Int -- Int ) dup drop ;\n",
         ParseMode::Interface,
     )
     .unwrap_err();
@@ -872,10 +834,10 @@ fn occurs_check_rejects_a_tail_inside_itself() {
 
 #[test]
 fn a_wild_slot_leaves_the_value() {
-    ok(&checks(".kept ( a. a -- a ) [ Num -> , _ -> ] ::\n.fromNum ( -- Num ) [ 1 kept ] ::\n.fromStr ( -- Str ) [ \"hi\" kept ] ::\n"));
-    ok(".Option ( a. None | Some a ) ;\n.peek ( a. (Option a) -- Num ) [ (Some _) -> drop 0, None -> drop 1 ] ::\n");
+    ok(&checks(".def kept ( a. a -- a ) Num -> , _ -> ;\n.def fromNum ( -- Num ) 1 kept ;\n.def fromStr ( -- Str ) \"hi\" kept ;\n"));
+    ok(".data Option a | None | Some a ;\n.def peek ( a. (Option a) -- Num ) (Some _) -> drop 0, None -> drop 1 ;\n");
     err(
-        ".bad ( a. a -- Num ) [ _ -> 0 ] ::\n",
+        ".def bad ( a. a -- Num ) _ -> 0 ;\n",
         "type mismatch: expected .._, found a",
     );
 }
@@ -887,7 +849,7 @@ fn a_deep_acyclic_type_is_not_an_occurs_check() {
         ty = format!("(Maybe {ty})");
     }
     ok(&format!(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.gone ( {ty} -- ) [ drop ] ::\n"
+        ".data Maybe a | Nothing | Just a ;\n\n.def gone ( {ty} -- ) drop ;\n"
     ));
 }
 
@@ -920,22 +882,22 @@ fn flexible_walks_a_deep_type() {
 #[test]
 fn a_subclass_instance_follows_its_imported_superclass() {
     let comparable = parse(
-        "( Comparable, eq ) @\n\n.Comparable ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Comparable a .eq ( a a -- Bool ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let ints = parse(
-        "() @\n\"Ply/Comparable\" ( Comparable ) ~\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Comparable Int ) [ .eq eqInt ] #\n",
+        ".use \"Ply/Comparable\" Comparable ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Comparable Int .eq eqInt ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let hashable = parse(
-        "( Hashable, hash ) @\n\"Ply/Comparable\" ( Comparable ) ~\n\"Ply/Int\" ~\n\n.Hashable ( a. Comparable a => .hash ( a -- Int ) ) &\n\n.hashInt ( Int -- Int ) [ dup drop ] ::\n\n( Hashable Int ) [ .hash hashInt ] #\n",
+        ".use \"Ply/Comparable\" Comparable ;\n.use \"Ply/Int\" ;\n\n..class Comparable a => Hashable a .hash ( a -- Int ) ;\n\n.def hashInt ( Int -- Int ) dup drop ;\n\n.impl Hashable Int .hash hashInt ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let consumer = parse(
-        "\"Ply/Hashable\" ( hash ) ~\n\n.use ( Int -- Int ) [ hash ] ::\n",
+        ".use \"Ply/Hashable\" hash ;\n\n.def use ( Int -- Int ) hash ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -961,21 +923,21 @@ fn a_subclass_instance_follows_its_imported_superclass() {
 #[test]
 fn a_superclass_module_is_installed_before_the_subclass() {
     let mappable = parse(
-        "( Mappable ) @\n\n.Mappable ( f. .map ( a b. (f a) (a -- b) -- (f b) ) ) &\n",
+        "..class Mappable f .map ( a b. (f a) (a -- b) -- (f b) ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let applicable = parse(
-        "( Applicable ) @\n\"Ply/Mappable\" ( Mappable ) ~\n\n.Applicable ( f. Mappable f => .apply ( a b. (f a) (f (a -- b)) -- (f b) ) ) &\n",
+        ".use \"Ply/Mappable\" Mappable ;\n\n..class Mappable f => Applicable f .apply ( a b. (f a) (f (a -- b)) -- (f b) ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let flat = parse(
-        "( Flatmappable ) @\n\"Ply/Applicable\" ( Applicable ) ~\n\n.Flatmappable ( f. Applicable f => .flatmap ( a b. (f a) (a -- (f b)) -- (f b) ) ) &\n",
+        ".use \"Ply/Applicable\" Applicable ;\n\n..class Applicable f => Flatmappable f .flatmap ( a b. (f a) (a -- (f b)) -- (f b) ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
-    let consumer = parse("\"Ply/Flatmappable\" ( Flatmappable ) ~\n", ParseMode::Source).unwrap();
+    let consumer = parse(".use \"Ply/Flatmappable\" Flatmappable ;\n", ParseMode::Source).unwrap();
     let known = vec![
         super::KnownModule::new("Ply/Flatmappable.ply".to_string(), flat.clone()),
         super::KnownModule::new("Ply/Mappable.ply".to_string(), mappable),
@@ -995,21 +957,21 @@ fn a_superclass_module_is_installed_before_the_subclass() {
 #[test]
 fn an_interface_file_installs_the_superclass_first() {
     let mappable = parse(
-        "( Mappable ) @\n\n.Mappable ( f. .map ( a b. (f a) (a -- b) -- (f b) ) ) &\n",
+        "..class Mappable f .map ( a b. (f a) (a -- b) -- (f b) ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let applicable = parse(
-        "( Applicable ) @\n\"Ply/Mappable\" ( Mappable ) ~\n\n.Applicable ( f. Mappable f => .apply ( a b. (f a) (f (a -- b)) -- (f b) ) ) &\n",
+        ".use \"Ply/Mappable\" Mappable ;\n\n..class Mappable f => Applicable f .apply ( a b. (f a) (f (a -- b)) -- (f b) ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let flat = parse(
-        "( Flatmappable ) @\n\"Ply/Applicable\" ( Applicable ) ~\n\n.Flatmappable ( f. Applicable f => .flatmap ( a b. (f a) (a -- (f b)) -- (f b) ) ) &\n",
+        ".use \"Ply/Applicable\" Applicable ;\n\n..class Applicable f => Flatmappable f .flatmap ( a b. (f a) (a -- (f b)) -- (f b) ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
-    let consumer = parse("\"Ply/Flatmappable\" ( Flatmappable ) ~\n", ParseMode::Source).unwrap();
+    let consumer = parse(".use \"Ply/Flatmappable\" Flatmappable ;\n", ParseMode::Source).unwrap();
     let known = vec![
         super::KnownModule::new(
             "/deps/dist/Ply/Flatmappable.d.ply".to_string(),
@@ -1032,17 +994,17 @@ fn an_interface_file_installs_the_superclass_first() {
 #[test]
 fn an_instance_word_is_not_the_imported_method() {
     let comparable = parse(
-        "( Comparable, eq ) @\n\n.Comparable ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Comparable a .eq ( a a -- Bool ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let number = parse(
-        "\"Ply/Comparable\" ( Comparable ) ~\n\n.eq ( Num Num -- Bool ) [ drop drop true ] ::\n\n( Comparable Num ) [ .eq eq ] #\n",
+        ".use \"Ply/Comparable\" Comparable ;\n\n.def eq ( Num Num -- Bool ) drop drop true ;\n\n.impl Comparable Num .eq eq ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let consumer = parse(
-        "\"Ply/Comparable\" ( Comparable, eq ) ~\n\"Ply/Number\" ~\n\n.use ( Num Num -- Bool ) [ eq ] ::\n",
+        ".use \"Ply/Comparable\" Comparable eq ;\n.use \"Ply/Number\" ;\n\n.def use ( Num Num -- Bool ) eq ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1075,7 +1037,7 @@ fn an_instance_word_is_not_the_imported_method() {
 #[test]
 fn imports_are_selective() {
     let provider = parse(
-        "( Maybe, Nothing, Just, fromMaybe ) @\n\n.Maybe ( a. Nothing | Just a ) ;\n\n.fromMaybe ( a. a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> nip\n] ::\n\n.hidden ( Int -- Int ) [ dup drop ] ::\n",
+        "..data Maybe a | Nothing | Just a ;\n\n..def fromMaybe ( a. a (Maybe a) -- a )\n  Nothing -> drop,\n  Just -> Just>> nip ;\n\n.def hidden ( Int -- Int ) dup drop ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1095,26 +1057,26 @@ fn imports_are_selective() {
         )
     };
     check_import(
-        "\"Data/Maybe\" ( fromMaybe, Nothing ) ~\n\n.use ( Int -- Int ) [ Nothing fromMaybe ] ::\n",
+        ".use \"Data/Maybe\" fromMaybe Nothing ;\n\n.def use ( Int -- Int ) Nothing fromMaybe ;\n",
     )
     .unwrap();
     let missing_word =
-        check_import("\"Data/Maybe\" ( Maybe ) ~\n\n.use ( a. -- (Maybe a) ) [ Nothing ] ::\n")
+        check_import(".use \"Data/Maybe\" Maybe ;\n\n.def use ( a. -- (Maybe a) ) Nothing ;\n")
             .unwrap_err();
     assert_eq!(missing_word.message, "undefined word Nothing");
     let missing_type =
-        check_import("\"Data/Maybe\" ( Nothing ) ~\n\n.use ( a. -- (Maybe a) ) [ Nothing ] ::\n")
+        check_import(".use \"Data/Maybe\" Nothing ;\n\n.def use ( a. -- (Maybe a) ) Nothing ;\n")
             .unwrap_err();
     assert_eq!(missing_type.message, "undefined type Maybe");
-    let hidden = check_import("\"Data/Maybe\" ( hidden ) ~\n\n.use ( Int -- Int ) [ hidden ] ::\n")
+    let hidden = check_import(".use \"Data/Maybe\" hidden ;\n\n.def use ( Int -- Int ) hidden ;\n")
         .unwrap_err();
-    assert_eq!(hidden.message, "~ \"Data/Maybe\" does not export hidden");
+    assert_eq!(hidden.message, ".use \"Data/Maybe\" does not export hidden");
 }
 
 #[test]
 fn a_renamed_import_keeps_the_canonical_name() {
     let provider = parse(
-        "( Maybe, Nothing, Just, fromMaybe ) @\n\n.Maybe ( a. Nothing | Just a ) ;\n\n.fromMaybe ( a. a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> nip\n] ::\n",
+        "..data Maybe a | Nothing | Just a ;\n\n..def fromMaybe ( a. a (Maybe a) -- a )\n  Nothing -> drop,\n  Just -> Just>> nip ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1134,7 +1096,7 @@ fn a_renamed_import_keeps_the_canonical_name() {
         )
     };
     let alias = check_import(
-        "\"Data/Maybe\" .Bus ~\n\n.open ( (Bus:Maybe Int) -- Int ) [\n  Bus:Just -> Bus:Just>>,\n  Bus:Nothing -> drop 0n\n] ::\n\n.use ( Int -- Int ) [ Bus:Nothing Bus:fromMaybe ] ::\n",
+        ".use \"Data/Maybe\" .Bus ;\n\n.def open ( (Bus/Maybe Int) -- Int )\n  Bus/Just -> Bus/Just>>,\n  Bus/Nothing -> drop 0n ;\n\n.def use ( Int -- Int ) Bus/Nothing Bus/fromMaybe ;\n",
     )
     .unwrap();
     let js = alias.anf.javascript();
@@ -1143,21 +1105,21 @@ fn a_renamed_import_keeps_the_canonical_name() {
     assert!(js.contains("Bus$fromMaybe"), "{js}");
     assert!(!js.contains(".$$tag === \"Bus"), "{js}");
     let partial = check_import(
-        "\"Data/Maybe\" .Bus ~\n\n.open ( (Bus:Maybe Int) -- Int ) [ Bus:Just -> Bus:Just>> ] ::\n",
+        ".use \"Data/Maybe\" .Bus ;\n\n.def open ( (Bus/Maybe Int) -- Int ) Bus/Just -> Bus/Just>> ;\n",
     )
     .unwrap_err();
     assert_eq!(partial.message, "non-exhaustive match: Nothing");
     let hidden_type =
-        check_import("\"Data/Maybe\" .Bus ~\n\n.use ( a. -- (Maybe a) ) [ Nothing ] ::\n")
+        check_import(".use \"Data/Maybe\" .Bus ;\n\n.def use ( a. -- (Maybe a) ) Nothing ;\n")
             .unwrap_err();
     assert_eq!(hidden_type.message, "undefined type Maybe");
     let hidden_word = check_import(
-        "\"Data/Maybe\" .Bus ~\n\n.use ( a. a (Bus:Maybe a) -- a ) [ Nothing Bus:fromMaybe ] ::\n",
+        ".use \"Data/Maybe\" .Bus ;\n\n.def use ( a. a (Bus/Maybe a) -- a ) Nothing Bus/fromMaybe ;\n",
     )
     .unwrap_err();
     assert_eq!(hidden_word.message, "undefined word Nothing");
     let renamed = check_import(
-        "\"Data/Maybe\" ( Maybe .Option, Just .Yes, Nothing .No, fromMaybe ) ~\n\n.open ( (Option Int) -- Int ) [\n  No -> drop 0n,\n  Yes -> Yes>>\n] ::\n\n.make ( Int -- (Option Int) ) [ Yes ] ::\n",
+        ".use \"Data/Maybe\" Maybe .Option Just .Yes Nothing .No fromMaybe ;\n\n.def open ( (Option Int) -- Int )\n  No -> drop 0n,\n  Yes -> Yes>> ;\n\n.def make ( Int -- (Option Int) ) Yes ;\n",
     )
     .unwrap();
     let renamed_js = renamed.anf.javascript();
@@ -1169,11 +1131,11 @@ fn a_renamed_import_keeps_the_canonical_name() {
     assert!(!renamed_js.contains(".$$tag === \"Yes\""), "{renamed_js}");
     assert!(!renamed_js.contains(".$$tag === \"No\""), "{renamed_js}");
     check_import(
-        "\"Data/Maybe\" ( Maybe, Nothing .a, Nothing .b ) ~\n\n.use ( -- (Maybe Int) (Maybe Int) ) [ a b ] ::\n",
+        ".use \"Data/Maybe\" Maybe Nothing .a Nothing .b ;\n\n.def use ( -- (Maybe Int) (Maybe Int) ) a b ;\n",
     )
     .unwrap();
     let module = parse(
-        "\"Data/Maybe\" .Bus ~\n\"Data/Maybe\" .Bus ~\n\n.open ( (Bus:Maybe Int) -- Int ) [\n  Bus:Nothing -> drop 0n,\n  Bus:Just -> Bus:Just>>\n] ::\n",
+        ".use \"Data/Maybe\" .Bus ;\n.use \"Data/Maybe\" .Bus ;\n\n.def open ( (Bus/Maybe Int) -- Int )\n  Bus/Nothing -> drop 0n,\n  Bus/Just -> Bus/Just>> ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1193,16 +1155,16 @@ fn a_renamed_import_keeps_the_canonical_name() {
         ],
     )
     .unwrap_err();
-    assert_eq!(duplicate.message, "duplicate definition Bus:Maybe");
+    assert_eq!(duplicate.message, "duplicate definition Bus/Maybe");
 
     let equal = parse(
-        "( Equal, eq ) @\n\n.Equal ( a. .eq ( a a -- Bool ) ) &\n",
+        "..class Equal a .eq ( a a -- Bool ) ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let known_equal = vec![super::KnownModule::new("Equal".to_string(), equal.clone())];
     let caller = parse(
-        "\"Equal\" ( Equal .Eq, eq .same ) ~\n\n.use ( Eq a => a a -- Bool ) [ same ] ::\n",
+        ".use \"Equal\" Equal .Eq eq .same ;\n\n.def use ( Eq a => a a -- Bool ) same ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1223,12 +1185,12 @@ fn a_renamed_import_keeps_the_canonical_name() {
 #[test]
 fn a_data_type_keeps_the_file_that_declared_it() {
     let num = parse(
-        "( Box, Mk ) @\n\n.Box ( a. Mk .one a .two a ) ;\n",
+        "..data Box a | Mk .one a .two a ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let other = parse(
-        "( Box, wrap ) @\n\n.Box ( a. Box a ) ;\n\n.wrap ( a. a -- (Box a) ) [ Box ] ::\n",
+        "..data Box a | Box a ;\n\n..def wrap ( a. a -- (Box a) ) Box ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1238,7 +1200,7 @@ fn a_data_type_keeps_the_file_that_declared_it() {
         other.clone(),
     )];
     let module = parse(
-        "\"Num\" ( Mk ) ~\n\"Other\" ( wrap ) ~\n\n.id ( Int -- Int ) [ dup drop ] ::\n",
+        ".use \"Num\" Mk ;\n.use \"Other\" wrap ;\n\n.def id ( Int -- Int ) dup drop ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1261,7 +1223,7 @@ fn a_data_type_keeps_the_file_that_declared_it() {
     assert_eq!(error.message, "duplicate definition Box");
 
     let twin = parse(
-        "( Box, Mk ) @\n\n.Box ( a. Mk .one a .two a ) ;\n",
+        "..data Box a | Mk .one a .two a ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1270,7 +1232,7 @@ fn a_data_type_keeps_the_file_that_declared_it() {
         twin.clone(),
     )];
     let again = parse(
-        "\"Num\" ( Box ) ~\n\"Twin\" ( Box ) ~\n\n.id ( Int -- Int ) [ dup drop ] ::\n",
+        ".use \"Num\" Box ;\n.use \"Twin\" Box ;\n\n.def id ( Int -- Int ) dup drop ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1293,7 +1255,7 @@ fn a_data_type_keeps_the_file_that_declared_it() {
     assert_eq!(error.message, "duplicate definition Box");
 
     let module = parse(
-        "\"Num\" ( Box ) ~\n\"Num\" ( Mk ) ~\n\n.pair ( a. a a -- (Box a) ) [ Mk ] ::\n",
+        ".use \"Num\" Box ;\n.use \"Num\" Mk ;\n\n.def pair ( a. a a -- (Box a) ) Mk ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1318,12 +1280,12 @@ fn a_data_type_keeps_the_file_that_declared_it() {
 #[test]
 fn an_unlisted_type_does_not_enter_the_importer() {
     let element = parse(
-        "( Prop, Mark ) @\n\n.Prop ( Mark .key Str .value Str ) ;\n",
+        "..data Prop | Mark .key Str .value Str ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let child = parse(
-        "( Child ) @\n\n.Mark ( Mark .host Int .walk Int .data Int ) ;\n\n.Child ( Child ) ;\n",
+        ".data Mark .host Int .walk Int .data Int ;\n\n..data Child | Child ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1333,7 +1295,7 @@ fn an_unlisted_type_does_not_enter_the_importer() {
     )];
     let known_child = vec![super::KnownModule::new("Child".to_string(), child.clone())];
     let module = parse(
-        "\"Element\" ( Prop, Mark ) ~\n\"Child\" ( Child ) ~\n\n.page ( Str Str -- Prop ) [ Mark ] ::\n",
+        ".use \"Element\" Prop Mark ;\n.use \"Child\" Child ;\n\n.def page ( Str Str -- Prop ) Mark ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1358,17 +1320,17 @@ fn an_unlisted_type_does_not_enter_the_importer() {
 #[test]
 fn a_public_scheme_cannot_mention_a_private_type() {
     err(
-        "( show ) @\n\n.Secret ( Secret ) ;\n\n.show ( Secret -- Secret ) [ dup drop ] ::\n",
+        ".data Secret | Secret ;\n\n..def show ( Secret -- Secret ) dup drop ;\n",
         "public scheme mentions private Secret",
     );
-    ok("() @\n\n.Secret ( Secret ) ;\n\n.show ( Secret -- Secret ) [ dup drop ] ::\n");
+    ok(".data Secret | Secret ;\n\n.def show ( Secret -- Secret ) dup drop ;\n");
 }
 
 #[test]
 fn fields_stay_with_the_constructor() {
-    ok("( Box ) @\n\n.Box ( a. Mk .one a .two a ) ;\n\n.read ( a. (Box a) -- a ) [ one>> ] ::\n");
+    ok("..opaque Box a | Mk .one a .two a ;\n\n.def read ( a. (Box a) -- a ) one>> ;\n");
     let provider = parse(
-        "( Box, Mk ) @\n\n.Box ( a. Mk .one a .two a ) ;\n",
+        "..data Box a | Mk .one a .two a ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1377,7 +1339,7 @@ fn fields_stay_with_the_constructor() {
         provider.clone(),
     )];
     let hidden = parse(
-        "\"Data/Box\" ( Box ) ~\n\n.read ( a. (Box a) -- a ) [ one>> ] ::\n",
+        ".use \"Data/Box\" Box ;\n\n.def read ( a. (Box a) -- a ) one>> ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1392,7 +1354,7 @@ fn fields_stay_with_the_constructor() {
     .unwrap_err();
     assert_eq!(error.message, "fields of Box are private");
     let open = parse(
-        "\"Data/Box\" ( Box, Mk ) ~\n\n.read ( a. (Box a) -- a ) [ one>> ] ::\n",
+        ".use \"Data/Box\" Box Mk ;\n\n.def read ( a. (Box a) -- a ) one>> ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1411,215 +1373,215 @@ fn fields_stay_with_the_constructor() {
 fn a_data_type_does_not_receive_an_instance() {
     err(
         "\
-.Setoid ( a. .eq ( a a -- Bool ) ) &
+.class Setoid a .eq ( a a -- Bool ) ;
 
-.eqInt ( Int Int -- Bool ) [ drop drop true ] ::
+.def eqInt ( Int Int -- Bool ) drop drop true ;
 
-( Setoid Int ) [ .eq eqInt ] #
+.impl Setoid Int .eq eqInt ;
 
-.Person ( Person .name Int .age Int ) ;
+.data Person .name Int .age Int ;
 
-.same ( Person Person -- Bool ) [ eq ] ::
+.def same ( Person Person -- Bool ) eq ;
 ",
         "no instance for Setoid Person",
     );
     err(
         "\
-.Show ( a. .show ( a -- Str ) ) &
+.class Show a .show ( a -- Str ) ;
 
-.showInt ( Int -- Str ) [ drop \"n\" ] ::
+.def showInt ( Int -- Str ) drop \"n\" ;
 
-( Show Int ) [ .show showInt ] #
+.impl Show Int .show showInt ;
 
-.Person ( Person Int ) ;
+.data Person | Person Int ;
 
-.shown ( Person -- Str ) [ show ] ::
+.def shown ( Person -- Str ) show ;
 ",
         "no instance for Show Person",
     );
     err(
         "\
-.Setoid ( a. .eq ( a a -- Bool ) ) &
+.class Setoid a .eq ( a a -- Bool ) ;
 
-.Ord ( a. Setoid a => .lte ( a a -- Bool ) ) &
+.class Setoid a => Ord a .lte ( a a -- Bool ) ;
 
-.eqInt ( Int Int -- Bool ) [ drop drop true ] ::
+.def eqInt ( Int Int -- Bool ) drop drop true ;
 
-.lteInt ( Int Int -- Bool ) [ drop drop true ] ::
+.def lteInt ( Int Int -- Bool ) drop drop true ;
 
-( Setoid Int ) [ .eq eqInt ] #
+.impl Setoid Int .eq eqInt ;
 
-( Ord Int ) [ .lte lteInt ] #
+.impl Ord Int .lte lteInt ;
 
-.Answer ( No | Yes Int ) ;
+.data Answer | No | Yes Int ;
 
-.ordered ( Answer Answer -- Bool ) [ lte ] ::
+.def ordered ( Answer Answer -- Bool ) lte ;
 ",
         "no instance for Ord Answer",
     );
     err(
         "\
-.Setoid ( a. .eq ( a a -- Bool ) ) &
+.class Setoid a .eq ( a a -- Bool ) ;
 
-.Hash ( a. Setoid a => .hash ( a -- Int ) ) &
+.class Setoid a => Hash a .hash ( a -- Int ) ;
 
-.eqInt ( Int Int -- Bool ) [ drop drop true ] ::
+.def eqInt ( Int Int -- Bool ) drop drop true ;
 
-.hashInt ( Int -- Int ) [ dup drop ] ::
+.def hashInt ( Int -- Int ) dup drop ;
 
-( Setoid Int ) [ .eq eqInt ] #
+.impl Setoid Int .eq eqInt ;
 
-( Hash Int ) [ .hash hashInt ] #
+.impl Hash Int .hash hashInt ;
 
-.Person ( Person .name Int .age Int ) ;
+.data Person .name Int .age Int ;
 
-.hashed ( Person -- Int ) [ hash ] ::
+.def hashed ( Person -- Int ) hash ;
 ",
         "no instance for Hash Person",
     );
     ok("\
-.Show ( a. .show ( a -- Str ) ) &
+.class Show a .show ( a -- Str ) ;
 
-.showInt ( Int -- Str ) [ drop \"n\" ] ::
+.def showInt ( Int -- Str ) drop \"n\" ;
 
-( Show Int ) [ .show showInt ] #
+.impl Show Int .show showInt ;
 
-.Person ( Person Int ) ;
+.data Person | Person Int ;
 
-.showPerson ( Person -- Str ) [ drop \"hand\" ] ::
+.def showPerson ( Person -- Str ) drop \"hand\" ;
 
-( Show Person ) [ .show showPerson ] #
+.impl Show Person .show showPerson ;
 
-.shown ( Person -- Str ) [ show ] ::
+.def shown ( Person -- Str ) show ;
 ");
 }
 
 #[test]
 fn checks_arrays_strings_and_maps() {
-    ok(".none ( -- (Array Int) ) [ <> ] ::");
-    ok(".nums ( -- (Array Num) ) [ < 1 2 3 > ] ::");
-    ok(".paired ( -- (Array Num) ) [ < 1 dup > ] ::");
-    ok(".kept ( -- (Array Num) ) [ < 1 9 drop 2 > ] ::");
-    ok(".one ( -- Num ) [ 1 ] ::\n\n.two ( -- Num ) [ 2 ] ::\n\n.both ( -- (Array Num) ) [ < one two > ] ::");
-    ok(".pair ( -- Num Num ) [ 1 2 ] ::\n\n.fromPair ( -- (Array Num) ) [ < pair > ] ::");
-    ok(".ran ( -- (Array Num) ) [ < [ 1 ] call [ 2 ] call > ] ::");
-    ok(".Maybe ( a. Nothing | Just a ) ;\n\n.opts ( -- (Array (Maybe Num)) ) [ < 1 Just Nothing > ] ::");
-    ok(".grid ( -- (Array (Array Num)) ) [ < < 1 dup > < 3 > > ] ::");
-    ok(".repeat ( Num -- (Array Num) ) [ .n : < n dup > ] ::");
-    ok(".hidden ( Num -- (Array Num) ) [ drop < 1 > ] ::");
-    ok(".quotes ( -- (Array (Num -- Num)) ) [ < [ dup drop ] [ dup drop ] > ] ::");
-    err(".bad ( Num -- (Array Num) ) [ < dup > ] ::", "stack underflow");
+    ok(".def none ( -- (Array Int) ) <> ;");
+    ok(".def nums ( -- (Array Num) ) < 1 2 3 > ;");
+    ok(".def paired ( -- (Array Num) ) < 1 dup > ;");
+    ok(".def kept ( -- (Array Num) ) < 1 9 drop 2 > ;");
+    ok(".def one ( -- Num ) 1 ;\n\n.def two ( -- Num ) 2 ;\n\n.def both ( -- (Array Num) ) < one two > ;");
+    ok(".def pair ( -- Num Num ) 1 2 ;\n\n.def fromPair ( -- (Array Num) ) < pair > ;");
+    ok(".def ran ( -- (Array Num) ) < [ 1 ] call [ 2 ] call > ;");
+    ok(".data Maybe a | Nothing | Just a ;\n\n.def opts ( -- (Array (Maybe Num)) ) < 1 Just Nothing > ;");
+    ok(".def grid ( -- (Array (Array Num)) ) < < 1 dup > < 3 > > ;");
+    ok(".def repeat ( Num -- (Array Num) ) .n : < n dup > ;");
+    ok(".def hidden ( Num -- (Array Num) ) drop < 1 > ;");
+    ok(".def quotes ( -- (Array (Num -- Num)) ) < [ dup drop ] [ dup drop ] > ;");
+    err(".def bad ( Num -- (Array Num) ) < dup > ;", "stack underflow");
     err(
-        ".pair ( -- Num Str ) [ 1 \"a\" ] ::\n\n.bad ( -- (Array Num) ) [ < pair > ] ::",
+        ".def pair ( -- Num Str ) 1 \"a\" ;\n\n.def bad ( -- (Array Num) ) < pair > ;",
         "type mismatch: expected Num, found Str",
     );
-    ok(".Person ( Person .name Str .age Num ) ;\n\n.person ( -- Person ) [ \"Ada\" 36 Person ] ::");
-    ok(".Person ( Person .name Str .age Num ) ;\n\n.older ( Person -- Person ) [ 37 >>age ] ::");
-    ok(".text ( -- Str ) [ \"ab\" ] ::");
-    ok(".StrMap ( a. ) *\n\n.hold ( (StrMap Num) -- (StrMap Num) ) [ dup drop ] ::");
+    ok(".data Person .name Str .age Num ;\n\n.def person ( -- Person ) \"Ada\" 36 Person ;");
+    ok(".data Person .name Str .age Num ;\n\n.def older ( Person -- Person ) 37 >>age ;");
+    ok(".def text ( -- Str ) \"ab\" ;");
+    ok(".foreign StrMap a ;\n\n.def hold ( (StrMap Num) -- (StrMap Num) ) dup drop ;");
     err(
-        ".bad ( -- (Array Num) ) [ < 1 \"a\" > ] ::",
+        ".def bad ( -- (Array Num) ) < 1 \"a\" > ;",
         "type mismatch: expected Num, found Str",
     );
     err(
-        ".Person ( Person .name Str .age Num ) ;\n\n.bad ( Person -- Person ) [ 1 >>city ] ::",
+        ".data Person .name Str .age Num ;\n\n.def bad ( Person -- Person ) 1 >>city ;",
         "Person has no field city",
     );
-    err(".Array ( a. Mk a ) ;", "cannot redefine builtin Array");
-    err(".bad ( Int Int -- Int ) [ iadd ] ::", "undefined word iadd");
+    err(".data Array a | Mk a ;", "cannot redefine builtin Array");
+    err(".def bad ( Int Int -- Int ) iadd ;", "undefined word iadd");
     err(
-        ".bad ( -- (Array Num) ) [ < 1 2 3 > [ dup drop ] amap ] ::",
+        ".def bad ( -- (Array Num) ) < 1 2 3 > [ dup drop ] amap ;",
         "undefined word amap",
     );
 }
 
 #[test]
 fn locals_are_captured_by_quotations() {
-    ok(".addToAll ( Num (Array Num) -- (Array Num) ) [\n  .xs : .n : xs [ n ] drop\n] ::\n");
-    ok(".curry ( a b c. a (a b -- c) -- (b -- c) ) [\n  .q : .x : [ x swap q call ]\n] ::\n");
-    ok(".both ( Int Int -- Int Int ) [ .x : .y : y x ] ::\n");
-    ok(".inner ( Int Int -- Int ) [\n  .n : .x : x [ .n : n ] call\n] ::\n\n.quoted ( a b. a b -- b a ) [ [ .y : .x : y x ] call ] ::\n\n.one ( a. a -- a ) [ [ .x : x ] call ] ::\n");
+    ok(".def addToAll ( Num (Array Num) -- (Array Num) )\n  .xs : .n : xs [ n ] drop ;\n");
+    ok(".def curry ( a b c. a (a b -- c) -- (b -- c) )\n  .q : .x : [ x swap q call ] ;\n");
+    ok(".def both ( Int Int -- Int Int ) .x : .y : y x ;\n");
+    ok(".def inner ( Int Int -- Int )\n  .n : .x : x [ .n : n ] call ;\n\n.def quoted ( a b. a b -- b a ) [ .y : .x : y x ] call ;\n\n.def one ( a. a -- a ) [ .x : x ] call ;\n");
     err(
-        ".bad ( Int Int -- Int ) [ .n : .n : n ] ::\n",
+        ".def bad ( Int Int -- Int ) .n : .n : n ;\n",
         "duplicate definition n",
     );
-    err(".bad ( -- Int ) [ .n : n ] ::\n", "stack underflow");
-    err(".bad ( Int -- Int ) [ -> n ] ::", "expected term");
-    err(".bad ( Int -- Int ) [ [ -> n ] ] ::", "expected term");
+    err(".def bad ( -- Int ) .n : n ;\n", "stack underflow");
+    err(".def bad ( Int -- Int ) -> n ;", "expected term");
+    err(".def bad ( Int -- Int ) [ -> n ] ;", "expected term");
 }
 
 #[test]
 fn synonyms_expand_and_newtypes_stay_nominal() {
-    ok(".Person ( Person .name Str .age Num ) ;\n.Human ( Person ) -\n\n.older ( Human -- Human ) [ 37 >>age ] ::\n");
-    ok(".Pair ( a b. Pair .left a .right b ) ;\n.Twin ( a. Pair a a ) -\n\n.id ( (Twin Int) -- (Pair Int Int) ) [ dup drop ] ::\n");
-    ok(".Alias ( Int ) -\n\n.use ( Alias -- Int ) [ dup drop ] ::\n");
-    ok(".Maybe ( a. Nothing | Just a ) ;\n.Answer ( Maybe Int ) -\n\n.get ( Answer -- Int ) [\n  Nothing -> drop 0n,\n  Just -> Just>>\n] ::\n");
-    ok(".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Person ( Person .name Str .age Num ) ;\n.Human ( Person ) -\n\n.eqHuman ( Human Human -- Bool ) [ drop drop true ] ::\n\n( Eq Human ) [ .eq eqHuman ] #\n\n.same ( Human Human -- Bool ) [ eq ] ::\n");
-    ok(".Person ( Person Str ) ;\n.Alias ( Person ) -\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqPerson ( Person Person -- Bool ) [ drop drop true ] ::\n\n( Eq Alias ) [ .eq eqPerson ] #\n");
-    ok(".Age ( Age Num ) ==\n\n.older ( Age -- Age ) [ Age -> Age>> Age ] ::\n");
-    ok(".Age ( Age Num ) ==\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqAge ( Age Age -- Bool ) [ drop drop true ] ::\n\n( Eq Age ) [ .eq eqAge ] #\n");
-    err(".A ( A ) -", "cyclic type A");
+    ok(".data Person .name Str .age Num ;\n.alias Human = Person ;\n\n.def older ( Human -- Human ) 37 >>age ;\n");
+    ok(".data Pair a b .left a .right b ;\n.alias Twin a = Pair a a ;\n\n.def id ( (Twin Int) -- (Pair Int Int) ) dup drop ;\n");
+    ok(".alias Alias = Int ;\n\n.def use ( Alias -- Int ) dup drop ;\n");
+    ok(".data Maybe a | Nothing | Just a ;\n.alias Answer = Maybe Int ;\n\n.def get ( Answer -- Int )\n  Nothing -> drop 0n,\n  Just -> Just>> ;\n");
+    ok(".class Eq a .eq ( a a -- Bool ) ;\n\n.data Person .name Str .age Num ;\n.alias Human = Person ;\n\n.def eqHuman ( Human Human -- Bool ) drop drop true ;\n\n.impl Eq Human .eq eqHuman ;\n\n.def same ( Human Human -- Bool ) eq ;\n");
+    ok(".data Person | Person Str ;\n.alias Alias = Person ;\n\n.class Eq a .eq ( a a -- Bool ) ;\n\n.def eqPerson ( Person Person -- Bool ) drop drop true ;\n\n.impl Eq Alias .eq eqPerson ;\n");
+    ok(".newtype Age = Num ;\n\n.def older ( Age -- Age ) Age -> Age>> Age ;\n");
+    ok(".newtype Age = Num ;\n\n.class Eq a .eq ( a a -- Bool ) ;\n\n.def eqAge ( Age Age -- Bool ) drop drop true ;\n\n.impl Eq Age .eq eqAge ;\n");
+    err(".alias A = A ;", "cyclic type A");
     err(
-        ".A ( Maybe A ) -\n\n.Maybe ( a. Nothing | Just a ) ;",
+        ".alias A = Maybe A ;\n\n.data Maybe a | Nothing | Just a ;",
         "cyclic type A",
     );
-    err(".A ( B ) -\n\n.B ( A ) -", "cyclic type A");
+    err(".alias A = B ;\n\n.alias B = A ;", "cyclic type A");
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.F ( Maybe ) -",
+        ".data Maybe a | Nothing | Just a ;\n\n.alias F = Maybe ;",
         "type constructor Maybe expects 1 argument",
     );
-    err(".Int ( Num ) -", "cannot redefine builtin Int");
+    err(".alias Int = Num ;", "cannot redefine builtin Int");
     err(
-        ".Person ( Person ) ;\n\n.Person ( Int ) -",
+        ".data Person | Person ;\n\n.alias Person = Int ;",
         "duplicate definition Person",
     );
-    err(".Pair ( a a. a ) -", "duplicate type variable a");
     err(
-        ".Age ( Age Num ) ==\n\n.bad ( Age -- Num ) [ dup drop ] ::\n",
+        ".newtype Age = Num ;\n\n.def bad ( Age -- Num ) dup drop ;\n",
         "type mismatch: expected Num, found Age",
     );
     err(
-        ".Pair ( Left Int | Right Int ) ==",
-        "newtype expects one constructor",
+        ".newtype Pair | Left Int | Right Int ;",
+        "expected ';'",
     );
-    err(".Unitish ( Unitish ) ==", "newtype expects one field");
+    err(".newtype Unitish | Unitish ;", "expected type");
     err(
-        ".Two ( Two .one Int .two Int ) ==",
-        "newtype expects one field",
+        ".newtype Two | Two .one Int .two Int ;",
+        "expected type",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Person ( Person .name Str .age Num ) ;\n.Human ( Person ) -\n\n.eqHuman ( Human Human -- Bool ) [ drop drop true ] ::\n\n.eqPerson ( Person Person -- Bool ) [ drop drop true ] ::\n\n( Eq Human ) [ .eq eqHuman ] #\n\n( Eq Person ) [ .eq eqPerson ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.data Person .name Str .age Num ;\n.alias Human = Person ;\n\n.def eqHuman ( Human Human -- Bool ) drop drop true ;\n\n.def eqPerson ( Person Person -- Bool ) drop drop true ;\n\n.impl Eq Human .eq eqHuman ;\n\n.impl Eq Person .eq eqPerson ;\n",
         "incoherent instance Eq Person",
     );
+    err(".alias Pair a a = a ;", "duplicate type variable a");
 }
 
 #[test]
 fn a_foreign_type_is_indexed_by_its_parameter() {
     ok("\
-.Hub ( a. ) *
+.foreign Hub a ;
 
-.make ( a. -- (Hub a) ) **
+.foreign make ( a. -- (Hub a) ) ;
 
-.pass ( (Hub a) -- (Hub a) ) [ .hub : hub ] ::
+.def pass ( (Hub a) -- (Hub a) ) .hub : hub ;
 
-.Tag ( a. .tag ( a -- Str ) ) &
+.class Tag a .tag ( a -- Str ) ;
 
-.tagHub ( a. (Hub a) -- Str ) [ drop \"hub\" ] ::
+.def tagHub ( a. (Hub a) -- Str ) drop \"hub\" ;
 
-( Tag (Hub a) ) [ .tag tagHub ] #
+.impl Tag (Hub a) .tag tagHub ;
 ");
     err(
-        ".Hub ( a. ) *\n\n.bad ( (Hub a) -- (Hub a) ) [ Listeners -> Listeners ] ::\n",
+        ".foreign Hub a ;\n\n.def bad ( (Hub a) -- (Hub a) ) Listeners -> Listeners ;\n",
         "constructor Listeners is not a constructor of Hub",
     );
     err(
         "\
-.Hub ( a. ) *
+.foreign Hub a ;
 
-.num ( -- (Hub Num) ) **
-.text ( -- (Hub Str) ) **
+.foreign num ( -- (Hub Num) ) ;
+.foreign text ( -- (Hub Str) ) ;
 
-.mix ( -- (Hub Num) ) [ text ] ::
+.def mix ( -- (Hub Num) ) text ;
 ",
         "type mismatch: expected Num, found Str",
     );
@@ -1627,10 +1589,10 @@ fn a_foreign_type_is_indexed_by_its_parameter() {
 
 #[test]
 fn braces_and_plus_are_not_syntax() {
-    err(".bad ( -- Str ) [ {} ] ::", "expected field name");
-    err(".bad ( Int -- Int ) [ +name ] ::", "unexpected character");
+    err(".def bad ( -- Str ) {} ;", "expected field name");
+    err(".def bad ( Int -- Int ) +name ;", "unexpected character");
     err(
-        ".Person ( Person .name Str .age Num ) ;\n\n.bad ( Person -- Person ) [ \"Paris\" +city ] ::",
+        ".data Person .name Str .age Num ;\n\n.def bad ( Person -- Person ) \"Paris\" +city ;",
         "unexpected character",
     );
 }
@@ -1638,34 +1600,34 @@ fn braces_and_plus_are_not_syntax() {
 #[test]
 fn record_construct_and_update_typecheck_and_reject_errors() {
     ok("\
-.Person ( Person .name Str .age Num .city Str ) ;
-.mk ( -- Person ) [ { \"Paris\" .city 30 .age \"Ada\" .name } Person ] ::
-.mkFromStack ( Str Num -- Person ) [ { .age .name \"Lyon\" .city } Person ] ::
-.upd ( Person -- Person ) [ { \"Grace\" .name dup age>> .age } >> ] ::
-.updPoly ( Person -- Person ) [ [ { \"Berlin\" .city } >> ] call ] ::
+.data Person .name Str .age Num .city Str ;
+.def mk ( -- Person ) { \"Paris\" .city 30 .age \"Ada\" .name } Person ;
+.def mkFromStack ( Str Num -- Person ) { .age .name \"Lyon\" .city } Person ;
+.def upd ( Person -- Person ) { \"Grace\" .name dup age>> .age } >> ;
+.def updPoly ( Person -- Person ) [ { \"Berlin\" .city } >> ] call ;
 ");
     err(
-        ".Person ( Person .name Str .age Num ) ;\n.bad ( -- Person ) [ { \"Ada\" .name } Person ] ::",
+        ".data Person .name Str .age Num ;\n.def bad ( -- Person ) { \"Ada\" .name } Person ;",
         "Person is missing field: age",
     );
     err(
-        ".Person ( Person .name Str .age Num ) ;\n.bad ( -- Person ) [ { \"Ada\" .name 1 .age 2 .extra } Person ] ::",
+        ".data Person .name Str .age Num ;\n.def bad ( -- Person ) { \"Ada\" .name 1 .age 2 .extra } Person ;",
         "Person has no field extra",
     );
     err(
-        ".Person ( Person .name Str .age Num ) ;\n.bad ( -- Person ) [ { \"Ada\" .name \"Bob\" .name } Person ] ::",
+        ".data Person .name Str .age Num ;\n.def bad ( -- Person ) { \"Ada\" .name \"Bob\" .name } Person ;",
         "duplicate field name",
     );
     err(
-        ".Person ( Person .name Str .age Num ) ;\n.bad ( -- Person ) [ { \"Ada\" .name \"notnum\" .age } Person ] ::",
+        ".data Person .name Str .age Num ;\n.def bad ( -- Person ) { \"Ada\" .name \"notnum\" .age } Person ;",
         "type mismatch: expected Num, found Str",
     );
     err(
-        ".Person ( Person .name Str .age Num ) ;\n.bad ( Person -- Person ) [ { \"notnum\" .age } >> ] ::",
+        ".data Person .name Str .age Num ;\n.def bad ( Person -- Person ) { \"notnum\" .age } >> ;",
         "type mismatch: expected Num, found Str",
     );
     err(
-        ".bad ( -- Str ) [ { \"Ada\" .name } ] ::",
+        ".def bad ( -- Str ) { \"Ada\" .name } ;",
         "expected constructor or '>>' after '}'",
     );
 }
@@ -1673,35 +1635,33 @@ fn record_construct_and_update_typecheck_and_reject_errors() {
 #[test]
 fn named_signature_parameters_check_and_reject_errors() {
     ok("\
-.Person ( Person .name Str .age Num ) ;
-.mk ( .name Str .age Num -- Person ) [ { name .name age .age } Person ] ::
-.mixed ( Str .age Num -- Person ) [ { .name age .age } Person ] ::
-.applyTwice ( a. .f ( a -- a ) a -- a ) [ f call f call ] ::
-.inQuote ( .x Num -- ( -- Num ) ) [ [ x ] ] ::
-.Maybe ( a. Nothing | Just a ) ;
-.withDefault ( a. .fallback a ( Maybe a ) -- a ) [
+.data Person .name Str .age Num ;
+.def mk ( .name Str .age Num -- Person ) { name .name age .age } Person ;
+.def mixed ( Str .age Num -- Person ) { .name age .age } Person ;
+.def applyTwice ( a. .f ( a -- a ) a -- a ) f call f call ;
+.def inQuote ( .x Num -- ( -- Num ) ) [ x ] ;
+.data Maybe a | Nothing | Just a ;
+.def withDefault ( a. .fallback a ( Maybe a ) -- a )
   Just -> Just>>,
-  Nothing -> drop fallback
-] ::
-.outer ( Num -- Num ) [
-  .inner ( .x Num -- Num ) [ x ] ::
-  inner
-] ::
+  Nothing -> drop fallback ;
+.def outer ( Num -- Num )
+  .def inner ( .x Num -- Num ) x ;
+  inner ;
 ");
     err(
-        ".bad ( .x Num .x Str -- Num ) [ x ] ::",
+        ".def bad ( .x Num .x Str -- Num ) x ;",
         "duplicate definition x",
     );
     err(
-        ".bad ( .dup Num -- Num ) [ dup ] ::",
+        ".def bad ( .dup Num -- Num ) dup ;",
         "cannot redefine builtin dup",
     );
     err(
-        ".bad ( .x Num -- Num ) [ 2 .x = x ] ::",
+        ".def bad ( .x Num -- Num ) 2 .x = x ;",
         "no variable x",
     );
     err(
-        ".bad ( .x Num -- Num ) [ drop x ] ::",
+        ".def bad ( .x Num -- Num ) drop x ;",
         "stack underflow",
     );
 }
@@ -1709,7 +1669,7 @@ fn named_signature_parameters_check_and_reject_errors() {
 #[test]
 fn imports_publish_synonym_names() {
     let provider = parse(
-        "( Person, Human, older ) @\n\n.Person ( Person .name Str .age Num ) ;\n.Human ( Person ) -\n\n.older ( Human -- Human ) [ 37 >>age ] ::\n",
+        "..data Person .name Str .age Num ;\n..alias Human = Person ;\n\n..def older ( Human -- Human ) 37 >>age ;\n",
         ParseMode::Source,
     )
     .unwrap();
@@ -1728,22 +1688,22 @@ fn imports_publish_synonym_names() {
             }],
         )
     };
-    check_import("\"Data/Person\" ( older, Human ) ~\n\n.use ( Human -- Human ) [ older ] ::\n")
+    check_import(".use \"Data/Person\" older Human ;\n\n.def use ( Human -- Human ) older ;\n")
         .unwrap();
     check_import(
-        "\"Data/Person\" .Person ~\n\n.use ( Person:Human -- Person:Human ) [ Person:older ] ::\n",
+        ".use \"Data/Person\" .Person ;\n\n.def use ( Person/Human -- Person/Human ) Person/older ;\n",
     )
     .unwrap();
     let missing =
-        check_import("\"Data/Person\" ( older ) ~\n\n.use ( Human -- Human ) [ older ] ::\n")
+        check_import(".use \"Data/Person\" older ;\n\n.def use ( Human -- Human ) older ;\n")
             .unwrap_err();
     assert_eq!(missing.message, "undefined type Human");
     let hidden =
-        check_import("\"Data/Person\" ( older, Human ) ~\n\n.use ( Person -- Person ) [ drop ] ::\n")
+        check_import(".use \"Data/Person\" older Human ;\n\n.def use ( Person -- Person ) drop ;\n")
             .unwrap_err();
     assert_eq!(hidden.message, "undefined type Person");
     let sneak = check_import(
-        "\"Data/Person\" ( older ) ~\n\n.Sneak ( Person ) -\n\n.use ( Sneak -- Sneak ) [ drop ] ::\n",
+        ".use \"Data/Person\" older ;\n\n.alias Sneak = Person ;\n\n.def use ( Sneak -- Sneak ) drop ;\n",
     )
     .unwrap_err();
     assert_eq!(sneak.message, "undefined type Person");
@@ -1751,85 +1711,85 @@ fn imports_publish_synonym_names() {
 
 #[test]
 fn clauses_match_literals_slots_and_nesting() {
-    ok(".toString ( Bool -- Str ) [\n  true -> drop \"true\",\n  false -> drop \"false\"\n] ::\n");
-    ok(".fact ( Int -- Int ) [\n  0n -> drop 1n,\n  _ ->\n] ::\n");
+    ok(".def toString ( Bool -- Str )\n  true -> drop \"true\",\n  false -> drop \"false\" ;\n");
+    ok(".def fact ( Int -- Int )\n  0n -> drop 1n,\n  _ -> ;\n");
     ok(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) ) [\n  Nothing _ -> drop2 Nothing,\n  Just _ -> [ Just>> ] dip call Just\n] ::\n\n.divInt ( Int Int -- (Maybe Int) ) [\n  _ 0n -> drop2 Nothing,\n  _ _ -> drop2 Nothing\n] ::\n\n.fromMaybe ( a. a (Maybe a) -- a ) [\n  _ Nothing -> drop,\n  _ Just -> Just>> nip\n] ::\n\n.flatten ( a. (Maybe (Maybe a)) -- (Maybe a) ) [\n  Nothing -> drop Nothing,\n  (Just Nothing) -> drop Nothing,\n  (Just (Just _)) -> Just>>\n] ::\n\n.fromJust ( (Maybe Int) -- Int ) [\n  Nothing -> drop 0n,\n  Just -> Just>>\n] ::\n\n.isJust ( a. (Maybe a) -- Bool ) [\n  Nothing -> drop false,\n  (Just _) -> drop true\n] ::\n",
+        ".data Maybe a | Nothing | Just a ;\n\n.def mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) )\n  Nothing _ -> drop2 Nothing,\n  Just _ -> [ Just>> ] dip call Just ;\n\n.def divInt ( Int Int -- (Maybe Int) )\n  _ 0n -> drop2 Nothing,\n  _ _ -> drop2 Nothing ;\n\n.def fromMaybe ( a. a (Maybe a) -- a )\n  _ Nothing -> drop,\n  _ Just -> Just>> nip ;\n\n.def flatten ( a. (Maybe (Maybe a)) -- (Maybe a) )\n  Nothing -> drop Nothing,\n  (Just Nothing) -> drop Nothing,\n  (Just (Just _)) -> Just>> ;\n\n.def fromJust ( (Maybe Int) -- Int )\n  Nothing -> drop 0n,\n  Just -> Just>> ;\n\n.def isJust ( a. (Maybe a) -- Bool )\n  Nothing -> drop false,\n  (Just _) -> drop true ;\n",
     );
-    ok(".addToAll ( Num (Array Num) -- (Array Num) ) [ .xs : .n : xs [ n ] drop ] ::\n");
-    ok(".id ( a. a -- a ) [ _ -> ] ::\n");
-    ok(".swapped ( a b. a b -- b a ) [ _ _ -> swap ] ::\n");
-    ok(".held ( a. a Bool -- a ) [ true -> drop, false -> drop ] ::\n");
+    ok(".def addToAll ( Num (Array Num) -- (Array Num) ) .xs : .n : xs [ n ] drop ;\n");
+    ok(".def id ( a. a -- a ) _ -> ;\n");
+    ok(".def swapped ( a b. a b -- b a ) _ _ -> swap ;\n");
+    ok(".def held ( a. a Bool -- a ) true -> drop, false -> drop ;\n");
     ok(
-        ".Pair ( a b. Pair .frs a .snd b ) ;\n\n.snd ( a b. (Pair a b) -- b ) [ (Pair _ _) -> Pair>> nip ] ::\n\n.both ( (Pair Bool Bool) -- Int ) [\n  (Pair true true) -> drop 1n,\n  (Pair true false) -> drop 2n,\n  (Pair false true) -> drop 3n,\n  (Pair false false) -> drop 4n\n] ::\n",
+        ".data Pair a b .frs a .snd b ;\n\n.def snd ( a b. (Pair a b) -- b ) (Pair _ _) -> Pair>> nip ;\n\n.def both ( (Pair Bool Bool) -- Int )\n  (Pair true true) -> drop 1n,\n  (Pair true false) -> drop 2n,\n  (Pair false true) -> drop 3n,\n  (Pair false false) -> drop 4n ;\n",
     );
     ok(
-        ".Age ( Age Num ) ==\n\n.years ( Age -- Num ) [ (Age _) -> Age>> ] ::\n\n.bare ( Age -- Num ) [ Age -> Age>> ] ::\n",
+        ".newtype Age = Num ;\n\n.def years ( Age -- Num ) (Age _) -> Age>> ;\n\n.def bare ( Age -- Num ) Age -> Age>> ;\n",
     );
-    ok(".bump ( Int -- Int ) [ 0n -> drop 1n, _ -> .n : [ n ] call ] ::\n");
+    ok(".def bump ( Int -- Int ) 0n -> drop 1n, _ -> .n : [ n ] call ;\n");
     err(
-        ".bad ( Int -- Int ) [ 0n -> drop 1n ] ::\n",
+        ".def bad ( Int -- Int ) 0n -> drop 1n ;\n",
         "non-exhaustive match: Int",
     );
     err(
-        ".bad ( Bool -- Int ) [ true -> drop 1n ] ::\n",
+        ".def bad ( Bool -- Int ) true -> drop 1n ;\n",
         "non-exhaustive match: false",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( (Maybe Int) -- Int ) [ Just -> Just>> ] ::\n",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( (Maybe Int) -- Int ) Just -> Just>> ;\n",
         "non-exhaustive match: Nothing",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( a. (Maybe (Maybe a)) -- Int ) [\n  Nothing -> drop 0n,\n  (Just Nothing) -> drop 0n\n] ::\n",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( a. (Maybe (Maybe a)) -- Int )\n  Nothing -> drop 0n,\n  (Just Nothing) -> drop 0n ;\n",
         "non-exhaustive match: Just Just",
     );
     err(
-        ".bad ( Bool -- Bool ) [\n  true -> ,\n  false -> ,\n  _ -> drop true\n] ::\n",
+        ".def bad ( Bool -- Bool )\n  true -> ,\n  false -> ,\n  _ -> drop true ;\n",
         "redundant pattern",
     );
     err(
-        ".bad ( Int -- Int ) [\n  0n -> drop 1n,\n  0n -> drop 2n,\n  _ ->\n] ::\n",
+        ".def bad ( Int -- Int )\n  0n -> drop 1n,\n  0n -> drop 2n,\n  _ -> ;\n",
         "redundant pattern",
     );
     err(
-        ".bad ( Bool -- Bool ) [\n  _ -> drop true,\n  true -> drop false\n] ::\n",
+        ".def bad ( Bool -- Bool )\n  _ -> drop true,\n  true -> drop false ;\n",
         "redundant pattern",
     );
     err(
-        ".bad ( Bool Bool -- Bool ) [\n  true -> drop,\n  false false -> drop2 false\n] ::\n",
+        ".def bad ( Bool Bool -- Bool )\n  true -> drop,\n  false false -> drop2 false ;\n",
         "expected 1 pattern",
     );
     err(
-        ".bad ( Bool Bool -- Bool ) [\n  true false -> drop2 true,\n  _ -> drop true\n] ::\n",
+        ".def bad ( Bool Bool -- Bool )\n  true false -> drop2 true,\n  _ -> drop true ;\n",
         "expected 2 patterns",
     );
-    err(".bad ( Int -- Int ) [ _ _ -> drop ] ::\n", "stack underflow");
+    err(".def bad ( Int -- Int ) _ _ -> drop ;\n", "stack underflow");
     err(
-        ".bad ( Bool -- Bool ) [ 0n -> drop true, _ -> ] ::\n",
+        ".def bad ( Bool -- Bool ) 0n -> drop true, _ -> ;\n",
         "type mismatch: expected Int, found Bool",
     );
     err(
-        ".bad ( a. a -- a ) [ 0n -> drop 0n, _ -> ] ::\n",
+        ".def bad ( a. a -- a ) 0n -> drop 0n, _ -> ;\n",
         "type mismatch: expected Int, found a",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( (Maybe Int) -- Int ) [\n  (Just) -> drop 0n,\n  Nothing -> drop 0n\n] ::\n",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( (Maybe Int) -- Int )\n  (Just) -> drop 0n,\n  Nothing -> drop 0n ;\n",
         "pattern Just needs a field name or ..",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( (Maybe Int) -- Int ) [ Foo -> drop 0n ] ::\n",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( (Maybe Int) -- Int ) Foo -> drop 0n ;\n",
         "constructor Foo is not a constructor of Maybe",
     );
     err(
-        ".bad ( Int -- Int ) [ Foo -> drop 0n, _ -> ] ::\n",
+        ".def bad ( Int -- Int ) Foo -> drop 0n, _ -> ;\n",
         "type mismatch: expected a data type, found Int",
     );
     err(
-        ".Pair ( a b. Pair .frs a .snd b ) ;\n\n.bad ( (Pair Int Int) -- Int ) [ (Pair x x) -> x ] ::\n",
+        ".data Pair a b .frs a .snd b ;\n\n.def bad ( (Pair Int Int) -- Int ) (Pair x x) -> x ;\n",
         "expected pattern",
     );
     err(
-        ".Age ( Age Num ) ==\n\n.bad ( Age -- Num ) [ (Age 0) -> drop 0 ] ::\n",
+        ".newtype Age = Num ;\n\n.def bad ( Age -- Num ) (Age 0) -> drop 0 ;\n",
         "non-exhaustive match: Age Num",
     );
 }
@@ -1837,10 +1797,10 @@ fn clauses_match_literals_slots_and_nesting() {
 #[test]
 fn a_branching_recursive_type_is_shared() {
     ok(
-        ".Tree ( Branch (Array Tree) | Left Tree | Right Tree | Leaf Str ) ;\n\n.label ( Tree -- Str ) [\n  (Branch _) -> drop \"\",\n  (Left (Leaf _)) -> Left>> Leaf>>,\n  (Left _) -> drop \"\",\n  (Right _) -> drop \"\",\n  (Leaf _) -> drop \"\"\n] ::\n",
+        ".data Tree | Branch (Array Tree) | Left Tree | Right Tree | Leaf Str ;\n\n.def label ( Tree -- Str )\n  (Branch _) -> drop \"\",\n  (Left (Leaf _)) -> Left>> Leaf>>,\n  (Left _) -> drop \"\",\n  (Right _) -> drop \"\",\n  (Leaf _) -> drop \"\" ;\n",
     );
     err(
-        ".Tree ( Branch (Array Tree) | Left Tree | Right Tree | Leaf Str ) ;\n\n.label ( Tree -- Str ) [ (Leaf _) -> Leaf>> ] ::\n",
+        ".data Tree | Branch (Array Tree) | Left Tree | Right Tree | Leaf Str ;\n\n.def label ( Tree -- Str ) (Leaf _) -> Leaf>> ;\n",
         "non-exhaustive match: Branch Array, Left Branch Array, Left Left Branch Array, Left Left Left Branch Array, Left Left Left Left Branch Array, Left Left Left Left Left Branch Array, Left Left Left Left Left Left Branch Array, Left Left Left Left Left Left Left Branch Array",
     );
 }
@@ -1854,7 +1814,7 @@ fn a_deep_constructor_is_covered() {
         pat = format!("(Mk {pat})");
     }
     ok(&format!(
-        ".Box ( a. Mk a ) ;\n\n.unwrap ( {ty} -- Int ) [ {pat} -> drop 0n ] ::\n"
+        ".data Box a | Mk a ;\n\n.def unwrap ( {ty} -- Int ) {pat} -> drop 0n ;\n"
     ));
     let mut deep_ty = "Int".to_string();
     let mut deep_pat = "_".to_string();
@@ -1863,10 +1823,10 @@ fn a_deep_constructor_is_covered() {
         deep_pat = format!("(Mk {deep_pat})");
     }
     err(
-        &format!(".Box ( a. Mk a ) ;\n\n.unwrap ( {deep_ty} -- Int ) [ {deep_pat} -> drop 0n ] ::\n"),
+        &format!(".data Box a | Mk a ;\n\n.def unwrap ( {deep_ty} -- Int ) {deep_pat} -> drop 0n ;\n"),
         "redundant pattern",
     );
-    ok(".Rec ( More Rec | Stop ) ;\n\n.kind ( Rec -- Int ) [ Stop -> drop 0n, (More _) -> drop 0n ] ::\n");
+    ok(".data Rec | More Rec | Stop ;\n\n.def kind ( Rec -- Int ) Stop -> drop 0n, (More _) -> drop 0n ;\n");
     let mut chain = String::from("Stop -> drop 0n");
     let mut nested = "Stop".to_string();
     for _ in 0..16 {
@@ -1878,7 +1838,7 @@ fn a_deep_constructor_is_covered() {
         missing = format!("More {missing}");
     }
     err(
-        &format!(".Rec ( More Rec | Stop ) ;\n\n.kind ( Rec -- Int ) [\n  {chain}\n] ::\n"),
+        &format!(".data Rec | More Rec | Stop ;\n\n.def kind ( Rec -- Int )\n  {chain} ;\n"),
         &format!("non-exhaustive match: {missing}"),
     );
 }
@@ -1886,39 +1846,39 @@ fn a_deep_constructor_is_covered() {
 #[test]
 fn array_patterns_match_a_fixed_length() {
     ok(
-        ".isEmpty ( (Array a) -- Bool ) [\n  <> -> drop true,\n  _ -> drop false\n] ::\n\n.takeFive ( (Array Int) -- (Array Int) ) [\n  < 0n 1n _ _ _ > -> ,\n  _ ->\n] ::\n\n.flags ( (Array Bool) -- Bool ) [\n  < true > -> drop true,\n  < false > -> drop false,\n  _ -> drop false\n] ::\n\n.Maybe ( a. Nothing | Just a ) ;\n\n.onlyJust ( (Array (Maybe Int)) -- Bool ) [\n  < (Just _) > -> drop true,\n  _ -> drop false\n] ::\n\n.nested ( (Array (Array Num)) -- Bool ) [\n  < < _ > > -> drop true,\n  _ -> drop false\n] ::\n\n.Ages ( Array Int ) -\n\n.oneAge ( Ages -- Int ) [\n  < 1n > -> drop 1n,\n  _ -> drop 0n\n] ::\n\n.pair ( (Array Int) Bool -- Bool ) [\n  < 0n > true -> drop2 true,\n  < 0n > false -> drop2 false,\n  _ _ -> drop2 false\n] ::\n",
+        ".def isEmpty ( (Array a) -- Bool )\n  <> -> drop true,\n  _ -> drop false ;\n\n.def takeFive ( (Array Int) -- (Array Int) )\n  < 0n 1n _ _ _ > -> ,\n  _ -> ;\n\n.def flags ( (Array Bool) -- Bool )\n  < true > -> drop true,\n  < false > -> drop false,\n  _ -> drop false ;\n\n.data Maybe a | Nothing | Just a ;\n\n.def onlyJust ( (Array (Maybe Int)) -- Bool )\n  < (Just _) > -> drop true,\n  _ -> drop false ;\n\n.def nested ( (Array (Array Num)) -- Bool )\n  < < _ > > -> drop true,\n  _ -> drop false ;\n\n.alias Ages = Array Int ;\n\n.def oneAge ( Ages -- Int )\n  < 1n > -> drop 1n,\n  _ -> drop 0n ;\n\n.def pair ( (Array Int) Bool -- Bool )\n  < 0n > true -> drop2 true,\n  < 0n > false -> drop2 false,\n  _ _ -> drop2 false ;\n",
     );
     err(
-        ".bad ( (Array Int) -- Int ) [ <> -> drop 0n ] ::\n",
+        ".def bad ( (Array Int) -- Int ) <> -> drop 0n ;\n",
         "non-exhaustive match: Array",
     );
     err(
-        ".bad ( (Array Int) -- Int ) [\n  < 0n > -> drop 0n,\n  < 0n > -> drop 1n,\n  _ -> drop 0n\n] ::\n",
+        ".def bad ( (Array Int) -- Int )\n  < 0n > -> drop 0n,\n  < 0n > -> drop 1n,\n  _ -> drop 0n ;\n",
         "redundant pattern",
     );
     err(
-        ".bad ( (Array Int) -- Int ) [\n  < _ > -> drop 0n,\n  < 0n > -> drop 0n,\n  _ -> drop 0n\n] ::\n",
+        ".def bad ( (Array Int) -- Int )\n  < _ > -> drop 0n,\n  < 0n > -> drop 0n,\n  _ -> drop 0n ;\n",
         "redundant pattern",
     );
     err(
-        ".bad ( (Array Bool) -- Bool ) [\n  < true > -> drop true,\n  < false > -> drop false,\n  < _ > -> drop false\n] ::\n",
+        ".def bad ( (Array Bool) -- Bool )\n  < true > -> drop true,\n  < false > -> drop false,\n  < _ > -> drop false ;\n",
         "redundant pattern",
     );
     err(
-        ".bad ( (Array Int) Bool -- Bool ) [\n  < _ > _ -> drop2 true,\n  < 0n > true -> drop2 false\n] ::\n",
+        ".def bad ( (Array Int) Bool -- Bool )\n  < _ > _ -> drop2 true,\n  < 0n > true -> drop2 false ;\n",
         "redundant pattern",
     );
-    ok(".wider ( (Array Int) -- Int ) [\n  < 0n > -> drop 0n,\n  < _ > -> drop 1n,\n  _ -> drop 0n\n] ::\n");
+    ok(".def wider ( (Array Int) -- Int )\n  < 0n > -> drop 0n,\n  < _ > -> drop 1n,\n  _ -> drop 0n ;\n");
     err(
-        ".bad ( (Array Int) -- Int ) [\n  < 0 > -> drop 0n,\n  _ -> drop 0n\n] ::\n",
+        ".def bad ( (Array Int) -- Int )\n  < 0 > -> drop 0n,\n  _ -> drop 0n ;\n",
         "type mismatch: expected Num, found Int",
     );
     err(
-        ".bad ( Int -- Int ) [ <> -> drop 0n, _ -> ] ::\n",
+        ".def bad ( Int -- Int ) <> -> drop 0n, _ -> ;\n",
         "type mismatch: expected (Array _), found Int",
     );
     err(
-        ".bad ( (Array Int) -- Int ) [ < a a > -> a, _ -> drop 0n ] ::\n",
+        ".def bad ( (Array Int) -- Int ) < a a > -> a, _ -> drop 0n ;\n",
         "expected pattern",
     );
 }
@@ -1926,10 +1886,10 @@ fn array_patterns_match_a_fixed_length() {
 #[test]
 fn one_head_can_implement_several_classes() {
     ok(
-        ".Box ( a. Mk a ) ;\n\n.Comparable ( a. .eq ( a a -- Bool ) ) &\n\n.Sortable ( a. .compare ( a a -- Bool ) ) &\n\n.eqBox ( (Box a) (Box a) -- Bool ) [ drop drop true ] ::\n\n.cmpBox ( (Box a) (Box a) -- Bool ) [ drop drop true ] ::\n\n( Comparable, Sortable (Box a) ) [ .eq eqBox .compare cmpBox ] #\n\n.useEq ( (Box Int) (Box Int) -- Bool ) [ eq ] ::\n\n.useCmp ( (Box Int) (Box Int) -- Bool ) [ compare ] ::\n",
+        ".data Box a | Mk a ;\n\n.class Comparable a .eq ( a a -- Bool ) ;\n\n.class Sortable a .compare ( a a -- Bool ) ;\n\n.def eqBox ( (Box a) (Box a) -- Bool ) drop drop true ;\n\n.def cmpBox ( (Box a) (Box a) -- Bool ) drop drop true ;\n\n.impl Comparable, Sortable (Box a) .eq eqBox .compare cmpBox ;\n\n.def useEq ( (Box Int) (Box Int) -- Bool ) eq ;\n\n.def useCmp ( (Box Int) (Box Int) -- Bool ) compare ;\n",
     );
     err(
-        ".Box ( a. Mk a ) ;\n\n.Comparable ( a. .eq ( a a -- Bool ) ) &\n\n.Mappable ( f. .map ( (f a) (a -- b) -- (f b) ) ) &\n\n.eqBox ( (Box a) (Box a) -- Bool ) [ drop drop true ] ::\n\n.mapBox ( (Box a) (a -- b) -- (Box b) ) [ drop Mk ] ::\n\n( Comparable, Mappable (Box a) ) [ .eq eqBox .map mapBox ] #\n",
+        ".data Box a | Mk a ;\n\n.class Comparable a .eq ( a a -- Bool ) ;\n\n.class Mappable f .map ( (f a) (a -- b) -- (f b) ) ;\n\n.def eqBox ( (Box a) (Box a) -- Bool ) drop drop true ;\n\n.def mapBox ( (Box a) (a -- b) -- (Box b) ) drop Mk ;\n\n.impl Comparable, Mappable (Box a) .eq eqBox .map mapBox ;\n",
         "kind mismatch: expected Type -> Type, found Type",
     );
 }
@@ -1937,14 +1897,14 @@ fn one_head_can_implement_several_classes() {
 #[test]
 fn an_instance_word_must_cover_the_method() {
     err(
-        ".Pair ( a b. Pair .frs a .snd b ) ;\n\n.Mappable ( f. .map ( (f a) (a -- b) -- (f b) ) ) &\n\n.mapLeft ( (Pair a b) (a -- c) -- (Pair c b) ) [ [ Pair>> ] dip swap [ call ] dip Pair ] ::\n\n( Mappable (Pair a) ) [ .map mapLeft ] #\n",
+        ".data Pair a b .frs a .snd b ;\n\n.class Mappable f .map ( (f a) (a -- b) -- (f b) ) ;\n\n.def mapLeft ( (Pair a b) (a -- c) -- (Pair c b) ) [ Pair>> ] dip swap [ call ] dip Pair ;\n\n.impl Mappable (Pair a) .map mapLeft ;\n",
         "Mappable (Pair a) method map: type mismatch: expected _, found a",
     );
     ok(
-        ".Pair ( a b. Pair .frs a .snd b ) ;\n\n.Mappable ( f. .map ( (f a) (a -- b) -- (f b) ) ) &\n\n.mapRight ( (Pair a b) (b -- c) -- (Pair a c) ) [ [ Pair>> ] dip call Pair ] ::\n\n( Mappable (Pair a) ) [ .map mapRight ] #\n\n.use ( (Pair Int Str) (Str -- Bool) -- (Pair Int Bool) ) [ map ] ::\n",
+        ".data Pair a b .frs a .snd b ;\n\n.class Mappable f .map ( (f a) (a -- b) -- (f b) ) ;\n\n.def mapRight ( (Pair a b) (b -- c) -- (Pair a c) ) [ Pair>> ] dip call Pair ;\n\n.impl Mappable (Pair a) .map mapRight ;\n\n.def use ( (Pair Int Str) (Str -- Bool) -- (Pair Int Bool) ) map ;\n",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.Comparable ( a. .eq ( a a -- Bool ) ) &\n\n.Mappable ( f. .map ( (f a) (a -- b) -- (f b) ) ) &\n\n.mapCmp ( Comparable b => (Maybe a) (a -- b) -- (Maybe b) ) [ drop drop Nothing ] ::\n\n( Mappable Maybe ) [ .map mapCmp ] #\n",
+        ".data Maybe a | Nothing | Just a ;\n\n.class Comparable a .eq ( a a -- Bool ) ;\n\n.class Mappable f .map ( (f a) (a -- b) -- (f b) ) ;\n\n.def mapCmp ( Comparable b => (Maybe a) (a -- b) -- (Maybe b) ) drop drop Nothing ;\n\n.impl Mappable Maybe .map mapCmp ;\n",
         "Mappable Maybe method map: ambiguous constraint Comparable b",
     );
 }
@@ -1952,136 +1912,134 @@ fn an_instance_word_must_cover_the_method() {
 #[test]
 fn a_superclass_constraint_brings_the_method() {
     ok(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Ord ( a. Eq a => .compare ( a a -- Bool ) ) &\n\n.Sort ( a. Ord a => .sort ( a -- a ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n.cmpInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n.sortInt ( Int -- Int ) [ dup drop ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n( Ord Int ) [ .compare cmpInt ] #\n\n( Sort Int ) [ .sort sortInt ] #\n\n.both ( Sort a => a a -- Bool ) [ eq ] ::\n\n.use ( Int Int -- Bool ) [ both ] ::\n\n.exact ( Eq a, Ord a => a a -- Bool ) [ eq ] ::\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.class Eq a => Ord a .compare ( a a -- Bool ) ;\n\n.class Ord a => Sort a .sort ( a -- a ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.def cmpInt ( Int Int -- Bool ) drop drop true ;\n\n.def sortInt ( Int -- Int ) dup drop ;\n\n.impl Eq Int .eq eqInt ;\n\n.impl Ord Int .compare cmpInt ;\n\n.impl Sort Int .sort sortInt ;\n\n.def both ( Sort a => a a -- Bool ) eq ;\n\n.def use ( Int Int -- Bool ) both ;\n\n.def exact ( Eq a, Ord a => a a -- Bool ) eq ;\n",
     );
     ok(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Show ( a. .show ( a -- Str ) ) &\n\n.Both ( a. Eq a, Show a => .id ( a -- a ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n.showInt ( Int -- Str ) [ drop \"n\" ] ::\n\n.idInt ( Int -- Int ) [ dup drop ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n( Show Int ) [ .show showInt ] #\n\n( Both Int ) [ .id idInt ] #\n\n.both ( Both a => a a -- Bool ) [ eq ] ::\n\n.shown ( Both a => a -- Str ) [ show ] ::\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.class Show a .show ( a -- Str ) ;\n\n.class Eq a, Show a => Both a .id ( a -- a ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.def showInt ( Int -- Str ) drop \"n\" ;\n\n.def idInt ( Int -- Int ) dup drop ;\n\n.impl Eq Int .eq eqInt ;\n\n.impl Show Int .show showInt ;\n\n.impl Both Int .id idInt ;\n\n.def both ( Both a => a a -- Bool ) eq ;\n\n.def shown ( Both a => a -- Str ) show ;\n",
     );
     ok(
-        ".Box ( a. Mk a ) ;\n\n.Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Ord ( a. Eq a => .compare ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n.eqBox ( Eq a => (Box a) (Box a) -- Bool ) [ drop drop true ] ::\n\n.cmpBox ( (Box a) (Box a) -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n( Eq (Box a) ) [ .eq eqBox ] #\n\n( Ord (Box a) ) [ .compare cmpBox ] #\n\n.both ( Ord (Box a) => (Box a) (Box a) -- Bool ) [ eq ] ::\n\n.use ( (Box Int) (Box Int) -- Bool ) [ both ] ::\n",
+        ".data Box a | Mk a ;\n\n.class Eq a .eq ( a a -- Bool ) ;\n\n.class Eq a => Ord a .compare ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.def eqBox ( Eq a => (Box a) (Box a) -- Bool ) drop drop true ;\n\n.def cmpBox ( (Box a) (Box a) -- Bool ) drop drop true ;\n\n.impl Eq Int .eq eqInt ;\n\n.impl Eq (Box a) .eq eqBox ;\n\n.impl Ord (Box a) .compare cmpBox ;\n\n.def both ( Ord (Box a) => (Box a) (Box a) -- Bool ) eq ;\n\n.def use ( (Box Int) (Box Int) -- Bool ) both ;\n",
     );
     ok(
-        ".Liftable ( m. .pure ( a -- (m a) ) ) &\n\n.Chainable ( m. .bind ( (m a) (a -- (m b)) -- (m b) ) ) &\n\n.step ( Liftable m, Chainable m => a (a -- (m b)) -- (m b) ) [ swap pure swap bind ] ::\n\n.step2 ( Liftable m => Chainable m => a (a -- (m b)) -- (m b) ) [ swap pure swap bind ] ::\n",
+        ".class Liftable m .pure ( a -- (m a) ) ;\n\n.class Chainable m .bind ( (m a) (a -- (m b)) -- (m b) ) ;\n\n.def step ( Liftable m, Chainable m => a (a -- (m b)) -- (m b) ) swap pure swap bind ;\n\n.def step2 ( Liftable m => Chainable m => a (a -- (m b)) -- (m b) ) swap pure swap bind ;\n",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Ord ( a. Eq a => .compare ( a a -- Bool ) ) &\n\n.cmpInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Ord Int ) [ .compare cmpInt ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.class Eq a => Ord a .compare ( a a -- Bool ) ;\n\n.def cmpInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Ord Int .compare cmpInt ;\n",
         "Ord Int has no instance for Eq Int",
     );
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Ord ( a. Eq a => .compare ( a a -- Bool ) ) &\n\n.cmp ( a a -- Bool ) [ drop drop true ] ::\n\n( Ord a ) [ .compare cmp ] #\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.class Eq a => Ord a .compare ( a a -- Bool ) ;\n\n.def cmp ( a a -- Bool ) drop drop true ;\n\n.impl Ord a .compare cmp ;\n",
         "Ord a has no instance for Eq a",
     );
     ok("\
-.Mappable ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
+.class Mappable f .map ( (f a) (a -- b) -- (f b) ) ;
 
-.Sequenceable ( f. Mappable f => ) &
+.class Mappable f => Sequenceable f ;
 
-.Box ( a. Mk a ) ;
+.data Box a | Mk a ;
 
-.mapBox ( (Box a) (a -- b) -- (Box b) ) [
-  [ Mk>> ] dip call Mk
-] ::
+.def mapBox ( (Box a) (a -- b) -- (Box b) )
+  [ Mk>> ] dip call Mk ;
 
-( Mappable Box ) [ .map mapBox ] #
+.impl Mappable Box .map mapBox ;
 
-( Sequenceable Box ) #
+.impl Sequenceable Box ;
 
-.use ( Sequenceable f => (f Int) (Int -- Bool) -- (f Bool) ) [ map ] ::
+.def use ( Sequenceable f => (f Int) (Int -- Bool) -- (f Bool) ) map ;
 ");
     ok("\
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.Law ( a. Eq a => ) &
+.class Eq a => Law a ;
 
-.eqInt ( Int Int -- Bool ) [ drop drop true ] ::
+.def eqInt ( Int Int -- Bool ) drop drop true ;
 
-( Eq Int ) [ .eq eqInt ] #
+.impl Eq Int .eq eqInt ;
 
-( Law Int ) #
+.impl Law Int ;
 
-.use ( Law a => a a -- Bool ) [ eq ] ::
+.def use ( Law a => a a -- Bool ) eq ;
 ");
     err(
         "\
-.Wrappable ( f. .wrap ( a -- (f a) ) ) &
+.class Wrappable f .wrap ( a -- (f a) ) ;
 
-.Box ( a. Mk a ) ;
+.data Box a | Mk a ;
 
-.wrapBox ( a -- (Box a) ) [ Mk ] ::
+.def wrapBox ( a -- (Box a) ) Mk ;
 
-( Wrappable Box ) [ .wrap wrapBox ] #
+.impl Wrappable Box .wrap wrapBox ;
 
-.Walk ( t. .step ( f a. Wrappable f => (t a) -- (f (t a)) ) ) &
+.class Walk t .step ( f a. Wrappable f => (t a) -- (f (t a)) ) ;
 
-.stepBox ( f a. (Box a) -- (f (Box a)) ) [ drop Mk ] ::
+.def stepBox ( f a. (Box a) -- (f (Box a)) ) drop Mk ;
 
-( Walk Box ) [ .step stepBox ] #
+.impl Walk Box .step stepBox ;
 ",
         "Walk Box method step: type mismatch: expected Wrappable f, found no constraint",
     );
     err(
         "\
-.Eq ( a. Eq a => .eq ( a a -- Bool ) ) &
+.class Eq a => Eq a .eq ( a a -- Bool ) ;
 ",
         "cyclic superclass: Eq",
     );
     err(
         "\
-.Ord ( a. Missing a => .compare ( a a -- Bool ) ) &
+.class Missing a => Ord a .compare ( a a -- Bool ) ;
 ",
         "undefined class Missing",
     );
     err(
         "\
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.Ord ( a. Eq b => .compare ( a a -- Bool ) ) &
+.class Eq b => Ord a .compare ( a a -- Bool ) ;
 ",
         "type variable b is not quantified",
     );
     err(
         "\
-.Mappable ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
+.class Mappable f .map ( (f a) (a -- b) -- (f b) ) ;
 
-.Bad ( f. Mappable f => .id ( f -- f ) ) &
+.class Mappable f => Bad f .id ( f -- f ) ;
 ",
         "kind mismatch: expected Type -> Type, found Type",
     );
     err(
         "\
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.Ord ( a. Eq a, Eq a => .compare ( a a -- Bool ) ) &
+.class Eq a, Eq a => Ord a .compare ( a a -- Bool ) ;
 ",
         "duplicate definition Eq",
     );
     ok("\
-.Mappable ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
+.class Mappable f .map ( (f a) (a -- b) -- (f b) ) ;
 
-.Left ( f. Mappable f => ) &
+.class Mappable f => Left f ;
 
-.Right ( f. Mappable f => ) &
+.class Mappable f => Right f ;
 
-.Both ( f. Left f, Right f => ) &
+.class Left f, Right f => Both f ;
 
-.Box ( a. Mk a ) ;
+.data Box a | Mk a ;
 
-.mapBox ( (Box a) (a -- b) -- (Box b) ) [
-  [ Mk>> ] dip call Mk
-] ::
+.def mapBox ( (Box a) (a -- b) -- (Box b) )
+  [ Mk>> ] dip call Mk ;
 
-( Mappable Box ) [ .map mapBox ] #
+.impl Mappable Box .map mapBox ;
 
-( Left Box ) #
+.impl Left Box ;
 
-( Right Box ) #
+.impl Right Box ;
 
-( Both Box ) #
+.impl Both Box ;
 
-.use ( Both f => (f Int) (Int -- Bool) -- (f Bool) ) [ map ] ::
+.def use ( Both f => (f Int) (Int -- Bool) -- (f Bool) ) map ;
 ");
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.Ord ( a. Eq a => .compare ( a a -- Bool ) ) &\n\n.Show ( a. Eq a => .show ( a -- Str ) ) &\n\n.bad ( Ord a, Show a => a a -- Bool ) [ eq ] ::\n",
+        ".class Eq a .eq ( a a -- Bool ) ;\n\n.class Eq a => Ord a .compare ( a a -- Bool ) ;\n\n.class Eq a => Show a .show ( a -- Str ) ;\n\n.def bad ( Ord a, Show a => a a -- Bool ) eq ;\n",
         "incoherent instance",
     );
 }
@@ -2089,67 +2047,65 @@ fn a_superclass_constraint_brings_the_method() {
 #[test]
 fn a_place_reads_writes_and_binds() {
     ok("\
-10 .base ( Num ) :
+.var base ( Num ) 10 ;
 
-.seed ( -- Num ) [ base ] ::
+.def seed ( -- Num ) base ;
 
-seed .scale ( Num ) :
+.var scale ( Num ) seed ;
 
-.read ( -- Num ) [ base ] ::
+.def read ( -- Num ) base ;
 
-.write ( Num -- ) [ .base = ] ::
+.def write ( Num -- ) .base = ;
 
-.poke ( Num -- Num ) [
+.def poke ( Num -- Num )
   .base =
   4 .base =
-  base
-] ::
+  base ;
 
-.nest ( -- Num ) [
+.def nest ( -- Num )
   20 .base :
   3 .scale :
-  base
-] ::
+  base ;
 ");
-    err("base .base ( Num ) :\n", "variable base is not ready");
+    err(".var base ( Num ) base ;\n", "variable base is not ready");
     err(
-        "read .early ( Num ) :\n\n.read ( -- Num ) [ early ] ::\n",
+        ".var early ( Num ) read ;\n\n.def read ( -- Num ) early ;\n",
         "variable early is not ready",
     );
     err(
-        ".read ( -- Num ) [ later ] ::\n\nread .early ( Num ) :\n\n1 .later ( Num ) :\n",
+        ".def read ( -- Num ) later ;\n\n.var early ( Num ) read ;\n\n.var later ( Num ) 1 ;\n",
         "variable later is not ready",
     );
     err(
-        ".mid ( -- Num ) [ read ] ::\n\n.read ( -- Num ) [ early ] ::\n\nmid .early ( Num ) :\n",
+        ".def mid ( -- Num ) read ;\n\n.def read ( -- Num ) early ;\n\n.var early ( Num ) mid ;\n",
         "variable early is not ready",
     );
     ok("\
-1 .base ( Num ) :
+.var base ( Num ) 1 ;
 
-.read ( -- Num ) [ base ] ::
+.def read ( -- Num ) base ;
 
-read .early ( Num ) :
+.var early ( Num ) read ;
 ");
     err(
-        "[ base ] call .base ( Num ) :\n",
+        ".var base ( Num ) [ base ] call ;\n",
         "variable base is not ready",
     );
     err(
-        "1 .base = 0 .base ( Num ) :\n",
+        ".run 1 .base = ;\n.var base ( Num ) 0 ;\n",
         "variable base is not ready",
     );
     err(
-        "scale .base ( Num ) :\n\n1 .scale ( Num ) :\n",
+        ".var base ( Num ) scale ;\n\n.var scale ( Num ) 1 ;\n",
         "variable scale is not ready",
     );
-    err(".w ( Num -- ) [ .missing = ] ::\n", "no variable missing");
-    err("0 .base ( a ) :\n", "type variable a is not quantified");
+    err(".def w ( Num -- ) .missing = ;\n", "no variable missing");
+    err(".var base ( a ) 0 ;\n", "type variable a is not quantified");
 }
 
 #[test]
 fn an_imported_place_opens_its_writer_and_binder() {
-    let provider = parse("( base ) @\n\n10 .base ( Num ) :\n", ParseMode::Source).unwrap();
+    let provider = parse("..var base ( Num ) 10 ;\n", ParseMode::Source).unwrap();
     let known = vec![super::KnownModule::new("Lib".to_string(), provider.clone())];
     let check_import = |source: &str| {
         let module = parse(source, ParseMode::Source).unwrap();
@@ -2162,205 +2118,196 @@ fn an_imported_place_opens_its_writer_and_binder() {
             }],
         )
     };
-    check_import("\"Lib\" ( base ) ~\n\n.use ( Num -- Num ) [ .base = base ] ::\n").unwrap();
-    check_import("\"Lib\" ( base .floor ) ~\n\n.use ( Num -- Num ) [ .floor = floor ] ::\n")
+    check_import(".use \"Lib\" base ;\n\n.def use ( Num -- Num ) .base = base ;\n").unwrap();
+    check_import(".use \"Lib\" base .floor ;\n\n.def use ( Num -- Num ) .floor = floor ;\n")
         .unwrap();
-    check_import("\"Lib\" .Box ~\n\n.use ( Num -- Num ) [ .Box:base = Box:base ] ::\n").unwrap();
-    check_import("\"Lib\" ~\n\n.use ( Num -- Num ) [ .base = base ] ::\n").unwrap();
-    let missing = check_import("\"Lib\" () ~\n\n.use ( Num -- ) [ .base = ] ::\n").unwrap_err();
+    check_import(".use \"Lib\" .Box ;\n\n.def use ( Num -- Num ) .Box/base = Box/base ;\n").unwrap();
+    check_import(".use \"Lib\" * ;\n\n.def use ( Num -- Num ) .base = base ;\n").unwrap();
+    let missing = check_import(".use \"Lib\" ;\n\n.def use ( Num -- ) .base = ;\n").unwrap_err();
     assert_eq!(missing.message, "no variable base");
 }
 
 #[test]
 fn quotation_arithmetic_follows_signatures() {
     // Row-polymorphic quotations survive dup / keep / dip / cons at multiple depths.
-    ok(".dupKeep ( a (a -- Bool) -- a (a -- Bool) Bool a ) [ dup2 keep ] ::");
-    ok(".dupCons ( Num -- ( -- Num ) ( -- Num Num ) ) [ [ 1 ] dup rot swap cons ] ::");
-    ok(".dupConsCall ( a (a -- Bool) -- ( -- Bool ) Bool ) [ cons dup call ] ::");
-    ok(".dupConsTwice ( a (a -- Bool) -- Bool Bool ) [ cons dup call swap call ] ::");
-    ok(".nestedCall ( a b. a (a -- b) -- b ) [ [ [ call ] call ] call ] ::");
-    ok(".compose ( a b c. (a -- b) (b -- c) -- (a -- c) ) [ .g : .f : [ f call g call ] ] ::");
-    ok(".composeCons ( a b c. (a -- b) (b -- c) -- (a -- c) ) [ [ [ call ] dip call ] cons cons ] ::");
-    ok(".higher ( a b. ((a -- b) -- b) (a -- b) -- b ) [ swap call ] ::\n\n.nadd ( Num Num -- Num ) **\n.useHigher ( -- Num ) [ [ 1 swap call ] [ 2 nadd ] higher ] ::");
+    ok(".def dupKeep ( a (a -- Bool) -- a (a -- Bool) Bool a ) dup2 keep ;");
+    ok(".def dupCons ( Num -- ( -- Num ) ( -- Num Num ) ) [ 1 ] dup rot swap cons ;");
+    ok(".def dupConsCall ( a (a -- Bool) -- ( -- Bool ) Bool ) cons dup call ;");
+    ok(".def dupConsTwice ( a (a -- Bool) -- Bool Bool ) cons dup call swap call ;");
+    ok(".def nestedCall ( a b. a (a -- b) -- b ) [ [ call ] call ] call ;");
+    ok(".def compose ( a b c. (a -- b) (b -- c) -- (a -- c) ) .g : .f : [ f call g call ] ;");
+    ok(".def composeCons ( a b c. (a -- b) (b -- c) -- (a -- c) ) [ [ call ] dip call ] cons cons ;");
+    ok(".def higher ( a b. ((a -- b) -- b) (a -- b) -- b ) swap call ;\n\n.foreign nadd ( Num Num -- Num ) ;\n.def useHigher ( -- Num ) [ 1 swap call ] [ 2 nadd ] higher ;");
 
     // Framing: a narrower polymorphic quotation satisfies a wider frame, never the reverse.
-    ok(".dropAsNip ( -- (Num Num -- Num) ) [ [ drop ] ] ::");
-    ok(".liftParam ( (Num -- ) -- (Num Num -- Num) ) [ dup drop ] ::");
-    ok(".liftBoth ( -- (Num -- ) (Num Num -- Num) ) [ [ drop ] dup ] ::");
-    ok(".liftQuote ( Num -- (Num -- Num Num) ) [ quote ] ::");
-    ok(".closedFromPoly ( (Num -- Num) -- ( . Num -- . Num ) ) [ dup drop ] ::");
-    err(".bad ( -- (Num -- ) ) [ [ nip ] ] ::", "stack underflow");
+    ok(".def dropAsNip ( -- (Num Num -- Num) ) [ drop ] ;");
+    ok(".def liftParam ( (Num -- ) -- (Num Num -- Num) ) dup drop ;");
+    ok(".def liftBoth ( -- (Num -- ) (Num Num -- Num) ) [ drop ] dup ;");
+    ok(".def liftQuote ( Num -- (Num -- Num Num) ) quote ;");
+    ok(".def closedFromPoly ( (Num -- Num) -- ( . Num -- . Num ) ) dup drop ;");
+    err(".def bad ( -- (Num -- ) ) [ nip ] ;", "stack underflow");
     err(
-        ".bad ( (Num Num -- Num) -- (Num -- ) ) [ dup drop ] ::",
+        ".def bad ( (Num Num -- Num) -- (Num -- ) ) dup drop ;",
         "stack underflow",
     );
     err(
-        ".takesDrop ( (Num -- ) -- Unit ) **\n.bad ( -- Unit ) [ [ nip ] takesDrop ] ::",
+        ".foreign takesDrop ( (Num -- ) -- Unit ) ;\n.def bad ( -- Unit ) [ nip ] takesDrop ;",
         "stack underflow",
     );
     err(
-        ".bad ( ( . Num -- . Num ) -- (Num -- Num) ) [ dup drop ] ::",
+        ".def bad ( ( . Num -- . Num ) -- (Num -- Num) ) dup drop ;",
         "type mismatch: expected ., found .._",
     );
 
     // Symmetric join in `if` and arrays, without mutating a retained `dup` copy.
-    ok(".join1 ( Bool -- (Num Num -- Num) ) [ [ [ drop ] ] [ [ nip ] ] if ] ::");
-    ok(".join2 ( Bool -- (Num Num -- Num) ) [ [ [ nip ] ] [ [ drop ] ] if ] ::");
+    ok(".def join1 ( Bool -- (Num Num -- Num) ) [ [ drop ] ] [ [ nip ] ] if ;");
+    ok(".def join2 ( Bool -- (Num Num -- Num) ) [ [ nip ] ] [ [ drop ] ] if ;");
     err(
-        ".badJoin ( Bool -- (Num -- ) ) [ [ [ nip ] ] [ [ drop ] ] if ] ::",
+        ".def badJoin ( Bool -- (Num -- ) ) [ [ nip ] ] [ [ drop ] ] if ;",
         "stack underflow",
     );
-    ok(".keepDup ( Bool -- (Num -- ) (Num Num -- Num) ) [ [ drop ] dup rot [ drop [ nip ] ] [ ] if ] ::");
-    ok(".arr1 ( -- (Array (Num Num -- Num)) ) [ < [ drop ] [ nip ] > ] ::");
-    ok(".arr2 ( -- (Array (Num Num -- Num)) ) [ < [ nip ] [ drop ] > ] ::");
+    ok(".def keepDup ( Bool -- (Num -- ) (Num Num -- Num) ) [ drop ] dup rot [ drop [ nip ] ] [ ] if ;");
+    ok(".def arr1 ( -- (Array (Num Num -- Num)) ) < [ drop ] [ nip ] > ;");
+    ok(".def arr2 ( -- (Array (Num Num -- Num)) ) < [ nip ] [ drop ] > ;");
 
     // Deferred field access inside quotations (chained, returned, mapped, updated).
-    ok(".Person ( Person .name Str .age Num ) ;\n.Box ( Box .inner Person .tag Num ) ;\n.amap ( (Array a) (a -- b) -- (Array b) ) **\n.nadd ( Num Num -- Num ) **\n.chain ( Box -- Str ) [ [ inner>> name>> ] call ] ::\n.getter ( -- (Person -- Str) ) [ [ name>> ] ] ::\n.names ( (Array Person) -- (Array Str) ) [ [ name>> ] amap ] ::\n.bump ( Person -- Person ) [ [ dup age>> 1 nadd >>age ] call ] ::");
+    ok(".data Person .name Str .age Num ;\n.data Box .inner Person .tag Num ;\n.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;\n.foreign nadd ( Num Num -- Num ) ;\n.def chain ( Box -- Str ) [ inner>> name>> ] call ;\n.def getter ( -- (Person -- Str) ) [ name>> ] ;\n.def names ( (Array Person) -- (Array Str) ) [ name>> ] amap ;\n.def bump ( Person -- Person ) [ dup age>> 1 nadd >>age ] call ;");
 
     // Uninstantiated `[ call ]` still fails arity check.
     err(
-        ".bad ( ..s -- ..s ) [ [ call ] drop ] ::",
+        ".def bad ( ..s -- ..s ) [ call ] drop ;",
         "quotation arity is not known",
     );
     err(
-        ".bad ( ..s (..s -- ..t) -- ..t ) [ call ] ::",
+        ".def bad ( ..s (..s -- ..t) -- ..t ) call ;",
         "quotation arity is not known",
     );
 
     // Two branches calling HOFs that require row-polymorphic quotations do not leak skolems.
     ok("\
-.runA ( (Array a) (a -- b) Num Num -- (Array b) ) **
-.runB ( (Array a) (a -- b) Num -- (Array b) ) **
-.chooseRun ( (Array a) (a -- b) Num Bool -- (Array b) ) [
-  [ 0 swap runA ] [ runB ] if
-] ::
-.arrayRun ( -- (Array ((Array Num) (Num -- Num) Num -- (Array Num))) ) [
-  < [ 0 swap runA ] [ runB ] >
-] ::
+.foreign runA ( (Array a) (a -- b) Num Num -- (Array b) ) ;
+.foreign runB ( (Array a) (a -- b) Num -- (Array b) ) ;
+.def chooseRun ( (Array a) (a -- b) Num Bool -- (Array b) )
+  [ 0 swap runA ] [ runB ] if ;
+.def arrayRun ( -- (Array ((Array Num) (Num -- Num) Num -- (Array Num))) )
+  < [ 0 swap runA ] [ runB ] > ;
 ");
 
     // Self-referential and higher-rank quotations defer until their consumer shapes the stack.
     ok("\
-.loop ( a (a -- Bool) (a -- a) -- a ) [
+.def loop ( a (a -- Bool) (a -- a) -- a )
   [ dup2 call ] dip swap
   [ swapd [ call ] keep swapd loop ]
-  [ drop2 ] if
-] ::
+  [ drop2 ] if ;
 
-.dupCallFn ( -- (( -- Bool ) -- ( -- Bool ) Bool) ) [
-  [ dup call ]
-] ::
+.def dupCallFn ( -- (( -- Bool ) -- ( -- Bool ) Bool) )
+  [ dup call ] ;
 
-.nestedDefer ( -- Bool ) [
-  [ true ] 1 [ [ dup call ] dip ] call drop nip
-] ::
+.def nestedDefer ( -- Bool )
+  [ true ] 1 [ [ dup call ] dip ] call drop nip ;
 ");
-    err(".badSelf ( -- ) [ [ dup call ] drop ] ::", "occurs check failed");
+    err(".def badSelf ( -- ) [ dup call ] drop ;", "occurs check failed");
     err(
-        ".badNestedSelf ( -- ) [ [ [ dup call ] dip ] drop ] ::",
+        ".def badNestedSelf ( -- ) [ [ dup call ] dip ] drop ;",
         "occurs check failed",
     );
     err(
-        ".badSelfReturn ( -- (( -- Bool ) -- Bool) ) [ [ dup call ] ] ::",
+        ".def badSelfReturn ( -- (( -- Bool ) -- Bool) ) [ dup call ] ;",
         "occurs check failed",
     );
 }
 
 #[test]
 fn constructor_unpack_and_instance_context() {
-    // Full Sum newtype monoid with `( Number a => Semigroup, Monoid (Sum a) ) ... #` and `Sum>>`.
+    // Full Sum newtype monoid with `.impl Number a => Semigroup, Monoid (Sum a) ... ;` and `Sum>>`.
     ok("\
-.nadd ( Num Num -- Num ) **
-.iadd ( Int Int -- Int ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign iadd ( Int Int -- Int ) ;
 
-.Number ( a. .add ( a a -- a ) .zero ( -- a ) ) &
+.class Number a .add ( a a -- a ) .zero ( -- a ) ;
 
-.zeroNum ( -- Num ) [ 0 ] ::
-.zeroInt ( -- Int ) [ 0n ] ::
+.def zeroNum ( -- Num ) 0 ;
+.def zeroInt ( -- Int ) 0n ;
 
-( Number Num ) [ .add nadd .zero zeroNum ] #
+.impl Number Num .add nadd .zero zeroNum ;
 
-( Number Int ) [ .add iadd .zero zeroInt ] #
+.impl Number Int .add iadd .zero zeroInt ;
 
-.Semigroup ( a. .concat ( a a -- a ) ) &
+.class Semigroup a .concat ( a a -- a ) ;
 
-.Monoid ( a. Semigroup a => .empty ( -- a ) ) &
+.class Semigroup a => Monoid a .empty ( -- a ) ;
 
-.Sum ( a. Sum a ) ==
+.newtype Sum a = a ;
 
-.concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) ) [
-  [ Sum>> ] dip Sum>> add Sum
-] ::
+.def concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) )
+  [ Sum>> ] dip Sum>> add Sum ;
 
-.emptySum ( Number a => -- (Sum a) ) [
-  zero Sum
-] ::
+.def emptySum ( Number a => -- (Sum a) )
+  zero Sum ;
 
-( Number a => Semigroup, Monoid (Sum a) ) [ .concat concatSum .empty emptySum ] #
+.impl Number a => Semigroup, Monoid (Sum a) .concat concatSum .empty emptySum ;
 
-.sumPair ( Number a => a a -- a ) [
-  [ Sum ] dip Sum concat Sum>>
-] ::
+.def sumPair ( Number a => a a -- a )
+  [ Sum ] dip Sum concat Sum>> ;
 
-.sumZeroNum ( -- Num ) [ empty Sum>> ] ::
+.def sumZeroNum ( -- Num ) empty Sum>> ;
 
-.sumZeroInt ( -- Int ) [ empty Sum>> ] ::
+.def sumZeroInt ( -- Int ) empty Sum>> ;
 ");
 
     // Product unpacking: 2 fields, 1 field regular data, 0 fields.
     ok("\
-.Pair ( a b. Pair .fst a .snd b ) ;
-.Box ( a. Box a ) ;
-.Token ( Token ) ;
+.data Pair a b .fst a .snd b ;
+.data Box a | Box a ;
+.data Token | Token ;
 
-.swapPair ( (Pair a b) -- (Pair b a) ) [ Pair>> swap Pair ] ::
+.def swapPair ( (Pair a b) -- (Pair b a) ) Pair>> swap Pair ;
 
-.unbox ( (Box a) -- a ) [ Box>> ] ::
+.def unbox ( (Box a) -- a ) Box>> ;
 
-.dropToken ( Token -- ) [ Token>> ] ::
+.def dropToken ( Token -- ) Token>> ;
 ");
 
     // Multi-constructor unpack is rejected unless narrowed by a clause arm.
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n\n.bad ( (Maybe Num) -- Num ) [ Just>> ] ::\n",
+        ".data Maybe a | Nothing | Just a ;\n\n.def bad ( (Maybe Num) -- Num ) Just>> ;\n",
         "Just is one of several constructors",
     );
     ok("\
-.Maybe ( a. Nothing | Just a ) ;
+.data Maybe a | Nothing | Just a ;
 
-.orZero ( (Maybe Num) -- Num ) [
+.def orZero ( (Maybe Num) -- Num )
   Nothing -> drop 0,
-  Just -> Just>>
-] ::
+  Just -> Just>> ;
 ");
 
     // Instance header context restricts even marker classes with no methods.
     ok("\
-.Number ( a. .zero ( -- a ) ) &
-.zeroNum ( -- Num ) [ 0 ] ::
-( Number Num ) [ .zero zeroNum ] #
+.class Number a .zero ( -- a ) ;
+.def zeroNum ( -- Num ) 0 ;
+.impl Number Num .zero zeroNum ;
 
-.Numeric ( a. ) &
-.Sum ( a. Sum a ) ==
-( Number a => Numeric (Sum a) ) #
+.class Numeric a ;
+.newtype Sum a = a ;
+.impl Number a => Numeric (Sum a) ;
 
-.requireNumeric ( Numeric a => a -- a ) [ dup drop ] ::
+.def requireNumeric ( Numeric a => a -- a ) dup drop ;
 
-.okNum ( Num -- (Sum Num) ) [ Sum requireNumeric ] ::
+.def okNum ( Num -- (Sum Num) ) Sum requireNumeric ;
 ");
     err(
         "\
-.Number ( a. .zero ( -- a ) ) &
-.zeroNum ( -- Num ) [ 0 ] ::
-( Number Num ) [ .zero zeroNum ] #
+.class Number a .zero ( -- a ) ;
+.def zeroNum ( -- Num ) 0 ;
+.impl Number Num .zero zeroNum ;
 
-.Numeric ( a. ) &
-.Sum ( a. Sum a ) ==
-( Number a => Numeric (Sum a) ) #
+.class Numeric a ;
+.newtype Sum a = a ;
+.impl Number a => Numeric (Sum a) ;
 
-.requireNumeric ( Numeric a => a -- a ) [ dup drop ] ::
+.def requireNumeric ( Numeric a => a -- a ) dup drop ;
 
-.badStr ( Str -- (Sum Str) ) [ Sum requireNumeric ] ::
+.def badStr ( Str -- (Sum Str) ) Sum requireNumeric ;
 ",
         "no instance for Numeric (Sum Str)",
     );
@@ -2368,55 +2315,52 @@ fn constructor_unpack_and_instance_context() {
     // Instance header context must entail every method's own constraints.
     err(
         "\
-.Number ( a. .add ( a a -- a ) ) &
-.Show ( a. .show ( a -- Str ) ) &
-.Semigroup ( a. .concat ( a a -- a ) ) &
-.Sum ( a. Sum a ) ==
-.concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) ) [
-  [ Sum>> ] dip Sum>> add Sum
-] ::
-( Show a => Semigroup (Sum a) ) [ .concat concatSum ] #
+.class Number a .add ( a a -- a ) ;
+.class Show a .show ( a -- Str ) ;
+.class Semigroup a .concat ( a a -- a ) ;
+.newtype Sum a = a ;
+.def concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) )
+  [ Sum>> ] dip Sum>> add Sum ;
+.impl Show a => Semigroup (Sum a) .concat concatSum ;
 ",
         "Semigroup (Sum a) method concat: no instance for Number a",
     );
 
-    // `( Semigroup a => Monoid (Maybe a) )` works even though `emptyMaybe` has no `Semigroup a` constraint itself.
+    // `.impl Semigroup a => Semigroup, Monoid (Maybe a)` works even though `emptyMaybe` has no `Semigroup a` constraint itself.
     ok("\
-.sconcat ( Str Str -- Str ) **
-.Semigroup ( a. .concat ( a a -- a ) ) &
-.Monoid ( a. Semigroup a => .empty ( -- a ) ) &
-( Semigroup Str ) [ .concat sconcat ] #
+.foreign sconcat ( Str Str -- Str ) ;
+.class Semigroup a .concat ( a a -- a ) ;
+.class Semigroup a => Monoid a .empty ( -- a ) ;
+.impl Semigroup Str .concat sconcat ;
 
-.Maybe ( a. Nothing | Just a ) ;
-.concatMaybe ( Semigroup a => (Maybe a) (Maybe a) -- (Maybe a) ) [
+.data Maybe a | Nothing | Just a ;
+.def concatMaybe ( Semigroup a => (Maybe a) (Maybe a) -- (Maybe a) )
   Nothing _ -> nip,
   _ Nothing -> drop,
-  Just Just -> [ Just>> ] bia concat Just
-] ::
-.emptyMaybe ( -- (Maybe a) ) [ Nothing ] ::
+  Just Just -> [ Just>> ] bia concat Just ;
+.def emptyMaybe ( -- (Maybe a) ) Nothing ;
 
-( Semigroup a => Semigroup, Monoid (Maybe a) ) [ .concat concatMaybe .empty emptyMaybe ] #
+.impl Semigroup a => Semigroup, Monoid (Maybe a) .concat concatMaybe .empty emptyMaybe ;
 
-.okStr ( -- (Maybe Str) ) [ empty ] ::
+.def okStr ( -- (Maybe Str) ) empty ;
 ");
     err(
         "\
-.sconcat ( Str Str -- Str ) **
-.Semigroup ( a. .concat ( a a -- a ) ) &
-.Monoid ( a. Semigroup a => .empty ( -- a ) ) &
-( Semigroup Str ) [ .concat sconcat ] #
+.foreign sconcat ( Str Str -- Str ) ;
+.class Semigroup a .concat ( a a -- a ) ;
+.class Semigroup a => Monoid a .empty ( -- a ) ;
+.impl Semigroup Str .concat sconcat ;
 
-.Maybe ( a. Nothing | Just a ) ;
-.concatMaybe ( Semigroup a => (Maybe a) (Maybe a) -- (Maybe a) ) [
+.data Maybe a | Nothing | Just a ;
+.def concatMaybe ( Semigroup a => (Maybe a) (Maybe a) -- (Maybe a) )
   Nothing _ -> nip,
   _ Nothing -> drop,
-  Just Just -> [ Just>> ] bia concat Just
-] ::
-.emptyMaybe ( -- (Maybe a) ) [ Nothing ] ::
+  Just Just -> [ Just>> ] bia concat Just ;
+.def emptyMaybe ( -- (Maybe a) ) Nothing ;
 
-( Semigroup a => Semigroup, Monoid (Maybe a) ) [ .concat concatMaybe .empty emptyMaybe ] #
+.impl Semigroup a => Semigroup, Monoid (Maybe a) .concat concatMaybe .empty emptyMaybe ;
 
-.badNum ( -- (Maybe Num) ) [ empty ] ::
+.def badNum ( -- (Maybe Num) ) empty ;
 ",
         "no instance for Monoid (Maybe Num)",
     );
@@ -2426,77 +2370,76 @@ fn constructor_unpack_and_instance_context() {
 fn newtype_instance_forwarding_checks_and_rejects_bad_heads() {
     // Monomorphic, polymorphic, superclass entailment, chained newtypes, higher-kinded, and multi-param.
     ok("\
-.neq ( Num Num -- Bool ) **
-.ncmp ( Num Num -- Num ) **
-.amap ( (Array a) (a -- b) -- (Array b) ) **
+.foreign neq ( Num Num -- Bool ) ;
+.foreign ncmp ( Num Num -- Num ) ;
+.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.Ord ( a. Eq a => .compare ( a a -- Num ) ) &
+.class Eq a => Ord a .compare ( a a -- Num ) ;
 
-( Eq Num ) [ .eq neq ] #
+.impl Eq Num .eq neq ;
 
-( Ord Num ) [ .compare ncmp ] #
+.impl Ord Num .compare ncmp ;
 
-.Age ( Age Num ) ==
-( Eq, Ord Age ) == #
+.newtype Age = Num ;
+.impl Eq, Ord Age == ;
 
-.Inner ( Inner Age ) ==
-( Eq Inner ) == #
+.newtype Inner = Age ;
+.impl Eq Inner == ;
 
-.Sum ( a. Sum a ) ==
-( Eq a => Eq (Sum a) ) == #
-( Ord a => Ord (Sum a) ) == #
+.newtype Sum a = a ;
+.impl Eq a => Eq (Sum a) == ;
+.impl Ord a => Ord (Sum a) == ;
 
-.OrdOnly ( a. OrdOnly a ) ==
-( Ord a => Eq, Ord (OrdOnly a) ) == #
+.newtype OrdOnly a = a ;
+.impl Ord a => Eq, Ord (OrdOnly a) == ;
 
-.Functor ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
+.class Functor f .map ( (f a) (a -- b) -- (f b) ) ;
 
-( Functor Array ) [ .map amap ] #
+.impl Functor Array .map amap ;
 
-.Stack ( a. Stack (Array a) ) ==
-( Functor Stack ) == #
+.newtype Stack a = (Array a) ;
+.impl Functor Stack == ;
 
-.Either ( a b. Left a | Right b ) ;
-.mapEither ( (Either e a) (a -- b) -- (Either e b) ) [
+.data Either a b | Left a | Right b ;
+.def mapEither ( (Either e a) (a -- b) -- (Either e b) )
   Left _ -> drop Left>> Left,
-  Right _ -> [ Right>> ] dip call Right
-] ::
-( Functor (Either e) ) [ .map mapEither ] #
+  Right _ -> [ Right>> ] dip call Right ;
+.impl Functor (Either e) .map mapEither ;
 
-.FMap ( k v. FMap (Either k v) ) ==
-( Functor (FMap k) ) == #
+.newtype FMap k v = (Either k v) ;
+.impl Functor (FMap k) == ;
 
-.Tagged ( t a. .tagOf ( t a -- t ) ) &
-.tagNum ( t Num -- t ) [ drop ] ::
-( Tagged t Num ) [ .tagOf tagNum ] #
+.class Tagged t a .tagOf ( t a -- t ) ;
+.def tagNum ( t Num -- t ) drop ;
+.impl Tagged t Num .tagOf tagNum ;
 
-.Label ( Label Str ) ==
-.Id ( Id Num ) ==
-( Tagged Label Id ) == #
+.newtype Label = Str ;
+.newtype Id = Num ;
+.impl Tagged Label Id == ;
 
-.useAge ( Age Age -- Bool Num ) [ dup2 eq [ compare ] dip swap ] ::
+.def useAge ( Age Age -- Bool Num ) dup2 eq [ compare ] dip swap ;
 
-.useInner ( Inner Inner -- Bool ) [ eq ] ::
+.def useInner ( Inner Inner -- Bool ) eq ;
 
-.useSum ( Ord a => (Sum a) (Sum a) -- Bool Num ) [ dup2 eq [ compare ] dip swap ] ::
+.def useSum ( Ord a => (Sum a) (Sum a) -- Bool Num ) dup2 eq [ compare ] dip swap ;
 
-.useOrdOnly ( (OrdOnly Num) (OrdOnly Num) -- Bool ) [ eq ] ::
+.def useOrdOnly ( (OrdOnly Num) (OrdOnly Num) -- Bool ) eq ;
 
-.useStack ( (Stack Num) -- (Stack Num) ) [ [ dup drop ] map ] ::
+.def useStack ( (Stack Num) -- (Stack Num) ) [ dup drop ] map ;
 
-.useFMap ( (FMap Str Num) -- (FMap Str Num) ) [ [ dup drop ] map ] ::
+.def useFMap ( (FMap Str Num) -- (FMap Str Num) ) [ dup drop ] map ;
 
-.useTagged ( Label Id -- Label ) [ tagOf ] ::
+.def useTagged ( Label Id -- Label ) tagOf ;
 ");
 
     // Non-newtype data type is rejected.
     err(
         "\
-.Eq ( a. .eq ( a a -- Bool ) ) &
-.Box ( a. Box a ) ;
-( Eq a => Eq (Box a) ) == #
+.class Eq a .eq ( a a -- Bool ) ;
+.data Box a | Box a ;
+.impl Eq a => Eq (Box a) == ;
 ",
         "cannot forward Eq (Box a) through a newtype",
     );
@@ -2504,18 +2447,18 @@ fn newtype_instance_forwarding_checks_and_rejects_bad_heads() {
     // Higher-kinded forwarding requires eta-reducible inner type constructor.
     err(
         "\
-.Functor ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
-.Sum ( a. Sum a ) ==
-( Functor Sum ) == #
+.class Functor f .map ( (f a) (a -- b) -- (f b) ) ;
+.newtype Sum a = a ;
+.impl Functor Sum == ;
 ",
         "cannot forward Functor Sum through a newtype",
     );
     err(
         "\
-.Functor ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
-.Pair ( a b. Pair .fst a .snd b ) ;
-.Diag ( a. Diag (Pair a a) ) ==
-( Functor Diag ) == #
+.class Functor f .map ( (f a) (a -- b) -- (f b) ) ;
+.data Pair a b .fst a .snd b ;
+.newtype Diag a = (Pair a a) ;
+.impl Functor Diag == ;
 ",
         "cannot forward Functor Diag through a newtype",
     );
@@ -2523,9 +2466,9 @@ fn newtype_instance_forwarding_checks_and_rejects_bad_heads() {
     // Explicit context is required for polymorphic newtypes.
     err(
         "\
-.Eq ( a. .eq ( a a -- Bool ) ) &
-.Sum ( a. Sum a ) ==
-( Eq (Sum a) ) == #
+.class Eq a .eq ( a a -- Bool ) ;
+.newtype Sum a = a ;
+.impl Eq (Sum a) == ;
 ",
         "Eq (Sum a) has no instance for Eq a",
     );
@@ -2533,9 +2476,9 @@ fn newtype_instance_forwarding_checks_and_rejects_bad_heads() {
     // Underlying monomorphic instance must exist.
     err(
         "\
-.Eq ( a. .eq ( a a -- Bool ) ) &
-.Age ( Age Num ) ==
-( Eq Age ) == #
+.class Eq a .eq ( a a -- Bool ) ;
+.newtype Age = Num ;
+.impl Eq Age == ;
 ",
         "Eq Age has no instance for Eq Num",
     );
@@ -2543,40 +2486,38 @@ fn newtype_instance_forwarding_checks_and_rejects_bad_heads() {
     // Superclass instance for the newtype itself is still required.
     err(
         "\
-.neq ( Num Num -- Bool ) **
-.ncmp ( Num Num -- Num ) **
-.Eq ( a. .eq ( a a -- Bool ) ) &
-.Ord ( a. Eq a => .compare ( a a -- Num ) ) &
-( Eq Num ) [ .eq neq ] #
-( Ord Num ) [ .compare ncmp ] #
-.Age ( Age Num ) ==
-( Ord Age ) == #
+.foreign neq ( Num Num -- Bool ) ;
+.foreign ncmp ( Num Num -- Num ) ;
+.class Eq a .eq ( a a -- Bool ) ;
+.class Eq a => Ord a .compare ( a a -- Num ) ;
+.impl Eq Num .eq neq ;
+.impl Ord Num .compare ncmp ;
+.newtype Age = Num ;
+.impl Ord Age == ;
 ",
         "Ord Age has no instance for Eq Age",
     );
 
-    // Exported newtype instance requires the newtype constructor to be exported on `@`.
+    // Exported newtype instance requires the newtype constructor to be exported (not `.opaque`).
     err(
         "\
-( Eq, UserId ) @
-.seq ( Str Str -- Bool ) **
-.Eq ( a. .eq ( a a -- Bool ) ) &
-( Eq Str ) [ .eq seq ] #
-.UserId ( MkUserId Str ) ==
-( Eq UserId ) == #
+.foreign seq ( Str Str -- Bool ) ;
+..class Eq a .eq ( a a -- Bool ) ;
+.impl Eq Str .eq seq ;
+..opaque UserId = Str ;
+.impl Eq UserId == ;
 ",
-        "newtype instance Eq UserId needs constructor MkUserId",
+        "newtype instance Eq UserId needs constructor UserId",
     );
 
-    // Private newtype (not on `@`) may still forward privately.
+    // Private newtype may still forward privately.
     ok("\
-() @
-.seq ( Str Str -- Bool ) **
-.Eq ( a. .eq ( a a -- Bool ) ) &
-( Eq Str ) [ .eq seq ] #
-.UserId ( MkUserId Str ) ==
-( Eq UserId ) == #
-.same ( UserId UserId -- Bool ) [ eq ] ::
+.foreign seq ( Str Str -- Bool ) ;
+.class Eq a .eq ( a a -- Bool ) ;
+.impl Eq Str .eq seq ;
+.newtype UserId | MkUserId Str ;
+.impl Eq UserId == ;
+.def same ( UserId UserId -- Bool ) eq ;
 ");
 }
 
@@ -2584,131 +2525,118 @@ fn newtype_instance_forwarding_checks_and_rejects_bad_heads() {
 fn local_mutable_variables_declare_update_and_reject_errors() {
     // Inferred and annotated local variables, mutation, and quotation capture.
     ok("\
-.nadd ( Num Num -- Num ) **
-.Maybe ( a. Nothing | Just a ) ;
+.foreign nadd ( Num Num -- Num ) ;
+.data Maybe a | Nothing | Just a ;
 
-.count ( -- Num ) [
+.def count ( -- Num )
   0 .x :
   x 1 nadd .x =
-  x
-] ::
+  x ;
 
-.annotated ( -- (Maybe Num) ) [
+.def annotated ( -- (Maybe Num) )
   Nothing .slot ( Maybe Num ) :
   42 Just .slot =
-  slot
-] ::
+  slot ;
 
-.captured ( -- Num ) [
+.def captured ( -- Num )
   0 .acc :
   [ acc 10 nadd .acc = ] call
-  acc
-] ::
+  acc ;
 
-.shadowedInQuote ( -- Num Num ) [
+.def shadowedInQuote ( -- Num Num )
   1 .x :
   [ 2 .x : x ] call
-  x
-] ::
+  x ;
 ");
 
     // Duplicate variable in the same scope.
     err(
-        ".bad ( -- Num ) [ 0 .x : 1 .x : x ] ::",
+        ".def bad ( -- Num ) 0 .x : 1 .x : x ;",
         "duplicate definition x",
     );
 
     // Updating undefined name or word name fails with PL0135.
     err_code(
-        ".bad ( -- ) [ 1 .missing = ] ::",
+        ".def bad ( -- ) 1 .missing = ;",
         "PL0135",
         "no variable missing",
     );
     err_code(
-        ".helper ( -- Num ) [ 1 ] ::\n.bad ( -- ) [ 2 .helper = ] ::",
+        ".def helper ( -- Num ) 1 ;\n.def bad ( -- ) 2 .helper = ;",
         "PL0135",
         "no variable helper",
     );
 
     // Type mismatches on annotation or update, and stack underflow.
     err(
-        ".bad ( -- Num ) [ \"hi\" .x ( Num ) : x ] ::",
+        ".def bad ( -- Num ) \"hi\" .x ( Num ) : x ;",
         "type mismatch: expected Num, found Str",
     );
     err(
-        ".bad ( -- Num ) [ 0 .x : \"hi\" .x = x ] ::",
+        ".def bad ( -- Num ) 0 .x : \"hi\" .x = x ;",
         "type mismatch: expected Num, found Str",
     );
-    err(".bad ( -- ) [ .x : ] ::", "stack underflow");
-    err(".bad ( -- ) [ 0 .x : .x = ] ::", "stack underflow");
+    err(".def bad ( -- ) .x : ;", "stack underflow");
+    err(".def bad ( -- ) 0 .x : .x = ;", "stack underflow");
 }
 
 #[test]
 fn local_words_support_recursion_and_enclosing_scope_capture() {
     ok("\
-.nadd ( Num Num -- Num ) **
-.Maybe ( a. Nothing | Just a ) ;
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.foreign nadd ( Num Num -- Num ) ;
+.data Maybe a | Nothing | Just a ;
+.class Eq a .eq ( a a -- Bool ) ;
 
-.withHelper ( Num -- Num ) [
-  .inc ( Num -- Num ) [ 1 nadd ] ::
-  inc inc
-] ::
+.def withHelper ( Num -- Num )
+  .def inc ( Num -- Num ) 1 nadd ;
+  inc inc ;
 
-.withRecursion ( Int -- Int ) [
-  .loop ( Int -- Int ) [
+.def withRecursion ( Int -- Int )
+  .def loop ( Int -- Int )
     0n -> drop 1n,
-    _ -> loop
-  ] ::
-  loop
-] ::
+    _ -> loop ;
+  loop ;
 
-.withMatchHelper ( (Maybe Num) -- Num ) [
-  .orZero ( (Maybe Num) -- Num ) [
+.def withMatchHelper ( (Maybe Num) -- Num )
+  .def orZero ( (Maybe Num) -- Num )
     Nothing -> drop 0,
-    Just -> Just>>
-  ] ::
-  orZero
-] ::
+    Just -> Just>> ;
+  orZero ;
 
-.captureTyVar ( a. a -- a ) [
-  .keepA ( a -- a ) [ dup drop ] ::
-  keepA
-] ::
+.def captureTyVar ( a. a -- a )
+  .def keepA ( a -- a ) dup drop ;
+  keepA ;
 
-.captureConstraint ( a. Eq a => a a -- Bool ) [
-  .same ( a a -- Bool ) [ eq ] ::
-  same
-] ::
+.def captureConstraint ( a. Eq a => a a -- Bool )
+  .def same ( a a -- Bool ) eq ;
+  same ;
 
-.ownConstraint ( a. Eq a => a a -- Bool ) [
-  .sameAny ( b. Eq b => b b -- Bool ) [ eq ] ::
-  sameAny
-] ::
+.def ownConstraint ( a. Eq a => a a -- Bool )
+  .def sameAny ( b. Eq b => b b -- Bool ) eq ;
+  sameAny ;
 
-.captureLocalVar ( Num -- Num ) [
+.def captureLocalVar ( Num -- Num )
   10 .k :
-  .addK ( Num -- Num ) [ k nadd ] ::
-  .bumpK ( -- ) [ k 1 nadd .k = ] ::
-  bumpK addK
-] ::
+  .def addK ( Num -- Num ) k nadd ;
+  .def bumpK ( -- ) k 1 nadd .k = ;
+  bumpK addK ;
 ");
 
     // Duplicate local word in same scope.
     err(
-        ".bad ( Num -- Num ) [\n  .f ( Num -- Num ) [ dup drop ] ::\n  .f ( Num -- Num ) [ dup drop ] ::\n  f\n] ::",
+        ".def bad ( Num -- Num )\n  .def f ( Num -- Num ) dup drop ;\n  .def f ( Num -- Num ) dup drop ;\n  f ;",
         "duplicate definition f",
     );
 
     // Local word does not escape to sibling words.
     err(
-        ".first ( Num -- Num ) [\n  .helper ( Num -- Num ) [ dup drop ] ::\n  helper\n] ::\n.second ( Num -- Num ) [ helper ] ::",
+        ".def first ( Num -- Num )\n  .def helper ( Num -- Num ) dup drop ;\n  helper ;\n.def second ( Num -- Num ) helper ;",
         "undefined word helper",
     );
 
     // Local word body is checked against its signature.
     err(
-        ".bad ( Num -- Num ) [\n  .wrong ( Num -- Str ) [ dup drop ] ::\n  wrong drop 0\n] ::",
+        ".def bad ( Num -- Num )\n  .def wrong ( Num -- Str ) dup drop ;\n  wrong drop 0 ;",
         "type mismatch: expected Str, found Num",
     );
 }
@@ -2717,41 +2645,40 @@ fn local_words_support_recursion_and_enclosing_scope_capture() {
 fn stack_computed_words_and_poly_word_needs_quote() {
     // Top-level and local stack-computed words via `cons`.
     ok("\
-.nadd ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
 
-1 [ nadd ] cons .add1 ( Num -- Num ) ::
+.def add1 ( Num -- Num ) = 1 [ nadd ] cons ;
 
-.useTop ( Num -- Num ) [ add1 ] ::
+.def useTop ( Num -- Num ) add1 ;
 
-.useLocal ( Num -- Num ) [
-  [ 2 nadd ] .add2 ( Num -- Num ) ::
-  add2
-] ::
+.def useLocal ( Num -- Num )
+  .def add2 ( Num -- Num ) = [ 2 nadd ] ;
+  add2 ;
 ");
 
-    // Literal quotation `[ ... ] .name ( ... ) ::` at top level allows `=>` constraints.
+    // Regular word `.def name ( ... ) body ;` at top level allows `=>` constraints.
     ok("\
-.Eq ( a. .eq ( a a -- Bool ) ) &
-[ eq ] .same ( Eq a => a a -- Bool ) ::
+.class Eq a .eq ( a a -- Bool ) ;
+.def same ( Eq a => a a -- Bool ) eq ;
 ");
 
     // Stack-computed word with wrong quotation type or empty stack fails.
     err(
-        ".nadd ( Num Num -- Num ) **\n1 [ nadd ] cons .bad ( Str -- Str ) ::",
+        ".foreign nadd ( Num Num -- Num ) ;\n.def bad ( Str -- Str ) = 1 [ nadd ] cons ;",
         "type mismatch: expected Num, found Str",
     );
-    err(".bad ( Num -- Num ) ::", "stack underflow");
+    err(".def bad ( Num -- Num ) = ;", "stack underflow");
 
     // PL0150: top-level stack-computed word with `=>` constraints.
     err_code(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n0 [ drop eq ] cons .bad ( Eq a => a a -- Bool ) ::",
+        ".class Eq a .eq ( a a -- Bool ) ;\n.def bad ( Eq a => a a -- Bool ) = 0 [ drop eq ] cons ;",
         "PL0150",
         "polymorphic word bad needs a literal quotation",
     );
 
     // PL0150: local stack-computed word with `=>` constraints.
     err_code(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n.outer ( -- ) [\n  [ eq ] .bad ( Eq a => a a -- Bool ) ::\n] ::",
+        ".class Eq a .eq ( a a -- Bool ) ;\n.def outer ( -- )\n  .def bad ( Eq a => a a -- Bool ) = [ eq ] ; ;",
         "PL0150",
         "polymorphic word bad needs a literal quotation",
     );
@@ -2761,78 +2688,75 @@ fn stack_computed_words_and_poly_word_needs_quote() {
 fn local_types_work_inside_words_and_reject_escaping() {
     // Local data (sum + named-field product), local newtype, and local synonym.
     ok("\
-.nadd ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
 
-.useLocalData ( Num -- Num ) [
-  .Step ( Done Num | More Num ) ;
-  .Point ( Point .x Num .y Num ) ;
+.def useLocalData ( Num -- Num )
+  .data Step | Done Num | More Num ;
+  .data Point .x Num .y Num ;
   dup 1 nadd Point
   dup x>> swap y>> nadd
   Done
-  [ Done -> Done>>, More -> More>> ] call
-] ::
+  [ Done -> Done>>, More -> More>> ] call ;
 
-.useLocalNewtype ( Num -- Num ) [
-  .Tag ( MkTag Num ) ==
-  MkTag MkTag>>
-] ::
+.def useLocalNewtype ( Num -- Num )
+  .newtype Tag | MkTag Num ;
+  MkTag MkTag>> ;
 
-.useLocalSynonym ( Num -- Num ) [
-  .Score ( Num ) -
-  .bump ( Score -- Score ) [ 1 nadd ] ::
+.def useLocalSynonym ( Num -- Num )
+  .alias Score = Num ;
+  .def bump ( Score -- Score ) 1 nadd ;
   .s ( Score ) :
-  s bump
-] ::
+  s bump ;
 ");
 
     // PL0149: local data type escapes directly on output stack.
     err_code(
-        ".bad ( Num -- a ) [\n  .Box ( Mk Num ) ;\n  Mk\n] ::",
+        ".def bad ( Num -- a )\n  .data Box | Mk Num ;\n  Mk ;",
         "PL0149",
         "local type Box escapes its scope",
     );
 
     // PL0149: local data type escapes inside Array.
     err_code(
-        ".bad ( -- (Array a) ) [\n  .Box ( Mk Num ) ;\n  < 1 Mk >\n] ::",
+        ".def bad ( -- (Array a) )\n  .data Box | Mk Num ;\n  < 1 Mk > ;",
         "PL0149",
         "local type Box escapes its scope",
     );
 
     // PL0149: local data type escapes inside a quotation type.
     err_code(
-        ".bad ( -- (Num -- a) ) [\n  .Box ( Mk Num ) ;\n  [ Mk ]\n] ::",
+        ".def bad ( -- (Num -- a) )\n  .data Box | Mk Num ;\n  [ Mk ] ;",
         "PL0149",
         "local type Box escapes its scope",
     );
 
     // PL0149: local newtype escapes on output stack.
     err_code(
-        ".bad ( Num -- a ) [\n  .Tag ( Tag Num ) ==\n  Tag\n] ::",
+        ".def bad ( Num -- a )\n  .newtype Tag = Num ;\n  Tag ;",
         "PL0149",
         "local type Tag escapes its scope",
     );
 
     // PL0149: local data type declared inside a quotation escapes from the quotation.
     err_code(
-        ".bad ( -- ) [\n  [ .Box ( Mk Num ) ; 1 Mk ] call drop\n] ::",
+        ".def bad ( -- )\n  [ .data Box | Mk Num ; 1 Mk ] call drop ;",
         "PL0149",
         "local type Box escapes its scope",
     );
 
     // Local data/synonym cannot redefine builtin types.
     err(
-        ".bad ( -- ) [ .Int ( Mk Num ) ; ] ::",
+        ".def bad ( -- ) .data Int | Mk Num ; ;",
         "cannot redefine builtin Int",
     );
     err(
-        ".bad ( -- ) [ .Num ( Str ) - ] ::",
+        ".def bad ( -- ) .alias Num = Str ; ;",
         "cannot redefine builtin Num",
     );
 
     // Local type does not remain visible after its enclosing word ends.
     err(
-        ".first ( -- ) [ .Local ( Mk ) ; Mk drop ] ::\n.second ( -- Local ) [ Mk ] ::",
+        ".def first ( -- ) .data Local | Mk ; Mk drop ;\n.def second ( -- Local ) Mk ;",
         "undefined type Local",
     );
 }
@@ -2840,47 +2764,41 @@ fn local_types_work_inside_words_and_reject_escaping() {
 #[test]
 fn first_class_match_quotations_work_with_higher_order_words() {
     ok("\
-.Maybe ( a. Nothing | Just a ) ;
-.amap ( (Array a) (a -- b) -- (Array b) ) **
+.data Maybe a | Nothing | Just a ;
+.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;
 
-.unwrapAll ( (Array (Maybe Num)) -- (Array Num) ) [
-  [ Just -> Just>>, Nothing -> drop 0 ] amap
-] ::
+.def unwrapAll ( (Array (Maybe Num)) -- (Array Num) )
+  [ Just -> Just>>, Nothing -> drop 0 ] amap ;
 
-.unwrapAllKeep ( (Array (Maybe Num)) -- (Array Num) ) [
-  [ (Just _) -> Just>>, Nothing -> drop 0 ] amap
-] ::
+.def unwrapAllKeep ( (Array (Maybe Num)) -- (Array Num) )
+  [ (Just _) -> Just>>, Nothing -> drop 0 ] amap ;
 
-.callDirect ( (Maybe Num) -- Num ) [
-  [ Just -> Just>>, Nothing -> drop 0 ] call
-] ::
+.def callDirect ( (Maybe Num) -- Num )
+  [ Just -> Just>>, Nothing -> drop 0 ] call ;
 
-.multiSlot ( Int Int -- Int ) [
-  [ 0n _ -> nip, _ _ -> drop ] call
-] ::
+.def multiSlot ( Int Int -- Int )
+  [ 0n _ -> nip, _ _ -> drop ] call ;
 
-.returnMatchQuote ( -- ( (Maybe Num) -- Num ) ) [
-  [ Just -> Just>>, Nothing -> drop 0 ]
-] ::
+.def returnMatchQuote ( -- ( (Maybe Num) -- Num ) )
+  [ Just -> Just>>, Nothing -> drop 0 ] ;
 
-.inIf ( Bool -- ( (Maybe Num) -- Num ) ) [
+.def inIf ( Bool -- ( (Maybe Num) -- Num ) )
   [ [ Just -> Just>>, Nothing -> drop 0 ] ]
   [ [ (Just _) -> drop 1, Nothing -> drop 0 ] ]
-  if
-] ::
+  if ;
 ");
 
     // Exhaustiveness, redundancy, and arm type agreement inside match quotations.
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.amap ( (Array a) (a -- b) -- (Array b) ) **\n.bad ( (Array (Maybe Num)) -- (Array Num) ) [ [ Just -> Just>> ] amap ] ::",
+        ".data Maybe a | Nothing | Just a ;\n.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;\n.def bad ( (Array (Maybe Num)) -- (Array Num) ) [ Just -> Just>> ] amap ;",
         "non-exhaustive match: Nothing",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe Num) -- Num ) [\n  [ Nothing -> drop 0, Nothing -> drop 1, Just -> Just>> ] call\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe Num) -- Num )\n  [ Nothing -> drop 0, Nothing -> drop 1, Just -> Just>> ] call ;",
         "redundant pattern",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe Num) -- Num ) [\n  [ Just -> Just>>, Nothing -> drop \"nope\" ] call\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe Num) -- Num )\n  [ Just -> Just>>, Nothing -> drop \"nope\" ] call ;",
         "type mismatch: expected Str, found Num",
     );
 }
@@ -2889,46 +2807,41 @@ fn first_class_match_quotations_work_with_higher_order_words() {
 fn inline_instance_method_quotations_check_and_synthesize() {
     // Inline normal quotation, inline match quotation, instance context, HKT, and mixed methods.
     let source = "\
-.Maybe ( a. Nothing | Just a ) ;
-.Box ( a. Mk a ) ;
-.Eq ( a. .eq ( a a -- Bool ) ) &
-.Functor ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
-.Show ( a. .show ( a -- Str ) ) &
+.data Maybe a | Nothing | Just a ;
+.data Box a | Mk a ;
+.class Eq a .eq ( a a -- Bool ) ;
+.class Functor f .map ( (f a) (a -- b) -- (f b) ) ;
+.class Show a .show ( a -- Str ) ;
 
-( Eq Bool ) [
+.impl Eq Bool
   .eq [
     true true -> drop2 true,
     false false -> drop2 true,
     _ _ -> drop2 false
-  ]
-] #
+  ] ;
 
-( Eq Int ) [
-  .eq [ drop drop true ]
-] #
+.impl Eq Int
+  .eq [ drop drop true ] ;
 
-( Eq a => Eq (Box a) ) [
-  .eq [ Mk Mk -> [ Mk>> ] bia eq ]
-] #
+.impl Eq a => Eq (Box a)
+  .eq [ Mk Mk -> [ Mk>> ] bia eq ] ;
 
-( Functor Maybe ) [
+.impl Functor Maybe
   .map [
     Nothing _ -> drop2 Nothing,
     Just _ -> [ Just>> ] dip call Just
-  ]
-] #
+  ] ;
 
-.showBool ( Bool -- Str ) [ true -> drop \"true\", false -> drop \"false\" ] ::
+.def showBool ( Bool -- Str ) true -> drop \"true\", false -> drop \"false\" ;
 
-( Eq, Show Str ) [
+.impl Eq, Show Str
   .eq [ drop drop true ]
-  .show [ dup drop ]
-] #
+  .show [ dup drop ] ;
 
-.useBool ( Bool Bool -- Bool ) [ eq ] ::
-.useBox ( (Box Bool) (Box Bool) -- Bool ) [ eq ] ::
-.useMaybe ( (Maybe Int) -- (Maybe Int) ) [ [ dup drop ] map ] ::
-.useStr ( Str Str -- Bool Str ) [ dup2 eq [ show ] dip rot drop swap ] ::
+.def useBool ( Bool Bool -- Bool ) eq ;
+.def useBox ( (Box Bool) (Box Bool) -- Bool ) eq ;
+.def useMaybe ( (Maybe Int) -- (Maybe Int) ) [ dup drop ] map ;
+.def useStr ( Str Str -- Bool Str ) dup2 eq [ show ] dip rot drop swap ;
 ";
     let module = parse(source, ParseMode::Source).unwrap();
     let checked = super::check_with_imports(&module, &[]).unwrap();
@@ -2936,13 +2849,13 @@ fn inline_instance_method_quotations_check_and_synthesize() {
 
     // Inline method quotation with wrong type fails cleanly.
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n( Eq Bool ) [ .eq [ drop drop 0 ] ] #",
+        ".class Eq a .eq ( a a -- Bool ) ;\n.impl Eq Bool .eq [ drop drop 0 ] ;",
         "type mismatch: expected Bool, found Num",
     );
 
     // Inline match method quotation with non-exhaustive match fails cleanly.
     err(
-        ".Eq ( a. .eq ( a a -- Bool ) ) &\n( Eq Bool ) [ .eq [ true true -> drop2 true ] ] #",
+        ".class Eq a .eq ( a a -- Bool ) ;\n.impl Eq Bool .eq [ true true -> drop2 true ] ;",
         "non-exhaustive match: false true, false false, true false",
     );
 }
@@ -2951,14 +2864,14 @@ fn inline_instance_method_quotations_check_and_synthesize() {
 fn top_level_exec_and_module_variable_readiness() {
     // Top-level exec initializes annotated & inferred vars, calls words, mutates vars, ends empty.
     let source = "\
-.nadd ( Num Num -- Num ) **
-10 .counter :
-20 .limit ( Num ) :
+.foreign nadd ( Num Num -- Num ) ;
+.var counter 10 ;
+.var limit ( Num ) 20 ;
 
-.bump ( Num -- ) [ counter nadd .counter = ] ::
+.def bump ( Num -- ) counter nadd .counter = ;
 
-5 bump
-counter limit nadd .counter =
+.run 5 bump ;
+.run counter limit nadd .counter = ;
 ";
     let module = parse(source, ParseMode::Source).unwrap();
     let checked = super::check_with_imports(&module, &[]).unwrap();
@@ -2972,34 +2885,34 @@ counter limit nadd .counter =
     );
 
     // Top-level exec leaving a value on the stack fails.
-    err("1 2", "type mismatch: expected ., found . Num Num");
+    err(".run 1 2 ;", "type mismatch: expected ., found . Num Num");
 
     // Top-level exec underflowing stack fails.
-    err("drop", "stack underflow");
+    err(".run drop ;", "stack underflow");
 
     // PL0134 (PlaceNotReady): direct self-use, forward reference, transitive word, mutation before init.
     err_code(
-        "base .base ( Num ) :",
+        ".var base ( Num ) base ;",
         "PL0134",
         "variable base is not ready",
     );
     err_code(
-        "later .early :\n1 .later :",
+        ".var early later ;\n.var later 1 ;",
         "PL0134",
         "variable later is not ready",
     );
     err_code(
-        ".getLater ( -- Num ) [ later ] ::\ngetLater .early :\n1 .later :",
+        ".def getLater ( -- Num ) later ;\n.var early getLater ;\n.var later 1 ;",
         "PL0134",
         "variable later is not ready",
     );
     err_code(
-        ".nadd ( Num Num -- Num ) **\n1 later nadd drop\n1 .later :",
+        ".foreign nadd ( Num Num -- Num ) ;\n.run 1 later nadd drop ;\n.var later 1 ;",
         "PL0134",
         "variable later is not ready",
     );
     err_code(
-        "1 .x =\n0 .x :",
+        ".run 1 .x = ;\n.var x 0 ;",
         "PL0134",
         "variable x is not ready",
     );
@@ -3008,64 +2921,58 @@ counter limit nadd .counter =
 #[test]
 fn throw_builtin_diverges_with_any_expected_stack() {
     ok(r#"
-.Maybe ( a. Just a | Nothing ) ;
+.data Maybe a | Just a | Nothing ;
 
-.fromJust ( ( Maybe a ) -- a ) [
+.def fromJust ( ( Maybe a ) -- a )
   Just -> Just>>,
-  _ -> "fromJust :: value is Nothing" throw
-] ::
+  _ -> "fromJust :: value is Nothing" throw ;
 
-.abort ( Str -- ) [ throw ] ::
-.fail ( Str -- a ) [ throw ] ::
-.boom ( -- Num Str ) [ "boom" throw ] ::
-.guardIf ( Bool Num -- Num ) [
-  swap [ ] [ "failed" throw ] if
-] ::
-.guardIfLeft ( Bool Num -- Num ) [
-  swap [ "failed" throw ] [ ] if
-] ::
-.bothThrow ( Bool -- a ) [
-  [ "yes" throw ] [ "no" throw ] if
-] ::
-.matchQuote ( ( Maybe a ) -- a ) [
-  [ Just -> Just>>, _ -> "missing" throw ] call
-] ::
-.matchQuoteReversed ( ( Maybe a ) -- a ) [
-  [ Nothing -> "missing" throw, Just -> Just>> ] call
-] ::
-.inDip ( Num -- Num ) [ [ "boom" throw ] dip ] ::
-.inBi ( Num -- Num Str ) [ [ ] [ "boom" throw ] bi ] ::
-.deadCodeAfterThrow ( -- Num ) [ "boom" throw 1 ] ::
+.def abort ( Str -- ) throw ;
+.def fail ( Str -- a ) throw ;
+.def boom ( -- Num Str ) "boom" throw ;
+.def guardIf ( Bool Num -- Num )
+  swap [ ] [ "failed" throw ] if ;
+.def guardIfLeft ( Bool Num -- Num )
+  swap [ "failed" throw ] [ ] if ;
+.def bothThrow ( Bool -- a )
+  [ "yes" throw ] [ "no" throw ] if ;
+.def matchQuote ( ( Maybe a ) -- a )
+  [ Just -> Just>>, _ -> "missing" throw ] call ;
+.def matchQuoteReversed ( ( Maybe a ) -- a )
+  [ Nothing -> "missing" throw, Just -> Just>> ] call ;
+.def inDip ( Num -- Num ) [ "boom" throw ] dip ;
+.def inBi ( Num -- Num Str ) [ ] [ "boom" throw ] bi ;
+.def deadCodeAfterThrow ( -- Num ) "boom" throw 1 ;
 "#);
 
     err(
-        ".bad ( -- a ) [ 123 throw ] ::",
+        ".def bad ( -- a ) 123 throw ;",
         "type mismatch: expected Str, found Num",
     );
-    err(".underflow ( -- a ) [ throw ] ::", "stack underflow");
+    err(".def underflow ( -- a ) throw ;", "stack underflow");
     err(
-        ".throw ( Str -- ) [ drop ] ::",
+        ".def throw ( Str -- ) drop ;",
         "cannot redefine builtin throw",
     );
 }
 
 #[test]
 fn pattern_binders_and_spill_are_rejected_by_parser() {
-    err(".bad ( Num -- Num ) [ x -> x ] ::", "expected term");
+    err(".def bad ( Num -- Num ) x -> x ;", "expected term");
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe Num) -- Num ) [ (Just x) -> x, Nothing -> drop 0 ] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe Num) -- Num ) (Just x) -> x, Nothing -> drop 0 ;",
         "expected pattern",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe Num) -- Num ) [ (Just ..) -> , Nothing -> drop 0 ] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe Num) -- Num ) (Just ..) -> , Nothing -> drop 0 ;",
         "expected pattern",
     );
     err(
-        ".Pair ( a b. Pair .frs a .snd b ) ;\n.bad ( (Pair Num Num) -- Num ) [ (Pair a b) -> a ] ::",
+        ".data Pair a b .frs a .snd b ;\n.def bad ( (Pair Num Num) -- Num ) (Pair a b) -> a ;",
         "expected pattern",
     );
     err(
-        ".bad ( (Array Num) -- Num ) [ < a b > -> a, _ -> drop 0 ] ::",
+        ".def bad ( (Array Num) -- Num ) < a b > -> a, _ -> drop 0 ;",
         "expected pattern",
     );
 }
@@ -3073,53 +2980,47 @@ fn pattern_binders_and_spill_are_rejected_by_parser() {
 #[test]
 fn pure_patterns_leave_matched_values_on_the_stack() {
     ok("\
-.Maybe ( a. Nothing | Just a ) ;
+.data Maybe a | Nothing | Just a ;
 
-.keepNum ( Num -- Num ) [
+.def keepNum ( Num -- Num )
   0 -> ,
-  _ ->
-] ::
+  _ -> ;
 
-.keepBool ( Bool -- Bool ) [
+.def keepBool ( Bool -- Bool )
   true -> ,
-  false ->
-] ::
+  false -> ;
 
-.keepStr ( Str -- Str ) [
+.def keepStr ( Str -- Str )
   \"hi\" -> ,
-  _ ->
-] ::
+  _ -> ;
 
-.keepUnit ( Unit -- Unit ) [
-  unit ->
-] ::
+.def keepUnit ( Unit -- Unit )
+  unit -> ;
 
-.keepNested ( (Maybe Num) -- (Maybe Num) ) [
+.def keepNested ( (Maybe Num) -- (Maybe Num) )
   (Just 0) -> ,
   Just -> ,
-  Nothing ->
-] ::
+  Nothing -> ;
 
-.keepArray ( (Array Num) -- (Array Num) ) [
+.def keepArray ( (Array Num) -- (Array Num) )
   < 0 _ > -> ,
-  _ ->
-] ::
+  _ -> ;
 ");
     // Forgetting to drop a matched literal leaves it on the stack.
     err(
-        ".bad ( Num -- Str ) [ 0 -> \"zero\", _ -> drop \"other\" ] ::",
+        ".def bad ( Num -- Str ) 0 -> \"zero\", _ -> drop \"other\" ;",
         "type mismatch: expected .._, found Num",
     );
     err(
-        ".bad ( Bool -- Str ) [ true -> \"yes\", false -> drop \"no\" ] ::",
+        ".def bad ( Bool -- Str ) true -> \"yes\", false -> drop \"no\" ;",
         "type mismatch: expected .._, found Bool",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe Num) -- Num ) [ (Just 0) -> 1, _ -> drop 0 ] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe Num) -- Num ) (Just 0) -> 1, _ -> drop 0 ;",
         "type mismatch: expected .._, found (Maybe Num)",
     );
     err(
-        ".bad ( (Array Num) -- Num ) [ < 0 _ > -> 1, _ -> drop 0 ] ::",
+        ".def bad ( (Array Num) -- Num ) < 0 _ > -> 1, _ -> drop 0 ;",
         "type mismatch: expected .._, found (Array Num)",
     );
 }
@@ -3127,92 +3028,88 @@ fn pure_patterns_leave_matched_values_on_the_stack() {
 #[test]
 fn recursive_nested_refinements_unpack_deep_constructors() {
     ok("\
-.Maybe ( a. Nothing | Just a ) ;
-.Pair ( a b. Pair .frs a .snd b ) ;
+.data Maybe a | Nothing | Just a ;
+.data Pair a b .frs a .snd b ;
 
-.unwrapTwice ( (Maybe (Maybe Num)) -- Num ) [
+.def unwrapTwice ( (Maybe (Maybe Num)) -- Num )
   (Just (Just _)) -> Just>> Just>>,
   (Just Nothing) -> drop 0,
-  Nothing -> drop 0
-] ::
+  Nothing -> drop 0 ;
 
-.unwrapPairLeft ( (Pair (Maybe Num) Str) -- Num ) [
+.def unwrapPairLeft ( (Pair (Maybe Num) Str) -- Num )
   (Pair (Just _) _) -> Pair>> drop Just>>,
-  (Pair Nothing _) -> drop 0
-] ::
+  (Pair Nothing _) -> drop 0 ;
 
-.unwrapPairField ( (Pair (Maybe Num) Str) -- Num ) [
+.def unwrapPairField ( (Pair (Maybe Num) Str) -- Num )
   (Pair (Just _) _) -> frs>> Just>>,
-  (Pair Nothing _) -> drop 0
-] ::
+  (Pair Nothing _) -> drop 0 ;
 
-.throughShuffles ( (Maybe (Maybe Num)) Str -- Num Str ) [
+.def throughShuffles ( (Maybe (Maybe Num)) Str -- Num Str )
   (Just (Just _)) _ -> swap Just>> Just>> swap,
-  _ _ -> nip 0 swap
-] ::
+  _ _ -> nip 0 swap ;
 ");
     // Unpacking a nested constructor that was NOT refined is rejected.
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe (Maybe Num)) -- Num ) [\n  Just -> Just>> Just>>,\n  Nothing -> drop 0\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe (Maybe Num)) -- Num )\n  Just -> Just>> Just>>,\n  Nothing -> drop 0 ;",
         "Just is one of several constructors",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.Pair ( a b. Pair .frs a .snd b ) ;\n.bad ( (Pair (Maybe Num) (Maybe Num)) -- Num ) [\n  (Pair (Just _) _) -> Pair>> nip Just>>,\n  (Pair Nothing _) -> drop 0\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n.data Pair a b .frs a .snd b ;\n.def bad ( (Pair (Maybe Num) (Maybe Num)) -- Num )\n  (Pair (Just _) _) -> Pair>> nip Just>>,\n  (Pair Nothing _) -> drop 0 ;",
         "Just is one of several constructors",
     );
 }
 
 #[test]
 fn refinements_propagate_into_combinators_and_reject_disagreement() {
-    let prelude = ".Maybe ( a. Nothing | Just a ) ;\n.nadd ( Num Num -- Num ) **\n";
+    let prelude = ".data Maybe a | Nothing | Just a ;\n.foreign nadd ( Num Num -- Num ) ;\n";
     ok(&format!(
-        "{prelude}.inDip ( (Maybe Num) Num -- Num ) [\n  Just _ -> [ Just>> ] dip nadd,\n  Nothing _ -> nip\n] ::\n"
+        "{prelude}.def inDip ( (Maybe Num) Num -- Num )\n  Just _ -> [ Just>> ] dip nadd,\n  Nothing _ -> nip ;\n"
     ));
     ok(&format!(
-        "{prelude}.inDip2 ( (Maybe Num) Num Num -- Num ) [\n  Just _ _ -> [ Just>> ] dip2 nadd nadd,\n  Nothing _ _ -> rot drop nadd\n] ::\n"
+        "{prelude}.def inDip2 ( (Maybe Num) Num Num -- Num )\n  Just _ _ -> [ Just>> ] dip2 nadd nadd,\n  Nothing _ _ -> rot drop nadd ;\n"
     ));
     ok(&format!(
-        "{prelude}.inDip3 ( (Maybe Num) Num Num Num -- Num ) [\n  Just _ _ _ -> [ Just>> ] dip3 nadd nadd nadd,\n  Nothing _ _ _ -> drop drop drop drop 0\n] ::\n"
+        "{prelude}.def inDip3 ( (Maybe Num) Num Num Num -- Num )\n  Just _ _ _ -> [ Just>> ] dip3 nadd nadd nadd,\n  Nothing _ _ _ -> drop drop drop drop 0 ;\n"
     ));
     ok(&format!(
-        "{prelude}.inKeep ( (Maybe Num) -- Num (Maybe Num) ) [\n  Just -> [ Just>> ] keep,\n  Nothing -> 0 swap\n] ::\n"
+        "{prelude}.def inKeep ( (Maybe Num) -- Num (Maybe Num) )\n  Just -> [ Just>> ] keep,\n  Nothing -> 0 swap ;\n"
     ));
     ok(&format!(
-        "{prelude}.inKeep2 ( (Maybe Num) Num -- Num (Maybe Num) Num ) [\n  Just _ -> [ [ Just>> ] dip nadd ] keep2,\n  Nothing _ -> 0 unrot\n] ::\n"
+        "{prelude}.def inKeep2 ( (Maybe Num) Num -- Num (Maybe Num) Num )\n  Just _ -> [ [ Just>> ] dip nadd ] keep2,\n  Nothing _ -> 0 unrot ;\n"
     ));
     ok(&format!(
-        "{prelude}.inBi ( (Maybe Num) -- Num Num ) [\n  Just -> [ Just>> ] [ Just>> ] bi,\n  Nothing -> drop 0 0\n] ::\n"
+        "{prelude}.def inBi ( (Maybe Num) -- Num Num )\n  Just -> [ Just>> ] [ Just>> ] bi,\n  Nothing -> drop 0 0 ;\n"
     ));
     ok(&format!(
-        "{prelude}.inTri ( (Maybe Num) -- Num Num Num ) [\n  Just -> [ Just>> ] [ Just>> ] [ Just>> ] tri,\n  Nothing -> drop 0 0 0\n] ::\n"
+        "{prelude}.def inTri ( (Maybe Num) -- Num Num Num )\n  Just -> [ Just>> ] [ Just>> ] [ Just>> ] tri,\n  Nothing -> drop 0 0 0 ;\n"
     ));
     ok(&format!(
-        "{prelude}.inBis ( (Maybe Num) (Maybe Str) -- Num Str ) [\n  Just Just -> [ Just>> ] [ Just>> ] bis,\n  _ _ -> drop2 0 \"\"\n] ::\n"
+        "{prelude}.def inBis ( (Maybe Num) (Maybe Str) -- Num Str )\n  Just Just -> [ Just>> ] [ Just>> ] bis,\n  _ _ -> drop2 0 \"\" ;\n"
     ));
     ok(&format!(
-        "{prelude}.inBia ( (Maybe Num) (Maybe Num) -- Num Num ) [\n  Just Just -> [ Just>> ] bia,\n  _ _ -> drop2 0 0\n] ::\n"
+        "{prelude}.def inBia ( (Maybe Num) (Maybe Num) -- Num Num )\n  Just Just -> [ Just>> ] bia,\n  _ _ -> drop2 0 0 ;\n"
     ));
     ok(&format!(
-        "{prelude}.inIf ( (Maybe Num) Bool -- Num ) [\n  Just _ -> [ Just>> ] [ drop 0 ] if,\n  Nothing _ -> drop2 0\n] ::\n"
+        "{prelude}.def inIf ( (Maybe Num) Bool -- Num )\n  Just _ -> [ Just>> ] [ drop 0 ] if,\n  Nothing _ -> drop2 0 ;\n"
     ));
     ok(&format!(
-        "{prelude}.inIfReversed ( (Maybe Num) Bool -- Num ) [\n  Just _ -> [ drop 0 ] [ Just>> ] if,\n  Nothing _ -> drop2 0\n] ::\n"
+        "{prelude}.def inIfReversed ( (Maybe Num) Bool -- Num )\n  Just _ -> [ drop 0 ] [ Just>> ] if,\n  Nothing _ -> drop2 0 ;\n"
     ));
     ok(&format!(
-        "{prelude}.inCall ( (Maybe Num) -- Num ) [\n  Just -> [ Just>> ] call,\n  Nothing -> drop 0\n] ::\n"
+        "{prelude}.def inCall ( (Maybe Num) -- Num )\n  Just -> [ Just>> ] call,\n  Nothing -> drop 0 ;\n"
     ));
 
     // When two slots share a scheme variable in `bia` and disagree on refinement, unpack is rejected.
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe Num) (Maybe Num) -- Num Num ) [\n  Just Nothing -> [ Just>> ] bia,\n  _ _ -> drop2 0 0\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe Num) (Maybe Num) -- Num Num )\n  Just Nothing -> [ Just>> ] bia,\n  _ _ -> drop2 0 0 ;",
         "Just is one of several constructors",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe Num) (Maybe Num) -- Num Num ) [\n  Nothing Just -> [ Just>> ] bia,\n  _ _ -> drop2 0 0\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe Num) (Maybe Num) -- Num Num )\n  Nothing Just -> [ Just>> ] bia,\n  _ _ -> drop2 0 0 ;",
         "Just is one of several constructors",
     );
     err(
-        ".Maybe ( a. Nothing | Just a ) ;\n.bad ( (Maybe Num) (Maybe Num) -- Num Num ) [\n  Just _ -> [ Just>> ] bia,\n  Nothing _ -> drop2 0 0\n] ::",
+        ".data Maybe a | Nothing | Just a ;\n.def bad ( (Maybe Num) (Maybe Num) -- Num Num )\n  Just _ -> [ Just>> ] bia,\n  Nothing _ -> drop2 0 0 ;",
         "Just is one of several constructors",
     );
 }
@@ -3258,35 +3155,31 @@ fn local_data_deferred_fields_and_closed_quotes() {
     // Deferred field projection/update on a local data type inside a quotation
     // passed to a higher-order word, and closed-over quotes returning non-escaping types.
     ok(r#"
-.foldArr ( a b. (Array a) b (b a -- b) -- b ) **
-.appendArr ( a. (Array a) a -- (Array a) ) **
-.nadd ( Num Num -- Num ) **
+.foreign foldArr ( a b. (Array a) b (b a -- b) -- b ) ;
+.foreign appendArr ( a. (Array a) a -- (Array a) ) ;
+.foreign nadd ( Num Num -- Num ) ;
 
-.extractItems ( a. (Array a) -- (Array a) ) [
-  .Keyed ( a. Keyed .idx Num .item a ) ;
+.def extractItems ( a. (Array a) -- (Array a) )
+  .data Keyed a .idx Num .item a ;
   <> [ 0 swap Keyed appendArr ] foldArr
-  <> [ item>> appendArr ] foldArr
-] ::
+  <> [ item>> appendArr ] foldArr ;
 
-.bumpField ( (Array Num) -- Num ) [
-  .Box ( Box .val Num .tag Num ) ;
+.def bumpField ( (Array Num) -- Num )
+  .data Box .val Num .tag Num ;
   <> [ 0 Box appendArr ] foldArr
-  0 [ 10 >>val val>> nadd ] foldArr
-] ::
+  0 [ 10 >>val val>> nadd ] foldArr ;
 
-.closedOverLocalData ( -- Num Num ) [
-  [ .Box ( Box .val Num .tag Num ) ; [ 42 0 Box val>> ] ] call call
-  [ .Wrap ( Wrap Num ) ; [ 7 Wrap Wrap>> ] ] call call
-] ::
+.def closedOverLocalData ( -- Num Num )
+  [ .data Box .val Num .tag Num ; [ 42 0 Box val>> ] ] call call
+  [ .data Wrap | Wrap Num ; [ 7 Wrap Wrap>> ] ] call call ;
 "#);
 
     // Local type still cannot escape its defining scope.
     err(
         r#"
-.leak ( -- ( -- Num ) ) [
-  .Wrap ( Wrap Num ) ;
-  1 Wrap
-] ::
+.def leak ( -- ( -- Num ) )
+  .data Wrap | Wrap Num ;
+  1 Wrap ;
 "#,
         "local type Wrap escapes its scope",
     );
@@ -3294,12 +3187,374 @@ fn local_data_deferred_fields_and_closed_quotes() {
     // Local type stays out of scope in sibling definitions.
     err(
         r#"
-.usesLocal ( -- Num ) [
-  .Wrap ( Wrap Num ) ;
-  1 Wrap Wrap>>
-] ::
-.outside ( Wrap -- Num ) [ Wrap>> ] ::
+.def usesLocal ( -- Num )
+  .data Wrap | Wrap Num ;
+  1 Wrap Wrap>> ;
+.def outside ( Wrap -- Num ) Wrap>> ;
 "#,
         "undefined type Wrap",
     );
+}
+
+#[test]
+fn val_immutability_and_var_mutability() {
+    // Module-level `.val` is readable in words and `.run`, while `.var` is also mutable.
+    ok("\
+.val limit ( Num ) 10 ;
+.val inferred 20 ;
+.var count ( Num ) 0 ;
+.var inferredVar 1 ;
+
+.def readAll ( -- Num Num Num Num ) limit inferred count inferredVar ;
+.def writeVars ( Num -- ) dup .count = .inferredVar = ;
+
+.run 5 writeVars ;
+.run limit .count = ;
+");
+
+    // Local `.x :` inside a word shadows an immutable module `.val` with a mutable local binding.
+    ok("\
+.val x ( Num ) 10 ;
+
+.def shadowLocal ( -- Num )
+  1 .x :
+  2 .x =
+  x ;
+");
+
+    // Assigning to a module-level `.val` (annotated or inferred) fails with PL0155.
+    err_code(
+        ".val theme ( Str ) \"dark\" ;\n.def setTheme ( Str -- ) .theme = ;\n",
+        "PL0155",
+        "cannot assign to immutable .val theme",
+    );
+    err_code(
+        ".val answer 42 ;\n.def setAnswer ( Num -- ) .answer = ;\n",
+        "PL0155",
+        "cannot assign to immutable .val answer",
+    );
+    err_code(
+        ".val theme ( Str ) \"dark\" ;\n.run \"light\" .theme = ;\n",
+        "PL0155",
+        "cannot assign to immutable .val theme",
+    );
+
+    // Imported `..val` stays immutable across direct, renamed, qualified, and wildcard imports,
+    // while imported `..var` remains mutable.
+    let provider = parse(
+        "..val theme ( Str ) \"dark\" ;\n..var count ( Num ) 0 ;\n",
+        ParseMode::Source,
+    )
+    .unwrap();
+    let known = vec![super::KnownModule::new("Cfg".to_string(), provider.clone())];
+    let check_import = |source: &str| {
+        let module = parse(source, ParseMode::Source).unwrap();
+        super::check_with_imports(
+            &module,
+            &[super::ResolvedImport {
+                provider: &provider,
+                import: &module.imports[0],
+                known: &known,
+            }],
+        )
+    };
+
+    check_import(".use \"Cfg\" theme count ;\n.def use ( Num -- Str Num ) .count = theme count ;\n")
+        .unwrap();
+    check_import(
+        ".use \"Cfg\" .Cfg ;\n.def use ( Num -- Str Num ) .Cfg/count = Cfg/theme Cfg/count ;\n",
+    )
+    .unwrap();
+    check_import(".use \"Cfg\" * ;\n.def use ( Num -- Str Num ) .count = theme count ;\n")
+        .unwrap();
+
+    let direct_err = check_import(".use \"Cfg\" theme ;\n.def bad ( Str -- ) .theme = ;\n")
+        .unwrap_err();
+    assert_eq!(direct_err.code, "PL0155");
+    assert_eq!(direct_err.message, "cannot assign to immutable .val theme");
+
+    let renamed_err = check_import(".use \"Cfg\" theme .mode ;\n.def bad ( Str -- ) .mode = ;\n")
+        .unwrap_err();
+    assert_eq!(renamed_err.code, "PL0155");
+    assert_eq!(renamed_err.message, "cannot assign to immutable .val mode");
+
+    let qualified_err =
+        check_import(".use \"Cfg\" .Cfg ;\n.def bad ( Str -- ) .Cfg/theme = ;\n").unwrap_err();
+    assert_eq!(qualified_err.code, "PL0155");
+    assert_eq!(
+        qualified_err.message,
+        "cannot assign to immutable .val Cfg/theme"
+    );
+
+    let wildcard_err = check_import(".use \"Cfg\" * ;\n.def bad ( Str -- ) .theme = ;\n")
+        .unwrap_err();
+    assert_eq!(wildcard_err.code, "PL0155");
+    assert_eq!(
+        wildcard_err.message,
+        "cannot assign to immutable .val theme"
+    );
+
+    // Interface `.d.ply` files also preserve `.val` immutability vs `.var` mutability.
+    let iface = parse(
+        ".language 3 ;\n..val theme ( Str ) ;\n..var count ( Num ) ;\n",
+        ParseMode::Interface,
+    )
+    .unwrap();
+    let known_iface = vec![super::KnownModule::new("Cfg.d.ply".to_string(), iface.clone())];
+    let check_iface = |source: &str| {
+        let module = parse(source, ParseMode::Source).unwrap();
+        super::check_with_imports(
+            &module,
+            &[super::ResolvedImport {
+                provider: &iface,
+                import: &module.imports[0],
+                known: &known_iface,
+            }],
+        )
+    };
+    check_iface(".use \"Cfg\" theme count ;\n.def use ( Num -- Str Num ) .count = theme count ;\n")
+        .unwrap();
+    let iface_err = check_iface(".use \"Cfg\" theme ;\n.def bad ( Str -- ) .theme = ;\n")
+        .unwrap_err();
+    assert_eq!(iface_err.code, "PL0155");
+    assert_eq!(iface_err.message, "cannot assign to immutable .val theme");
+}
+
+#[test]
+fn pub_opaque_data_and_newtype_hide_constructors() {
+    let provider = parse(
+        "\
+..opaque Token | MkToken .secret Str ;
+..opaque Secret .val Num ;
+..opaque UserId | MkUserId Str ;
+..opaque Age = Num ;
+..data OpenBox | MkOpen .item Num ;
+..newtype OpenId | MkOpenId Str ;
+
+..def makeToken ( Str -- Token ) MkToken ;
+..def readToken ( Token -- Str ) secret>> ;
+..def makeSecret ( Num -- Secret ) Secret ;
+..def makeUserId ( Str -- UserId ) MkUserId ;
+..def readUserId ( UserId -- Str ) MkUserId>> ;
+..def makeAge ( Num -- Age ) Age ;
+..def readAge ( Age -- Num ) Age>> ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+    // Defining module itself checks cleanly using constructors and fields of its own opaque types.
+    super::check(&provider).unwrap();
+
+    let known = vec![super::KnownModule::new("Auth".to_string(), provider.clone())];
+    let check_import = |source: &str| {
+        let module = parse(source, ParseMode::Source).unwrap();
+        super::check_with_imports(
+            &module,
+            &[super::ResolvedImport {
+                provider: &provider,
+                import: &module.imports[0],
+                known: &known,
+            }],
+        )
+    };
+
+    // Importers can use opaque types and public helper words, and can use non-opaque constructors.
+    check_import(
+        "\
+.use \"Auth\" Token Secret UserId Age makeToken readToken makeSecret makeUserId readUserId makeAge readAge OpenBox MkOpen OpenId MkOpenId ;
+
+.def useOpaque ( Str Num -- Str Str Num )
+  swap dup makeToken readToken
+  swap makeUserId readUserId
+  rot dup makeSecret drop makeAge readAge ;
+
+.def useOpen ( Num Str -- Num Str )
+  swap MkOpen item>>
+  swap MkOpenId MkOpenId>> ;
+",
+    )
+    .unwrap();
+
+    // Importing constructors of `..opaque` or `..opaque` fails with PL0091.
+    let opaque_data_ctor = check_import(".use \"Auth\" Token MkToken ;\n").unwrap_err();
+    assert_eq!(opaque_data_ctor.code, "PL0091");
+    assert_eq!(
+        opaque_data_ctor.message,
+        ".use \"Auth\" does not export MkToken"
+    );
+
+    let opaque_newtype_ctor = check_import(".use \"Auth\" UserId MkUserId ;\n").unwrap_err();
+    assert_eq!(opaque_newtype_ctor.code, "PL0091");
+    assert_eq!(
+        opaque_newtype_ctor.message,
+        ".use \"Auth\" does not export MkUserId"
+    );
+
+    // Same-name `..opaque` and `..opaque` export the type, NOT the constructor word or fields.
+    let opaque_record_ctor =
+        check_import(".use \"Auth\" Secret ;\n.def bad ( Num -- Secret ) Secret ;\n").unwrap_err();
+    assert_eq!(opaque_record_ctor.message, "undefined word Secret");
+
+    let opaque_record_field =
+        check_import(".use \"Auth\" Secret ;\n.def bad ( Secret -- Num ) val>> ;\n").unwrap_err();
+    assert_eq!(opaque_record_field.message, "fields of Secret are private");
+
+    let opaque_newtype_same_ctor =
+        check_import(".use \"Auth\" Age ;\n.def bad ( Num -- Age ) Age ;\n").unwrap_err();
+    assert_eq!(opaque_newtype_same_ctor.message, "undefined word Age");
+
+    // Wildcard `.use "Auth" * ;` brings opaque types and public words without exposing hidden constructors.
+    check_import(
+        ".use \"Auth\" * ;\n.def useStar ( Str -- Str ) makeToken readToken ;\n",
+    )
+    .unwrap();
+    let star_hidden = check_import(
+        ".use \"Auth\" * ;\n.def bad ( Str -- Token ) MkToken ;\n",
+    )
+    .unwrap_err();
+    assert_eq!(star_hidden.message, "undefined word MkToken");
+    let star_hidden_newtype = check_import(
+        ".use \"Auth\" * ;\n.def bad ( Str -- UserId ) MkUserId ;\n",
+    )
+    .unwrap_err();
+    assert_eq!(star_hidden_newtype.message, "undefined word MkUserId");
+}
+
+#[test]
+fn pub_use_binds_locally_and_reexports() {
+    let base = parse(
+        "\
+..data Box a | MkBox .val a ;
+..def wrap ( a. a -- (Box a) ) MkBox ;
+..val defaultNum ( Num ) 42 ;
+..var counter ( Num ) 0 ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    // `..use` binds locally inside `Mid` AND re-exports (including renames) to downstream importers.
+    let mid = parse(
+        "\
+..use \"Base\" Box MkBox wrap .pack defaultNum counter ;
+
+..def makeDefault ( -- (Box Num) ) defaultNum pack ;
+..def bumpAndBox ( Num -- (Box Num) ) dup .counter = MkBox ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    let base_known = super::KnownModule::new("Base.ply".to_string(), base.clone());
+    super::check_with_imports(
+        &mid,
+        &[super::ResolvedImport {
+            provider: &base,
+            import: &mid.imports[0],
+            known: std::slice::from_ref(&base_known),
+        }],
+    )
+    .unwrap();
+
+    let mut mid_known = super::KnownModule::new("Mid.ply".to_string(), mid.clone());
+    mid_known.deps = vec!["Base.ply".to_string()];
+    let known_for_app = vec![
+        mid_known,
+        super::KnownModule::new("Base.ply".to_string(), base.clone()),
+    ];
+
+    let check_app = |source: &str| {
+        let app = parse(source, ParseMode::Source).unwrap();
+        super::check_with_imports(
+            &app,
+            &[super::ResolvedImport {
+                provider: &mid,
+                import: &app.imports[0],
+                known: &known_for_app,
+            }],
+        )
+    };
+
+    check_app(
+        "\
+.use \"Mid\" Box MkBox pack defaultNum counter makeDefault bumpAndBox ;
+
+.def runAll ( Num -- Num )
+  dup .counter =
+  pack val>> drop
+  defaultNum MkBox val>> drop
+  makeDefault val>> drop
+  counter bumpAndBox val>> ;
+",
+    )
+    .unwrap();
+
+    // The pre-rename name `wrap` is not exported by `Mid` (it was re-exported as `pack`).
+    let old_name = check_app(".use \"Mid\" wrap ;\n").unwrap_err();
+    assert_eq!(old_name.code, "PL0091");
+    assert_eq!(old_name.message, ".use \"Mid\" does not export wrap");
+
+    // Re-exported `.val` remains immutable in downstream consumers.
+    let immut = check_app(".use \"Mid\" defaultNum ;\n.def bad ( Num -- ) .defaultNum = ;\n")
+        .unwrap_err();
+    assert_eq!(immut.code, "PL0155");
+    assert_eq!(immut.message, "cannot assign to immutable .val defaultNum");
+
+    // Wildcard `..use "Base" * ;` binds locally AND re-exports all public items from `Base`.
+    let mid_star = parse(
+        "\
+..use \"Base\" * ;
+
+..def localUse ( -- Num ) defaultNum wrap val>> ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+    super::check_with_imports(
+        &mid_star,
+        &[super::ResolvedImport {
+            provider: &base,
+            import: &mid_star.imports[0],
+            known: std::slice::from_ref(&base_known),
+        }],
+    )
+    .unwrap();
+
+    let mut mid_star_known = super::KnownModule::new("MidStar.ply".to_string(), mid_star.clone());
+    mid_star_known.deps = vec!["Base.ply".to_string()];
+    let known_star = vec![
+        mid_star_known,
+        super::KnownModule::new("Base.ply".to_string(), base.clone()),
+    ];
+    let app_star = parse(
+        ".use \"MidStar\" Box MkBox wrap defaultNum counter localUse ;\n.def use ( -- Num ) defaultNum wrap val>> drop counter MkBox val>> drop localUse ;\n",
+        ParseMode::Source,
+    )
+    .unwrap();
+    super::check_with_imports(
+        &app_star,
+        &[super::ResolvedImport {
+            provider: &mid_star,
+            import: &app_star.imports[0],
+            known: &known_star,
+        }],
+    )
+    .unwrap();
+
+    // Duplicate re-export of the same name is rejected.
+    let dup = parse(
+        "..use \"Base\" wrap ;\n..def wrap ( Num -- Num ) dup drop ;\n",
+        ParseMode::Source,
+    )
+    .unwrap();
+    let dup_err = super::check_with_imports(
+        &dup,
+        &[super::ResolvedImport {
+            provider: &base,
+            import: &dup.imports[0],
+            known: std::slice::from_ref(&base_known),
+        }],
+    )
+    .unwrap_err();
+    assert_eq!(dup_err.message, "duplicate definition wrap");
 }

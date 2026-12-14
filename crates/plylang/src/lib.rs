@@ -16,7 +16,7 @@ pub mod surface;
 mod test_run;
 pub mod token;
 
-pub const LANGUAGE_VERSION: u32 = 2;
+pub const LANGUAGE_VERSION: u32 = 3;
 
 pub use ast::Module;
 pub use build::{

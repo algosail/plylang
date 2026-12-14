@@ -628,13 +628,7 @@ impl<'a> OpenDoc<'a> {
         let surface = noted
             .surface_ready
             .then(|| crate::surface::surface_key(&self.units[0].module));
-        let mut errors = noted.errors;
-        if self.buffer_needs_public() && !self.units[0].module.has_exports() {
-            errors.insert(
-                0,
-                Diagnostic::new(self.units[0].module.span, Error::MissingPublicList),
-            );
-        }
+        let errors = noted.errors;
         let sites = if !noted.sites.is_empty() {
             noted.sites
         } else {
@@ -652,10 +646,6 @@ impl<'a> OpenDoc<'a> {
             out.push(path.clone());
         }
         out
-    }
-
-    fn buffer_needs_public(&self) -> bool {
-        path_under(&self.package.source, &self.units[0].path)
     }
 
     fn sites(&self) -> Vec<StackAt> {

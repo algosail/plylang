@@ -70,11 +70,11 @@ fn run(body: &str, footer: &str) {
 #[test]
 fn double_reuses_one_value() {
     assert_eq!(
-        anf(".double ( Int -- Int ) [ dup drop ] ::"),
+        anf(".def double ( Int -- Int ) dup drop ;"),
         "def double(v0) {\n  return v0\n}"
     );
     assert_eq!(
-        js(".double ( Int -- Int ) [ dup drop ] ::"),
+        js(".def double ( Int -- Int ) dup drop ;"),
         "export function double(v0) {\n  return v0;\n}\n"
     );
 }
@@ -125,7 +125,7 @@ fn stack_algebra_cancels() {
     };
 
     let identity = |scheme: &str, body: &str, signature: &str, returned: &str| {
-        let source = format!(".restored {scheme} [ {body} ] ::");
+        let source = format!(".def restored {scheme} {body} ;");
         let code = canonical(&source);
         assert_eq!(
             code,
@@ -178,82 +178,82 @@ fn stack_algebra_cancels() {
     );
 
     let top = "export function restored(v0, v1) {\n  return v1;\n}\n";
-    assert_eq!(canonical(".restored ( Int Int -- Int ) [ nip ] ::"), top);
+    assert_eq!(canonical(".def restored ( Int Int -- Int ) nip ;"), top);
     assert_eq!(
-        canonical(".restored ( Int Int -- Int ) [ swap drop ] ::"),
+        canonical(".def restored ( Int Int -- Int ) swap drop ;"),
         top
     );
     assert_eq!(
-        canonical(".restored ( Int Int -- Int ) [ [ drop ] dip ] ::"),
+        canonical(".def restored ( Int Int -- Int ) [ drop ] dip ;"),
         top
     );
 
     let copied = "export function restored(v0, v1) {\n  return [v0, v1, v0];\n}\n";
     assert_eq!(
-        canonical(".restored ( Int Int -- Int Int Int ) [ over ] ::"),
+        canonical(".def restored ( Int Int -- Int Int Int ) over ;"),
         copied
     );
     assert_eq!(
-        canonical(".restored ( Int Int -- Int Int Int ) [ dupd swap ] ::"),
+        canonical(".def restored ( Int Int -- Int Int Int ) dupd swap ;"),
         copied
     );
 
     let tucked = "export function restored(v0, v1) {\n  return [v1, v0, v1];\n}\n";
     assert_eq!(
-        canonical(".restored ( Int Int -- Int Int Int ) [ tuck ] ::"),
+        canonical(".def restored ( Int Int -- Int Int Int ) tuck ;"),
         tucked
     );
     assert_eq!(
-        canonical(".restored ( Int Int -- Int Int Int ) [ swap over ] ::"),
+        canonical(".def restored ( Int Int -- Int Int Int ) swap over ;"),
         tucked
     );
 
     let gone = "export function restored(v0, v1) {\n}\n";
     assert_eq!(
-        canonical(".restored ( Int Int -- ) [ drop drop ] ::"),
+        canonical(".def restored ( Int Int -- ) drop drop ;"),
         gone
     );
-    assert_eq!(canonical(".restored ( Int Int -- ) [ drop2 ] ::"), gone);
+    assert_eq!(canonical(".def restored ( Int Int -- ) drop2 ;"), gone);
 
-    let foreign = ".iadd ( Int Int -- Int ) **\n";
+    let foreign = ".foreign iadd ( Int Int -- Int ) ;\n";
     same(
-        &format!("{foreign}.restored ( Int Int -- Int ) [ iadd ] ::"),
-        &format!("{foreign}.restored ( Int Int -- Int ) [ [ iadd ] call ] ::"),
+        &format!("{foreign}.def restored ( Int Int -- Int ) iadd ;"),
+        &format!("{foreign}.def restored ( Int Int -- Int ) [ iadd ] call ;"),
     );
-    let added = canonical(&format!("{foreign}.restored ( Int Int -- Int ) [ iadd ] ::"));
+    let added = canonical(&format!("{foreign}.def restored ( Int Int -- Int ) iadd ;"));
     assert_eq!(
         added,
         "export function restored(v0, v1) {\n  const v2 = iadd(v0, v1);\n  return v2;\n}\n"
     );
 
     same(
-        ".restored ( -- Int ) [ 5n ] ::",
-        ".restored ( -- Int ) [ 5n quote call ] ::",
+        ".def restored ( -- Int ) 5n ;",
+        ".def restored ( -- Int ) 5n quote call ;",
     );
 
-    let next = ".next ( -- Int ) **\n";
-    let once = format!("{next}.restored ( -- Int ) [ next ] ::");
+    let next = ".foreign next ( -- Int ) ;\n";
+    let once = format!("{next}.def restored ( -- Int ) next ;");
     same(
         &once,
-        &format!("{next}.restored ( -- Int ) [ next dup drop ] ::"),
+        &format!("{next}.def restored ( -- Int ) next dup drop ;"),
     );
     same(
         &once,
-        &format!("{next}.restored ( -- Int ) [ next quote call ] ::"),
+        &format!("{next}.def restored ( -- Int ) next quote call ;"),
     );
     same(
         &once,
-        &format!("{next}.restored ( -- Int ) [ [ next ] call ] ::"),
+        &format!("{next}.def restored ( -- Int ) [ next ] call ;"),
     );
     assert_eq!(canonical(&once).matches("next(").count(), 1);
 
-    let ordered = ".left ( -- Int ) **\n.right ( -- Int ) **\n";
+    let ordered = ".foreign left ( -- Int ) ;\n.foreign right ( -- Int ) ;\n";
     same(
-        &format!("{ordered}.restored ( -- Int Int ) [ left right ] ::"),
-        &format!("{ordered}.restored ( -- Int Int ) [ left right swap swap ] ::"),
+        &format!("{ordered}.def restored ( -- Int Int ) left right ;"),
+        &format!("{ordered}.def restored ( -- Int Int ) left right swap swap ;"),
     );
     let order = canonical(&format!(
-        "{ordered}.restored ( -- Int Int ) [ left right ] ::"
+        "{ordered}.def restored ( -- Int Int ) left right ;"
     ));
     assert_eq!(
         order,
@@ -261,37 +261,37 @@ fn stack_algebra_cancels() {
     );
 
     assert_eq!(
-        canonical(".restored ( -- ( Int Int -- Int Int ) ) [ [ swap swap ] ] ::"),
+        canonical(".def restored ( -- ( Int Int -- Int Int ) ) [ swap swap ] ;"),
         "export function restored() {\n  const v0 = (v1, v2) => [v1, v2];\n  return v0;\n}\n"
     );
     assert_eq!(
-        canonical(".restored ( Int Int -- ( -- Int Int ) ) [ [ swap swap ] cons cons ] ::"),
+        canonical(".def restored ( Int Int -- ( -- Int Int ) ) [ swap swap ] cons cons ;"),
         "export function restored(v0, v1) {\n  const v2 = () => [v0, v1];\n  return v2;\n}\n"
     );
 
     let defined = canonical(
-        ".exchange ( a b. a b -- b a ) [ swap ] ::\n.restored ( Int Int -- Int Int ) [ exchange exchange ] ::",
+        ".def exchange ( a b. a b -- b a ) swap ;\n.def restored ( Int Int -- Int Int ) exchange exchange ;",
     );
     assert_eq!(
         defined,
         "export function exchange(v0, v1) {\n  return [v1, v0];\n}\n\nexport function restored(v2, v3) {\n  const [v4, v5] = exchange(v2, v3);\n  const [v6, v7] = exchange(v4, v5);\n  return [v6, v7];\n}\n"
     );
 
-    let dynamic = canonical(".restored ( a b. a b (a b -- b a) -- b a ) [ call ] ::");
+    let dynamic = canonical(".def restored ( a b. a b (a b -- b a) -- b a ) call ;");
     assert_eq!(
         dynamic,
         "export function restored(v0, v1, v2) {\n  const [v3, v4] = v2(v0, v1);\n  return [v3, v4];\n}\n"
     );
 
     let both = canonical(
-        ".twice ( Int -- Int ) **\n.thrice ( Int -- Int ) **\n.restored ( Int -- Int Int ) [ [ twice ] [ thrice ] bi ] ::",
+        ".foreign twice ( Int -- Int ) ;\n.foreign thrice ( Int -- Int ) ;\n.def restored ( Int -- Int Int ) [ twice ] [ thrice ] bi ;",
     );
     assert_eq!(
         both,
         "export function restored(v0) {\n  const v1 = twice(v0);\n  const v2 = thrice(v0);\n  return [v1, v2];\n}\n"
     );
 
-    let branch = canonical(".restored ( Int Int Bool -- Int ) [ [ drop ] [ nip ] if ] ::");
+    let branch = canonical(".def restored ( Int Int Bool -- Int ) [ drop ] [ nip ] if ;");
     assert_eq!(
         branch,
         "export function restored(v0, v1, v2) {\n  let v3;\n  if (v2) {\n    v3 = v0;\n  } else {\n    v3 = v1;\n  }\n  return v3;\n}\n"
@@ -302,100 +302,100 @@ fn stack_algebra_cancels() {
 fn javascript_runs_the_fragment() {
     run(
         r#"
-.iadd ( Int Int -- Int ) **
-.isub ( Int Int -- Int ) **
-.imul ( Int Int -- Int ) **
-.ieq ( Int Int -- Bool ) **
-.not ( Bool -- Bool ) **
-.nadd ( Num Num -- Num ) **
+.foreign iadd ( Int Int -- Int ) ;
+.foreign isub ( Int Int -- Int ) ;
+.foreign imul ( Int Int -- Int ) ;
+.foreign ieq ( Int Int -- Bool ) ;
+.foreign not ( Bool -- Bool ) ;
+.foreign nadd ( Num Num -- Num ) ;
 
-.Maybe ( a. Nothing | Just a ) ;
-.Pair ( a b. Pair .frs a .snd b ) ;
+.data Maybe a | Nothing | Just a ;
+.data Pair a b .frs a .snd b ;
 
-.double ( Int -- Int ) [
+.def double ( Int -- Int )
   dup iadd
-] ::
+;
 
-.fromMaybe ( a. a (Maybe a) -- a ) [
+.def fromMaybe ( a. a (Maybe a) -- a )
   Nothing -> drop,
   Just -> Just>> nip
-] ::
+;
 
-.mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) ) [
+.def mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) )
   Nothing _ -> drop2 Nothing,
   Just _ -> [ Just>> ] dip call Just
-] ::
+;
 
-.bumpUnder ( (Int) (Int) -- (Int) (Int) ) [
+.def bumpUnder ( (Int) (Int) -- (Int) (Int) )
   [ 1n iadd ] dip
-] ::
+;
 
-.held ( a. a -- a ) [
+.def held ( a. a -- a )
   [ ] dip
-] ::
+;
 
-.twice ( a. a (a -- a) -- a ) [
+.def twice ( a. a (a -- a) -- a )
   call
-] ::
+;
 
-.runDup ( a. a -- a a ) [
+.def runDup ( a. a -- a a )
   [ dup ] call
-] ::
+;
 
-.chosen ( a. a a Bool -- a ) [
+.def chosen ( a. a a Bool -- a )
   [ drop ] [ nip ] if
-] ::
+;
 
-.fact ( Int -- Int ) [
+.def fact ( Int -- Int )
   dup 0n ieq [ drop 1n ] [ dup 1n isub fact imul ] if
-] ::
+;
 
-.takeSnd ( (Pair a b) -- b ) [
+.def takeSnd ( (Pair a b) -- b )
   Pair -> Pair>> nip
-] ::
+;
 
-.pairSnd ( a b. a b -- b ) [
+.def pairSnd ( a b. a b -- b )
   Pair takeSnd
-] ::
+;
 
-.lone ( -- Unit ) [
+.def lone ( -- Unit )
   unit
-] ::
+;
 
-.label ( -- Str ) [
+.def label ( -- Str )
   "hi"
-] ::
+;
 
-.flag ( Bool -- Bool ) [
+.def flag ( Bool -- Bool )
   not
-] ::
+;
 
-.sub ( (Int) (Int) -- Int ) [
+.def sub ( (Int) (Int) -- Int )
   isub
-] ::
+;
 
-.wrapCall ( a. a -- a ) [
+.def wrapCall ( a. a -- a )
   quote call
-] ::
+;
 
-.addn ( (Num) (Num) -- Num ) [
+.def addn ( (Num) (Num) -- Num )
   nadd
-] ::
+;
 
-.under ( a b. a b (a -- b) -- b b ) [
+.def under ( a b. a b (a -- b) -- b b )
   dip
-] ::
+;
 
-.choose ( a. a a (Bool) (a a -- a) (a a -- a) -- a ) [
+.def choose ( a. a a (Bool) (a a -- a) (a a -- a) -- a )
   if
-] ::
+;
 
-.fromRight ( a b. b (Either a b) -- b ) [
+.def fromRight ( a b. b (Either a b) -- b )
   Left -> drop,
   Right -> Right>> nip
-] ::
+;
 
-.Either ( a b. Left a | Right b ) ;
+.data Either a b | Left a | Right b ;
 "#,
         r#"
 function iadd(a, b) { return a + b; }
@@ -446,38 +446,38 @@ console.log("ok");
 #[test]
 fn javascript_runs_stack_words() {
     let source = r#"
-.iadd ( Int Int -- Int ) **
-.imul ( Int Int -- Int ) **
-.nadd ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
+.foreign iadd ( Int Int -- Int ) ;
+.foreign imul ( Int Int -- Int ) ;
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
 
-.rotated ( Int Int Int -- Int Int Int ) [ rot ] ::
-.unrotated ( Int Int Int -- Int Int Int ) [ unrot ] ::
-.doubled ( Int Int -- Int Int Int Int ) [ dup2 ] ::
-.tucked ( Int Int -- Int Int Int ) [ tuck ] ::
-.dipped ( Int Int Int -- Int Int Int ) [ [ 1n iadd ] dip2 ] ::
-.kept ( Int -- Int Int ) [ [ 1n iadd ] keep ] ::
-.both ( Num -- Num Num ) [ [ 2 nmul ] [ 3 nadd ] bi ] ::
-.each ( Num Num -- Num Num ) [ [ 1 nadd ] bia ] ::
-.spread ( Int Int -- Int Int ) [ [ 1n iadd ] [ 2n imul ] bis ] ::
-.three ( Int -- Int Int Int ) [ [ 1n iadd ] [ 2n imul ] [ 3n iadd ] tri ] ::
-.applyBi ( Num (Num -- Num) (Num -- Num) -- Num Num ) [ bi ] ::
-.hold ( Int (Int -- Int) -- Int Int ) [ keep ] ::
-.added ( Num -- Num ) [ [ 1 nadd ] cons call ] ::
-.pushed ( Num -- Num Num ) [ [ 1 ] cons call ] ::
-.summed ( Num Num -- Num ) [ [ nadd ] cons call ] ::
-.wrapped ( Num -- Num ) [ [ ] cons call ] ::
-.closed ( Num (Num -- Num) -- ( -- Num ) ) [ cons ] ::
-.closed2 ( Num (Num Num -- Num) -- ( Num -- Num ) ) [ cons ] ::
-.applied ( Num (Num -- Num) -- Num ) [ [ call ] cons call ] ::
-.applied2 ( Num Num (Num Num -- Num) -- Num ) [ [ call ] cons call ] ::
-.choose ( Num Num Bool -- Num ) [ [ drop ] [ nip ] [ if ] cons cons call ] ::
+.def rotated ( Int Int Int -- Int Int Int ) rot ;
+.def unrotated ( Int Int Int -- Int Int Int ) unrot ;
+.def doubled ( Int Int -- Int Int Int Int ) dup2 ;
+.def tucked ( Int Int -- Int Int Int ) tuck ;
+.def dipped ( Int Int Int -- Int Int Int ) [ 1n iadd ] dip2 ;
+.def kept ( Int -- Int Int ) [ 1n iadd ] keep ;
+.def both ( Num -- Num Num ) [ 2 nmul ] [ 3 nadd ] bi ;
+.def each ( Num Num -- Num Num ) [ 1 nadd ] bia ;
+.def spread ( Int Int -- Int Int ) [ 1n iadd ] [ 2n imul ] bis ;
+.def three ( Int -- Int Int Int ) [ 1n iadd ] [ 2n imul ] [ 3n iadd ] tri ;
+.def applyBi ( Num (Num -- Num) (Num -- Num) -- Num Num ) bi ;
+.def hold ( Int (Int -- Int) -- Int Int ) keep ;
+.def added ( Num -- Num ) [ 1 nadd ] cons call ;
+.def pushed ( Num -- Num Num ) [ 1 ] cons call ;
+.def summed ( Num Num -- Num ) [ nadd ] cons call ;
+.def wrapped ( Num -- Num ) [ ] cons call ;
+.def closed ( Num (Num -- Num) -- ( -- Num ) ) cons ;
+.def closed2 ( Num (Num Num -- Num) -- ( Num -- Num ) ) cons ;
+.def applied ( Num (Num -- Num) -- Num ) [ call ] cons call ;
+.def applied2 ( Num Num (Num Num -- Num) -- Num ) [ call ] cons call ;
+.def choose ( Num Num Bool -- Num ) [ drop ] [ nip ] [ if ] cons cons call ;
 "#;
     let code = js(source);
     assert!(!code.contains("rot("), "shuffle became a call:\n{code}");
     assert!(!code.contains("cons("), "cons became a call:\n{code}");
     assert_eq!(
-        js(".rotated ( Int Int Int -- Int Int Int ) [ rot ] ::"),
+        js(".def rotated ( Int Int Int -- Int Int Int ) rot ;"),
         "export function rotated(v0, v1, v2) {\n  return [v1, v2, v0];\n}\n"
     );
     run(
@@ -530,7 +530,7 @@ if (choose(1, 2, false) !== 2) throw new Error("choose false " + choose(1, 2, fa
 
 #[test]
 fn javascript_runs_the_maybe_example() {
-    let source = ".Maybe ( a. Nothing | Just a ) ;\n\n.fromMaybe ( a (Maybe a) -- a ) [\n  Nothing -> drop,\n  Just -> Just>> nip\n] ::\n\n.mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) ) [\n  Nothing _ -> drop2 Nothing,\n  Just _ -> [ Just>> ] dip call Just\n] ::\n";
+    let source = ".data Maybe a | Nothing | Just a ;\n\n.def fromMaybe ( a (Maybe a) -- a )\n  Nothing -> drop,\n  Just -> Just>> nip\n;\n\n.def mapMaybe ( (Maybe a) (a -- b) -- (Maybe b) )\n  Nothing _ -> drop2 Nothing,\n  Just _ -> [ Just>> ] dip call Just\n;\n";
     let module = parse(source, ParseMode::Source).unwrap();
     let code = javascript(&module).unwrap_or_else(|error| panic!("{}", error.message));
     let dir = std::env::temp_dir().join(format!("plylang-maybe-{}", std::process::id()));
@@ -563,12 +563,12 @@ if (mapped.$$tag !== "Just" || mapped.value !== 42n) throw new Error("map just "
 fn javascript_runs_a_type_test() {
     let code = js(&checks(
         r#"
-.Option ( a. None | Some a ) ;
+.data Option a | None | Some a ;
 
-.take ( (Option (Array Num)) -- (Array Num) ) [
+.def take ( (Option (Array Num)) -- (Array Num) )
   (Some (Array Num)) -> Some>>,
   None -> drop < >
-] ::
+;
 "#,
     ));
     assert!(
@@ -577,13 +577,13 @@ fn javascript_runs_a_type_test() {
     );
     let code = js(&checks(
         r#"
-.Option ( a. None | Some a ) ;
+.data Option a | None | Some a ;
 
-.normalized ( (Option a) -- (Array Num) ) [
+.def normalized ( (Option a) -- (Array Num) )
   (Some (Array Num)) -> Some>>,
   (Some (Array (Array Num))) -> drop < >,
   _ -> drop < >
-] ::
+;
 "#,
     ));
     assert!(
@@ -597,22 +597,22 @@ fn javascript_runs_a_type_test() {
     run(
         &checks(
             r#"
-.Option ( a. None | Some a ) ;
+.data Option a | None | Some a ;
 
-.normalized ( (Option a) -- (Array Num) ) [
+.def normalized ( (Option a) -- (Array Num) )
   (Some (Array Num)) -> Some>>,
   (Some (Array Str)) -> drop < 1 >,
   _ -> drop < 2 >
-] ::
+;
 
-.kind ( (Option a) -- Num ) [
+.def kind ( (Option a) -- Num )
   (Some Bool) -> drop 1,
   (Some Int) -> drop 2,
   (Some Str) -> drop 3,
   (Some Num) -> drop 4,
   (Some (Array (Array Num))) -> drop 5,
   _ -> drop 0
-] ::
+;
 "#,
         ),
         &format!(
@@ -648,18 +648,18 @@ if (kind(None) !== 0) throw new Error("kind none");
 
 #[test]
 fn javascript_tests_a_host_shape() {
-    let unit = js(".both ( Unit Bool -- Bool ) [ unit true -> drop2 true, unit false -> drop2 false ] ::\n");
+    let unit = js(".def both ( Unit Bool -- Bool ) unit true -> drop2 true, unit false -> drop2 false ;\n");
     assert!(unit.contains("=== undefined"), "{unit}");
     assert!(!unit.contains(".tag"), "{unit}");
     run(
         &checks(
             r#"
-.held ( a. a -- a ) [
+.def held ( a. a -- a )
   Num -> ,
   _ ->
-] ::
+;
 
-.kind ( a. a -- Num ) [
+.def kind ( a. a -- Num )
   Num -> drop 1,
   Int -> drop 2,
   Str -> drop 3,
@@ -667,12 +667,12 @@ fn javascript_tests_a_host_shape() {
   Array -> drop 5,
   Unit -> drop 6,
   _ -> drop 0
-] ::
+;
 
-.nums ( a. a -- Num ) [
+.def nums ( a. a -- Num )
   (Array Num) -> drop 1,
   _ -> drop 0
-] ::
+;
 "#,
         ),
         &format!(
@@ -700,17 +700,17 @@ if (nums("a") !== 0) throw new Error("not array");
 fn javascript_runs_a_spilled_type_test() {
     let concrete = js(&checks(
         r#"
-.Option ( a. None | Some a ) ;
-.Age ( Age Num ) ==
+.data Option a | None | Some a ;
+.newtype Age = Num ;
 
-.take ( (Option Num) -- Num ) [
+.def take ( (Option Num) -- Num )
   (Some Num) -> Some>>,
   None -> drop 0
-] ::
+;
 
-.years ( Age -- Num ) [
+.def years ( Age -- Num )
   (Age Num) -> Age>>
-] ::
+;
 "#,
     ));
     assert!(
@@ -720,33 +720,33 @@ fn javascript_runs_a_spilled_type_test() {
     run(
         &checks(
             r#"
-.Option ( a. None | Some a ) ;
-.Pair ( a b. Pair .frs a .snd b ) ;
-.Age ( Age Num ) ==
+.data Option a | None | Some a ;
+.data Pair a b .frs a .snd b ;
+.newtype Age = Num ;
 
-.amount ( (Option a) -- Num ) [
+.def amount ( (Option a) -- Num )
   (Some Num) -> Some>>,
   _ -> drop 0
-] ::
+;
 
-.items ( (Option a) -- (Array Num) ) [
+.def items ( (Option a) -- (Array Num) )
   (Some (Array Num)) -> Some>>,
   _ -> drop < 0 >
-] ::
+;
 
-.halves ( a b. (Pair a b) -- Num Str ) [
+.def halves ( a b. (Pair a b) -- Num Str )
   (Pair Num Str) -> Pair>>,
   _ -> drop 0 ""
-] ::
+;
 
-.take ( (Option Num) -- Num ) [
+.def take ( (Option Num) -- Num )
   (Some Num) -> Some>>,
   None -> drop 0
-] ::
+;
 
-.years ( Age -- Num ) [
+.def years ( Age -- Num )
   (Age Num) -> Age>>
-] ::
+;
 "#,
         ),
         &format!(
@@ -782,14 +782,14 @@ fn javascript_leaves_a_wild_slot() {
     run(
         &checks(
             r#"
-.kept ( a. a -- a ) [
+.def kept ( a. a -- a )
   Num -> ,
   _ ->
-] ::
-.tag ( a. a -- Num ) [
+;
+.def tag ( a. a -- Num )
   Num -> drop 1,
   _ -> drop 0
-] ::
+;
 "#,
         ),
         &format!(
@@ -809,15 +809,15 @@ if (tag(null) !== 0) throw new Error("tag null");
 fn javascript_calls_a_buffer_check() {
     let code = js(&checks(
         r#"
-.Buffer () *
-.isBuffer ( b. b -- Bool ) **
-.sizeBuffer ( Buffer -- Num ) **
-( Nullary Buffer ) [ .checkNullary isBuffer ] #
+.foreign Buffer ;
+.foreign isBuffer ( b. b -- Bool ) ;
+.foreign sizeBuffer ( Buffer -- Num ) ;
+.impl Nullary Buffer .checkNullary isBuffer ;
 
-.bytes ( b. b -- Num ) [
+.def bytes ( b. b -- Num )
   Buffer -> sizeBuffer,
   _ -> drop 0
-] ::
+;
 "#,
     ));
     assert!(code.contains("isBuffer("), "{code}");
@@ -828,20 +828,20 @@ fn javascript_calls_a_buffer_check() {
 fn javascript_calls_a_binary_check() {
     let code = js(&checks(
         r#"
-.Map ( k a. ) *
-.isMap ( b. b -- Bool ) **
-.keyMap ( k a. (Map k a) (k -- Bool) -- Bool ) **
-.valMap ( k a. (Map k a) (a -- Bool) -- Bool ) **
-( Binary Map ) [
+.foreign Map k a ;
+.foreign isMap ( b. b -- Bool ) ;
+.foreign keyMap ( k a. (Map k a) (k -- Bool) -- Bool ) ;
+.foreign valMap ( k a. (Map k a) (a -- Bool) -- Bool ) ;
+.impl Binary Map
   .checkBinary isMap
   .checkBinary_1 keyMap
   .checkBinary_2 valMap
-] #
+;
 
-.picked ( b. b -- Num ) [
+.def picked ( b. b -- Num )
   (Map Str Num) -> drop 1,
   _ -> drop 0
-] ::
+;
 "#,
     ));
     assert!(
@@ -860,26 +860,26 @@ fn javascript_calls_a_binary_check() {
 fn javascript_runs_based_literals() {
     run(
         r#"
-.bin ( -- Num ) [ 0b1010 ] ::
-.oct ( -- Num ) [ 0o10 ] ::
-.hex ( -- Num ) [ 0xFF ] ::
-.grouped ( -- Num ) [ 1_000 ] ::
-.frac ( -- Num ) [ 1.5_0 ] ::
-.exp ( -- Num ) [ 1e1_2 ] ::
-.bits ( -- Int ) [ 0b1010n ] ::
-.wide ( -- Int ) [ -0x10n ] ::
-.mask ( -- Int ) [ 0xFF_FFn ] ::
+.def bin ( -- Num ) 0b1010 ;
+.def oct ( -- Num ) 0o10 ;
+.def hex ( -- Num ) 0xFF ;
+.def grouped ( -- Num ) 1_000 ;
+.def frac ( -- Num ) 1.5_0 ;
+.def exp ( -- Num ) 1e1_2 ;
+.def bits ( -- Int ) 0b1010n ;
+.def wide ( -- Int ) -0x10n ;
+.def mask ( -- Int ) 0xFF_FFn ;
 
-.seen ( Num -- Num ) [
+.def seen ( Num -- Num )
   0b1010 -> drop 1,
   0x10 -> drop 2,
   _ -> drop 0
-] ::
+;
 
-.seenInt ( Int -- Int ) [
+.def seenInt ( Int -- Int )
   0o10n -> drop 1n,
   _ -> drop 0n
-] ::
+;
 "#,
         r#"
 if (bin() !== 10) throw new Error("bin");
@@ -904,13 +904,13 @@ if (seenInt(9n) !== 0n) throw new Error("seen int other");
 fn javascript_runs_a_three_arm_match() {
     run(
         r#"
-.Color ( Red | Green | Blue ) ;
+.data Color | Red | Green | Blue ;
 
-.code ( Color -- Int ) [
+.def code ( Color -- Int )
   Red -> drop 1n,
   Green -> drop 2n,
   Blue -> drop 3n
-] ::
+;
 "#,
         r#"
 if (code(Red) !== 1n) throw new Error("red");
@@ -923,36 +923,36 @@ if (code(Blue) !== 3n) throw new Error("blue");
 #[test]
 fn class_method_calls_the_instance_word() {
     let body = r#"
-.ieq ( Int Int -- Bool ) **
-.ineg ( Int -- Int ) **
-.idiv ( Int Int -- Int ) **
+.foreign ieq ( Int Int -- Bool ) ;
+.foreign ineg ( Int -- Int ) ;
+.foreign idiv ( Int Int -- Int ) ;
 
-.Maybe ( a. Nothing | Just a ) ;
+.data Maybe a | Nothing | Just a ;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.eqInt ( Int Int -- Bool ) [ ieq ] ::
+.def eqInt ( Int Int -- Bool ) ieq ;
 
-( Eq Int ) [ .eq eqInt ] #
+.impl Eq Int .eq eqInt ;
 
-.use ( Int Int -- Bool ) [ eq ] ::
-.same ( a. Eq a => a a -- Bool ) [ eq ] ::
-.useSame ( Int Int -- Bool ) [ same ] ::
+.def use ( Int Int -- Bool ) eq ;
+.def same ( a. Eq a => a a -- Bool ) eq ;
+.def useSame ( Int Int -- Bool ) same ;
 
-.Functor ( f. .map ( a b. (f a) (a -- b) -- (f b) ) ) &
+.class Functor f .map ( a b. (f a) (a -- b) -- (f b) ) ;
 
-.mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) ) [
+.def mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) )
   Nothing _ -> drop2 Nothing,
   Just _ -> [ Just>> ] dip call Just
-] ::
+;
 
-( Functor Maybe ) [ .map mapMaybe ] #
+.impl Functor Maybe .map mapMaybe ;
 
-.negate ( (Maybe Int) -- (Maybe Int) ) [ [ ineg ] map ] ::
+.def negate ( (Maybe Int) -- (Maybe Int) ) [ ineg ] map ;
 
-.divInt ( Int Int -- (Maybe Int) ) [
+.def divInt ( Int Int -- (Maybe Int) )
   dup 0n ieq [ drop drop Nothing ] [ idiv Just ] if
-] ::
+;
 "#;
     let code = js(body);
     assert!(code.contains("eqInt("), "{code}");
@@ -983,28 +983,28 @@ if (divInt(1n, 0n).$$tag !== "Nothing") throw new Error("div0");
 #[test]
 fn maybe_equality_closes_over_the_inner_dictionary() {
     let body = r#"
-.ieq ( Int Int -- Bool ) **
+.foreign ieq ( Int Int -- Bool ) ;
 
-.Maybe ( a. Nothing | Just a ) ;
+.data Maybe a | Nothing | Just a ;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.eqInt ( Int Int -- Bool ) [ ieq ] ::
+.def eqInt ( Int Int -- Bool ) ieq ;
 
-( Eq Int ) [ .eq eqInt ] #
+.impl Eq Int .eq eqInt ;
 
-.eqMaybe ( a. Eq a => (Maybe a) (Maybe a) -- Bool ) [
+.def eqMaybe ( a. Eq a => (Maybe a) (Maybe a) -- Bool )
   Nothing Nothing -> drop2 true,
   Just Nothing -> drop2 false,
   Nothing Just -> drop2 false,
   Just Just -> [ Just>> ] bia eq
-] ::
+;
 
-( Eq (Maybe a) ) [ .eq eqMaybe ] #
+.impl Eq (Maybe a) .eq eqMaybe ;
 
-.same ( a. Eq a => a a -- Bool ) [ eq ] ::
-.useEq ( (Maybe Int) (Maybe Int) -- Bool ) [ eq ] ::
-.useSame ( (Maybe Int) (Maybe Int) -- Bool ) [ same ] ::
+.def same ( a. Eq a => a a -- Bool ) eq ;
+.def useEq ( (Maybe Int) (Maybe Int) -- Bool ) eq ;
+.def useSame ( (Maybe Int) (Maybe Int) -- Bool ) same ;
 "#;
     let code = js(body);
     assert!(code.contains("eqMaybe("), "{code}");
@@ -1030,21 +1030,21 @@ if (useSame(Nothing, Nothing) !== true) throw new Error("same nn");
 #[test]
 fn a_superclass_dictionary_carries_the_parent() {
     let body = r#"
-.ieq ( Int Int -- Bool ) **
+.foreign ieq ( Int Int -- Bool ) ;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.Ord ( a. Eq a => .compare ( a a -- Bool ) ) &
+.class Eq a => Ord a .compare ( a a -- Bool ) ;
 
-.eqInt ( Int Int -- Bool ) [ ieq ] ::
-.cmpInt ( Int Int -- Bool ) [ drop drop true ] ::
+.def eqInt ( Int Int -- Bool ) ieq ;
+.def cmpInt ( Int Int -- Bool ) drop drop true ;
 
-( Eq Int ) [ .eq eqInt ] #
-( Ord Int ) [ .compare cmpInt ] #
+.impl Eq Int .eq eqInt ;
+.impl Ord Int .compare cmpInt ;
 
-.both ( Ord a => a a -- Bool ) [ eq ] ::
-.use ( Int Int -- Bool ) [ eq ] ::
-.useBoth ( Int Int -- Bool ) [ both ] ::
+.def both ( Ord a => a a -- Bool ) eq ;
+.def use ( Int Int -- Bool ) eq ;
+.def useBoth ( Int Int -- Bool ) both ;
 "#;
     let code = js(body);
     assert!(code.contains("eqInt("), "{code}");
@@ -1065,34 +1065,34 @@ if (useBoth(1n, 2n) !== false) throw new Error("both neq");
 #[test]
 fn a_concrete_dictionary_is_shared_at_module_scope() {
     let body = r#"
-.ieq ( Int Int -- Bool ) **
+.foreign ieq ( Int Int -- Bool ) ;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.eqInt ( Int Int -- Bool ) [ ieq ] ::
+.def eqInt ( Int Int -- Bool ) ieq ;
 
-( Eq Int ) [ .eq eqInt ] #
+.impl Eq Int .eq eqInt ;
 
-.same ( a. Eq a => a a -- Bool ) [ eq ] ::
-.once ( Int Int -- Bool ) [ same ] ::
-.twice ( Int Int Int Int -- Bool Bool ) [ [ same ] dip2 same ] ::
-.branch ( Int Int Bool -- Bool ) [ [ same ] [ same ] if ] ::
-.later ( Int Int -- ( -- Bool ) ) [ [ same ] cons cons ] ::
-.open ( a. Eq a => a a -- Bool ) [ same ] ::
+.def same ( a. Eq a => a a -- Bool ) eq ;
+.def once ( Int Int -- Bool ) same ;
+.def twice ( Int Int Int Int -- Bool Bool ) [ same ] dip2 same ;
+.def branch ( Int Int Bool -- Bool ) [ same ] [ same ] if ;
+.def later ( Int Int -- ( -- Bool ) ) [ same ] cons cons ;
+.def open ( a. Eq a => a a -- Bool ) same ;
 
-.Maybe ( a. Nothing | Just a ) ;
+.data Maybe a | Nothing | Just a ;
 
-.eqMaybe ( a. Eq a => (Maybe a) (Maybe a) -- Bool ) [
+.def eqMaybe ( a. Eq a => (Maybe a) (Maybe a) -- Bool )
   Nothing Nothing -> drop2 true,
   Just Nothing -> drop2 false,
   Nothing Just -> drop2 false,
   Just Just -> [ Just>> ] bia eq
-] ::
+;
 
-( Eq (Maybe a) ) [ .eq eqMaybe ] #
+.impl Eq (Maybe a) .eq eqMaybe ;
 
-.useOpen ( a. Eq a => (Maybe a) (Maybe a) -- Bool ) [ same ] ::
-.useInt ( (Maybe Int) (Maybe Int) -- Bool ) [ same ] ::
+.def useOpen ( a. Eq a => (Maybe a) (Maybe a) -- Bool ) same ;
+.def useInt ( (Maybe Int) (Maybe Int) -- Bool ) same ;
 "#;
     let code = js(body);
     assert_eq!(code.matches("({ eq: eqInt })").count(), 1, "{code}");
@@ -1183,37 +1183,37 @@ if (useInt(Just(1n), Nothing) !== false) throw new Error("useInt mixed");
 #[test]
 fn result_type_picks_empty_and_pure() {
     let body = r#"
-.scat ( Str Str -- Str ) **
-.iadd ( Int Int -- Int ) **
+.foreign scat ( Str Str -- Str ) ;
+.foreign iadd ( Int Int -- Int ) ;
 
-.Neutral ( a. .empty ( -- a ) ) &
-.Appendable ( a. .append ( a a -- a ) ) &
-.Liftable ( f. .pure ( a -- (f a) ) ) &
-.Chainable ( m. .bind ( (m a) (a -- (m b)) -- (m b) ) ) &
+.class Neutral a .empty ( -- a ) ;
+.class Appendable a .append ( a a -- a ) ;
+.class Liftable f .pure ( a -- (f a) ) ;
+.class Chainable m .bind ( (m a) (a -- (m b)) -- (m b) ) ;
 
-.emptyString ( -- Str ) [ "" ] ::
-.appendString ( Str Str -- Str ) [ scat ] ::
+.def emptyString ( -- Str ) "" ;
+.def appendString ( Str Str -- Str ) scat ;
 
-( Neutral Str ) [ .empty emptyString ] #
-( Appendable Str ) [ .append appendString ] #
+.impl Neutral Str .empty emptyString ;
+.impl Appendable Str .append appendString ;
 
-.blank ( -- Str ) [ empty ] ::
-.beside ( Str -- Str ) [ empty swap append ] ::
+.def blank ( -- Str ) empty ;
+.def beside ( Str -- Str ) empty swap append ;
 
-.Maybe ( a. Nothing | Just a ) ;
+.data Maybe a | Nothing | Just a ;
 
-.pureMaybe ( a -- (Maybe a) ) [ Just ] ::
+.def pureMaybe ( a -- (Maybe a) ) Just ;
 
-.bindMaybe ( (Maybe a) (a -- (Maybe b)) -- (Maybe b) ) [
+.def bindMaybe ( (Maybe a) (a -- (Maybe b)) -- (Maybe b) )
   Nothing _ -> drop2 Nothing,
   Just _ -> [ Just>> ] dip call
-] ::
+;
 
-( Liftable Maybe ) [ .pure pureMaybe ] #
-( Chainable Maybe ) [ .bind bindMaybe ] #
+.impl Liftable Maybe .pure pureMaybe ;
+.impl Chainable Maybe .bind bindMaybe ;
 
-.wrapped ( Int -- (Maybe Int) ) [ pure ] ::
-.chainInc ( (Maybe Int) -- (Maybe Int) ) [ [ 1n iadd pure ] bind ] ::
+.def wrapped ( Int -- (Maybe Int) ) pure ;
+.def chainInc ( (Maybe Int) -- (Maybe Int) ) [ 1n iadd pure ] bind ;
 "#;
     let code = js(body);
     assert!(code.contains("emptyString("), "{code}");
@@ -1238,7 +1238,7 @@ if (chainInc(Nothing).$$tag !== "Nothing") throw new Error("chain nothing");
 #[test]
 fn a_product_field_is_property_access() {
     assert_eq!(
-        js(".Person ( Person .name Str .age Num ) ;\n\n.nameOf ( Person -- Str ) [ name>> ] ::"),
+        js(".data Person .name Str .age Num ;\n\n.def nameOf ( Person -- Str ) name>> ;"),
         "export const Person = (v0, v1) => ({ $$tag: \"Person\", name: v0, age: v1 });\n\nexport function nameOf(v0) {\n  const v1 = v0.name;\n  return v1;\n}\n"
     );
 }
@@ -1246,18 +1246,18 @@ fn a_product_field_is_property_access() {
 #[test]
 fn named_constructor_field_is_a_property() {
     assert_eq!(
-        js(".Entry ( Entry .id Num .at Num ) ;\n\n.get ( Entry -- Num ) [ at>> ] ::\n"),
+        js(".data Entry .id Num .at Num ;\n\n.def get ( Entry -- Num ) at>> ;\n"),
         "export const Entry = (v0, v1) => ({ $$tag: \"Entry\", id: v0, at: v1 });\n\nexport function get(v0) {\n  const v1 = v0.at;\n  return v1;\n}\n"
     );
     run(
         r#"
-.nadd ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
 
-.Entry ( Entry .id Num .at Num ) ;
+.data Entry .id Num .at Num ;
 
-.shift ( Entry -- Entry ) [
+.def shift ( Entry -- Entry )
   dup at>> 1 nadd >>at
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -1268,7 +1268,7 @@ if (next.at !== 11 || next.id !== 1 || next.$$tag !== "Entry") throw new Error("
 "#,
     );
     let tagged = js(
-        ".Entry ( Entry .tag Num .at Num | Nope ) ;\n\n.read ( Entry -- Num ) [ Entry -> tag>>, Nope -> drop 0 ] ::\n",
+        ".data Entry | Entry .tag Num .at Num | Nope ;\n\n.def read ( Entry -- Num ) Entry -> tag>>, Nope -> drop 0 ;\n",
     );
     assert!(tagged.contains("$$tag: \"Entry\""), "{tagged}");
     assert!(tagged.contains("tag: v0"), "{tagged}");
@@ -1279,17 +1279,17 @@ if (next.at !== 11 || next.id !== 1 || next.$$tag !== "Entry") throw new Error("
     assert!(!tagged.contains(".$tag"), "{tagged}");
     run(
         r#"
-.Entry ( Entry .tag Num .at Num | Nope ) ;
+.data Entry | Entry .tag Num .at Num | Nope ;
 
-.kind ( Entry -- Int ) [
+.def kind ( Entry -- Int )
   Entry -> drop 0n,
   Nope -> drop 1n
-] ::
+;
 
-.read ( Entry -- Num ) [
+.def read ( Entry -- Num )
   Entry -> tag>>,
   Nope -> drop 0
-] ::
+;
 "#,
         r#"
 const row = Entry(7, 10);
@@ -1301,10 +1301,10 @@ if (read(row) !== 7) throw new Error("read");
     );
     run(
         r#"
-.Row ( Row .tag Num .at Num ) ;
+.data Row .tag Num .at Num ;
 
-.read ( Row -- Num ) [ tag>> ] ::
-.move ( Row Num -- Row ) [ >>tag ] ::
+.def read ( Row -- Num ) tag>> ;
+.def move ( Row Num -- Row ) >>tag ;
 "#,
         r#"
 const row = Row(7, 10);
@@ -1319,22 +1319,22 @@ if (row.tag !== 7 || next.tag !== 8 || next.$$tag !== "Row" || next.at !== 10) t
 #[test]
 fn a_bare_constructor_keeps_and_updates_its_value() {
     let source = "\
-.Response ( Sent .status Num .body Str | Redirect .status Num .location Str ) ;
+.data Response | Sent .status Num .body Str | Redirect .status Num .location Str ;
 
-.emptied ( Response -- Response ) [
+.def emptied ( Response -- Response )
   Sent -> \"\" >>body,
   Redirect ->
-] ::
+;
 
-.bodyOf ( Response -- Str ) [
+.def bodyOf ( Response -- Str )
   Sent -> body>>,
   Redirect -> location>>
-] ::
+;
 
-.spill ( Response -- Num Str ) [
+.def spill ( Response -- Num Str )
   Sent -> Sent>>,
   Redirect -> Redirect>>
-] ::
+;
 ";
     let code = js(source);
     assert!(code.contains(".$$tag === \"Sent\""), "{code}");
@@ -1363,15 +1363,15 @@ if (spilled[0] !== 200 || spilled[1] !== "hello") throw new Error("spill " + JSO
 fn javascript_reads_product_fields() {
     run(
         r#"
-.Person ( Person .name Str .age Int ) ;
+.data Person .name Str .age Int ;
 
-.person ( -- Person ) **
+.foreign person ( -- Person ) ;
 
-.nameOf ( Person -- Str ) [ name>> ] ::
-.ageOf ( Person -- Int ) [ age>> ] ::
-.keepName ( Person -- Person Str ) [ dup name>> ] ::
-.quoted ( Person -- Str ) [ [ name>> ] call ] ::
-.personName ( -- Str ) [ person name>> ] ::
+.def nameOf ( Person -- Str ) name>> ;
+.def ageOf ( Person -- Int ) age>> ;
+.def keepName ( Person -- Person Str ) dup name>> ;
+.def quoted ( Person -- Str ) [ name>> ] call ;
+.def personName ( -- Str ) person name>> ;
 "#,
         r#"
 function person() { return { $$tag: "Person", name: "Ada", age: 36n }; }
@@ -1390,22 +1390,22 @@ if (personName() !== "Ada") throw new Error("foreign");
 fn javascript_runs_a_local_captured_by_a_quotation() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.amap ( (Array a) (a -- b) -- (Array b) ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;
 
-.addToAll ( Num (Array Num) -- (Array Num) ) [
+.def addToAll ( Num (Array Num) -- (Array Num) )
   .xs : .n :
   xs [ n nadd ] amap
-] ::
+;
 
-.curry ( a b c. a (a b -- c) -- (b -- c) ) [
+.def curry ( a b c. a (a b -- c) -- (b -- c) )
   .q : .x :
   [ x swap q call ]
-] ::
+;
 
-.addOne ( Num -- Num ) [
+.def addOne ( Num -- Num )
   1 [ nadd ] curry call
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -1424,15 +1424,15 @@ if (addOne(4) !== 5) throw new Error("addOne");
 fn call_runs_a_quotation_returned_by_call() {
     run(
         r#"
-.applyTo ( a b. ( -- a ) ( -- (a -- b) ) -- b ) [
+.def applyTo ( a b. ( -- a ) ( -- (a -- b) ) -- b )
   .getF : .act :
   act call getF call call
-] ::
+;
 
-.later ( a b. ( -- a ) ( -- (a -- b) ) -- ( -- b ) ) [
+.def later ( a b. ( -- a ) ( -- (a -- b) ) -- ( -- b ) )
   .getF : .act :
   [ act call getF call call ]
-] ::
+;
 "#,
         r#"
 const result = applyTo(() => 1, () => (n) => n + 1);
@@ -1446,7 +1446,7 @@ if (suspended() !== 2) throw new Error("later " + suspended());
 #[test]
 fn reserved_name_is_exported_as_the_ply_word() {
     assert_eq!(
-        js(".new ( Num -- Num ) [ dup drop ] ::"),
+        js(".def new ( Num -- Num ) dup drop ;"),
         "\
 function ply_new(v0) {
   return v0;
@@ -1460,16 +1460,16 @@ export { ply_new as new };
 fn call_runs_each_step_of_a_curried_quotation() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
 
-.curry ( a b c d. (a b c -- d) -- (a -- (b -- (c -- d))) ) [
+.def curry ( a b c d. (a b c -- d) -- (a -- (b -- (c -- d))) )
   .f :
   [ .a : [ .b : [ .c : a b c f call ] ] ]
-] ::
+;
 
-.use ( -- Num ) [
+.def use ( -- Num )
   3 2 1 [ nadd nadd ] curry call call call
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -1481,9 +1481,9 @@ if (use() !== 6) throw new Error("curry " + use());
 #[test]
 fn call_uses_function_arity_without_a_binder() {
     js(r#"
-.nadd ( Num Num -- Num ) **
-.run ( Num (Num -- Num) -- Num ) [ [ call ] call ] ::
-.use ( -- Num ) [ 2 [ 3 nadd ] run ] ::
+.foreign nadd ( Num Num -- Num ) ;
+.def run ( Num (Num -- Num) -- Num ) [ call ] call ;
+.def use ( -- Num ) 2 [ 3 nadd ] run ;
 "#);
 }
 
@@ -1491,22 +1491,22 @@ fn call_uses_function_arity_without_a_binder() {
 fn call_runs_a_function_bound_in_the_quotation() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.reduce ( a b. (Array a) b (b a -- b) -- b ) **
-.push ( (Array a) a -- (Array a) ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign reduce ( a b. (Array a) b (b a -- b) -- b ) ;
+.foreign push ( (Array a) a -- (Array a) ) ;
 
-.run ( Num (Num -- Num) -- Num ) [ [ call ] call ] ::
+.def run ( Num (Num -- Num) -- Num ) [ call ] call ;
 
-.applyArray ( a b. (Array a) (Array (a -- b)) -- (Array b) ) [
+.def applyArray ( a b. (Array a) (Array (a -- b)) -- (Array b) )
   .fs : .xs :
   fs <> [ .f : .acc : xs acc [ .x : .ys : ys x f call push ] reduce ] reduce
-] ::
+;
 
-.use ( -- Num ) [ 2 [ 3 nadd ] run ] ::
+.def use ( -- Num ) 2 [ 3 nadd ] run ;
 
-.both ( -- (Array Num) ) [
+.def both ( -- (Array Num) )
   < 1 2 > < [ 10 nadd ] [ 20 nadd ] > applyArray
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -1526,10 +1526,10 @@ if (got !== "11,12,21,22") throw new Error("apply " + got);
 fn call_runs_a_function_read_from_a_field() {
     run(
         r#"
-.Task ( Task (Num -- Num) ) ;
+.data Task | Task (Num -- Num) ;
 
-.runTask ( Task Num -- Num ) [ .n : Task>> .go : n go call ] ::
-.later ( Task Num -- ( -- Num ) ) [ .n : Task>> .go : n go [ call ] cons cons ] ::
+.def runTask ( Task Num -- Num ) .n : Task>> .go : n go call ;
+.def later ( Task Num -- ( -- Num ) ) .n : Task>> .go : n go [ call ] cons cons ;
 "#,
         r#"
 const task = Task((n) => n + 1);
@@ -1543,9 +1543,9 @@ if (later(task, 3)() !== 4) throw new Error("later");
 fn call_runs_a_function_synonym() {
     run(
         "\
-.Task ( Num -- Num ) -
+.alias Task = ( Num -- Num ) ;
 
-.run ( Num Task -- Num ) [ call ] ::
+.def run ( Num Task -- Num ) call ;
 ",
         "\
 const inc = (n) => n + 1;
@@ -1557,7 +1557,7 @@ if (run(3, inc) !== 4) throw new Error(\"run \" + run(3, inc));
 #[test]
 fn call_runs_a_quotation_returned_by_a_word() {
     assert_eq!(
-        js(".print ( Str -- ) **\n\n.printer ( -- (Str --) ) [ [ print ] ] ::\n\n.say ( Str -- ) [ printer call ] ::\n"),
+        js(".foreign print ( Str -- ) ;\n\n.def printer ( -- (Str --) ) [ print ] ;\n\n.def say ( Str -- ) printer call ;\n"),
         "\
 export function printer() {
   const v1 = (v0) => {
@@ -1577,7 +1577,7 @@ export function say(v2) {
 #[test]
 fn io_foreign_stays_a_plain_call() {
     assert_eq!(
-        js(".read ( -- Str ) **\n\n.line ( -- Str ) [ read ] ::\n"),
+        js(".foreign read ( -- Str ) ;\n\n.def line ( -- Str ) read ;\n"),
         "export function line() {\n  const v0 = read();\n  return v0;\n}\n"
     );
 }
@@ -1585,11 +1585,11 @@ fn io_foreign_stays_a_plain_call() {
 #[test]
 fn javascript_reports_checker_errors() {
     assert_eq!(
-        js_err(".bad ( Str -- Int ) [ dup drop ] ::"),
+        js_err(".def bad ( Str -- Int ) dup drop ;"),
         "type mismatch: expected Int, found Str"
     );
     assert_eq!(
-        js_err(".bad ( ..s -- ..s ) [ [ [ dup ] call ] drop ] ::"),
+        js_err(".def bad ( ..s -- ..s ) [ [ dup ] call ] drop ;"),
         "quotation arity is not known"
     );
 }
@@ -1598,31 +1598,31 @@ fn javascript_reports_checker_errors() {
 fn javascript_runs_arrays_and_products() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.iadd ( Int Int -- Int ) **
-.amap ( (Array a) (a -- b) -- (Array b) ) **
-.push ( (Array a) a -- (Array a) ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign iadd ( Int Int -- Int ) ;
+.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;
+.foreign push ( (Array a) a -- (Array a) ) ;
 
-.one ( -- Num ) [ 1 ] ::
-.two ( -- Num ) [ 2 ] ::
-.paired ( -- (Array Num) ) [ < 1 dup > ] ::
-.summed ( -- (Array Num) ) [ < 1 2 nadd > ] ::
-.bothWords ( -- (Array Num) ) [ < one two > ] ::
-.twin ( -- Num Num ) [ 4 5 ] ::
-.fromTwin ( -- (Array Num) ) [ < twin > ] ::
-.kept ( -- (Array Num) ) [ < 1 9 drop 2 > ] ::
-.repeat ( Num -- (Array Num) ) [ .n : < n dup > ] ::
-.hidden ( Num -- (Array Num) ) [ drop < 4 dup > ] ::
-.shift ( -- (Array Num) ) [ < 1 2 3 > [ 1 nadd ] amap ] ::
-.exact ( -- (Array Int) ) [ < 1n 2n 3n > [ 1n iadd ] amap ] ::
-.nums ( -- (Array Num) ) [ < 1 2 > ] ::
-.grow ( (Array Num) -- (Array Num) ) [ 3 push ] ::
+.def one ( -- Num ) 1 ;
+.def two ( -- Num ) 2 ;
+.def paired ( -- (Array Num) ) < 1 dup > ;
+.def summed ( -- (Array Num) ) < 1 2 nadd > ;
+.def bothWords ( -- (Array Num) ) < one two > ;
+.def twin ( -- Num Num ) 4 5 ;
+.def fromTwin ( -- (Array Num) ) < twin > ;
+.def kept ( -- (Array Num) ) < 1 9 drop 2 > ;
+.def repeat ( Num -- (Array Num) ) .n : < n dup > ;
+.def hidden ( Num -- (Array Num) ) drop < 4 dup > ;
+.def shift ( -- (Array Num) ) < 1 2 3 > [ 1 nadd ] amap ;
+.def exact ( -- (Array Int) ) < 1n 2n 3n > [ 1n iadd ] amap ;
+.def nums ( -- (Array Num) ) < 1 2 > ;
+.def grow ( (Array Num) -- (Array Num) ) 3 push ;
 
-.Person ( Person .name Str .age Num ) ;
+.data Person .name Str .age Num ;
 
-.person ( -- Person ) [ "Ada" 36 Person ] ::
-.older ( Person -- Person ) [ 37 >>age ] ::
-.bump ( Num Num -- Num Num ) [ [ 1 nadd ] dip ] ::
+.def person ( -- Person ) "Ada" 36 Person ;
+.def older ( Person -- Person ) 37 >>age ;
+.def bump ( Num Num -- Num Num ) [ 1 nadd ] dip ;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -1655,46 +1655,46 @@ if (pair[0] !== 21 || pair[1] !== 5) throw new Error("dip " + pair);
 #[test]
 fn javascript_rejects_a_record() {
     let braces =
-        parse(".bad ( -- Str ) [ { name: \"Ada\" } ] ::\n", ParseMode::Source).unwrap_err();
+        parse(".def bad ( -- Str ) { name: \"Ada\" } ;\n", ParseMode::Source).unwrap_err();
     assert_eq!(braces.message, "expected term");
-    let plus = parse(".bad ( Int -- Int ) [ +city ] ::\n", ParseMode::Source).unwrap_err();
+    let plus = parse(".def bad ( Int -- Int ) +city ;\n", ParseMode::Source).unwrap_err();
     assert_eq!(plus.message, "unexpected character");
 }
 
 #[test]
 fn record_construct_and_multi_field_update_run_under_node() {
     let src = "\
-.User ( User .id Str .name Str .age Num .role Str ) ;
-.add ( Num Num -- Num ) **
+.data User .id Str .name Str .age Num .role Str ;
+.foreign add ( Num Num -- Num ) ;
 
-.makeUser ( Str -- User ) [
+.def makeUser ( Str -- User )
   {
     dup .id
     \"Ada\" .name
     42 .age
     .role
   } User
-] ::
+;
 
-.reordered ( -- User ) [
+.def reordered ( -- User )
   {
     \"admin\" .role
     37 .age
     \"Grace\" .name
     \"u2\" .id
   } User
-] ::
+;
 
-.promote ( User -- User ) [
+.def promote ( User -- User )
   {
     \"lead\" .role
     dup age>> 1 add .age
   } >>
-] ::
+;
 
-.inQuote ( ( -- User ) -- User ) [
+.def inQuote ( ( -- User ) -- User )
   call { \"guest\" .role 10 .age } >>
-] ::
+;
 ";
     let code = js(src);
     assert!(
@@ -1728,24 +1728,24 @@ if (u4.role !== "guest" || u4.age !== 10 || u4.name !== "Grace") {
 #[test]
 fn named_signature_parameters_lower_with_zero_overhead_and_run_under_node() {
     let src = "\
-.Person ( Person .name Str .age Num ) ;
-.add ( Num Num -- Num ) **
+.data Person .name Str .age Num ;
+.foreign add ( Num Num -- Num ) ;
 
-.mkPerson ( .name Str .age Num -- Person ) [
+.def mkPerson ( .name Str .age Num -- Person )
   { name .name age .age } Person
-] ::
+;
 
-.addBonus ( Num .bonus Num -- Num ) [
+.def addBonus ( Num .bonus Num -- Num )
   bonus add
-] ::
+;
 
-.applyTwice ( a. .f ( a -- a ) a -- a ) [
+.def applyTwice ( a. .f ( a -- a ) a -- a )
   f call f call
-] ::
+;
 
-.makeAdder ( .base Num -- ( Num -- Num ) ) [
+.def makeAdder ( .base Num -- ( Num -- Num ) )
   [ base add ]
-] ::
+;
 ";
     let code = js(src);
     assert!(
@@ -1769,7 +1769,7 @@ if (add7(5) !== 12) throw new Error("makeAdder");
 #[test]
 fn at_is_an_ordinary_call() {
     let indexed =
-        js(".at ( (Array a) Num -- a ) **\n\n.second ( (Array Num) -- Num ) [ 1 at ] ::\n");
+        js(".foreign at ( (Array a) Num -- a ) ;\n\n.def second ( (Array Num) -- Num ) 1 at ;\n");
     assert!(indexed.contains("at(v"));
     assert!(!indexed.contains("function at"));
     assert!(!indexed.contains("array index out of range"));
@@ -1778,19 +1778,19 @@ fn at_is_an_ordinary_call() {
 #[test]
 fn a_foreign_type_emits_nothing() {
     let code =
-        js(".Hub ( a. ) *\n.Box ( Box ) ;\n\n.pass ( (Hub a) -- (Hub a) ) [ _ -> ] ::\n");
+        js(".foreign Hub a ;\n.data Box | Box ;\n\n.def pass ( (Hub a) -- (Hub a) ) _ -> ;\n");
     assert_eq!(
         code,
         "export const Box = { $$tag: \"Box\" };\n\nexport function pass(v0) {\n  let v1;\n  v1 = v0;\n  return v1;\n}\n"
     );
     run(
         r#"
-.Box ( a. ) *
+.foreign Box a ;
 
-.make ( a. a -- (Box a) ) **
-.open ( a. (Box a) -- a ) **
+.foreign make ( a. a -- (Box a) ) ;
+.foreign open ( a. (Box a) -- a ) ;
 
-.round ( a. a -- a ) [ make open ] ::
+.def round ( a. a -- a ) make open ;
 "#,
         r#"
 function make(value) { return { value }; }
@@ -1802,21 +1802,21 @@ if (round(7) !== 7) throw new Error("round");
 
 #[test]
 fn javascript_erases_a_newtype_and_expands_a_synonym() {
-    let code = js(".Age ( Age Num ) ==\n\n.older ( Age -- Age ) [ Age -> Age>> Age ] ::\n");
+    let code = js(".newtype Age = Num ;\n\n.def older ( Age -- Age ) Age -> Age>> Age ;\n");
     assert!(code.contains("export const Age = (value) => value;"));
     assert!(!code.contains("tag: \"Age\""));
     run(
         r#"
-.nadd ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
 
-.Person ( Person .name Str .age Num ) ;
-.Human ( Person ) -
+.data Person .name Str .age Num ;
+.alias Human = Person ;
 
-.olderPerson ( Human -- Human ) [ 37 >>age ] ::
+.def olderPerson ( Human -- Human ) 37 >>age ;
 
-.Age ( Age Num ) ==
+.newtype Age = Num ;
 
-.olderAge ( Age -- Age ) [ Age -> Age>> 1 nadd Age ] ::
+.def olderAge ( Age -- Age ) Age -> Age>> 1 nadd Age ;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -1832,100 +1832,100 @@ if (olderAge(36) !== 37) throw new Error("age");
 #[test]
 fn javascript_runs_clauses() {
     let code = js(
-        ".at ( (Array a) Num -- a ) **\n\n.Maybe ( a. Nothing | Just a ) ;\n\n.second ( (Maybe (Array Num)) -- Num ) [\n  Nothing -> drop 0,\n  Just -> Just>> 0 at\n] ::\n",
+        ".foreign at ( (Array a) Num -- a ) ;\n\n.data Maybe a | Nothing | Just a ;\n\n.def second ( (Maybe (Array Num)) -- Num )\n  Nothing -> drop 0,\n  Just -> Just>> 0 at\n;\n",
     );
     assert!(code.contains("at("), "{code}");
     assert!(!code.contains("function at"), "{code}");
     run(
         r#"
-.isub ( Int Int -- Int ) **
-.imul ( Int Int -- Int ) **
-.idiv ( Int Int -- Int ) **
-.iadd ( Int Int -- Int ) **
-.at ( (Array a) Num -- a ) **
+.foreign isub ( Int Int -- Int ) ;
+.foreign imul ( Int Int -- Int ) ;
+.foreign idiv ( Int Int -- Int ) ;
+.foreign iadd ( Int Int -- Int ) ;
+.foreign at ( (Array a) Num -- a ) ;
 
-.Maybe ( a. Nothing | Just a ) ;
+.data Maybe a | Nothing | Just a ;
 
-.toString ( Bool -- Str ) [
+.def toString ( Bool -- Str )
   true -> drop "true",
   false -> drop "false"
-] ::
+;
 
-.fact ( Int -- Int ) [
+.def fact ( Int -- Int )
   0n -> drop 1n,
   _ -> dup 1n isub fact imul
-] ::
+;
 
-.mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) ) [
+.def mapMaybe ( a b. (Maybe a) (a -- b) -- (Maybe b) )
   Nothing _ -> drop2 Nothing,
   Just _ -> [ Just>> ] dip call Just
-] ::
+;
 
-.divInt ( Int Int -- (Maybe Int) ) [
+.def divInt ( Int Int -- (Maybe Int) )
   _ 0n -> drop2 Nothing,
   _ _ -> idiv Just
-] ::
+;
 
-.fromMaybe ( a. a (Maybe a) -- a ) [
+.def fromMaybe ( a. a (Maybe a) -- a )
   _ Nothing -> drop,
   _ Just -> Just>> nip
-] ::
+;
 
-.flatten ( a. (Maybe (Maybe a)) -- (Maybe a) ) [
+.def flatten ( a. (Maybe (Maybe a)) -- (Maybe a) )
   Nothing -> drop Nothing,
   (Just Nothing) -> drop Nothing,
   (Just Just) -> Just>> Just>> Just
-] ::
+;
 
-.fromJust ( (Maybe Int) -- Int ) [
+.def fromJust ( (Maybe Int) -- Int )
   Nothing -> drop 0n,
   Just -> Just>>
-] ::
+;
 
-.isJust ( a. (Maybe a) -- Bool ) [
+.def isJust ( a. (Maybe a) -- Bool )
   Nothing -> drop false,
   Just -> drop true
-] ::
+;
 
-.swapped ( a b. a b -- b a ) [
+.def swapped ( a b. a b -- b a )
   _ _ -> swap
-] ::
+;
 
-.bump ( Int -- Int ) [
+.def bump ( Int -- Int )
   0n -> drop 1n,
   _ -> .n : [ n 1n iadd ] call
-] ::
+;
 
-.Age ( Age Num ) ==
+.newtype Age = Num ;
 
-.years ( Age -- Num ) [
+.def years ( Age -- Num )
   Age -> Age>>
-] ::
+;
 
-.second ( (Maybe (Array Num)) -- Num ) [
+.def second ( (Maybe (Array Num)) -- Num )
   Nothing -> drop 0,
   Just -> Just>> 0 at
-] ::
+;
 
-.isEmpty ( (Array a) -- Bool ) [
+.def isEmpty ( (Array a) -- Bool )
   <> -> drop true,
   _ -> drop false
-] ::
+;
 
-.takeFive ( (Array Int) -- Int ) [
+.def takeFive ( (Array Int) -- Int )
   < 0n 1n _ _ _ > -> dup 2 at swap 3 at imul,
   _ -> drop 0n
-] ::
+;
 
-.onlyJust ( (Array (Maybe Int)) -- Int ) [
+.def onlyJust ( (Array (Maybe Int)) -- Int )
   < Just > -> 0 at fromJust,
   _ -> drop 0n
-] ::
+;
 
-.nested ( (Array (Array Num)) -- Num ) [
+.def nested ( (Array (Array Num)) -- Num )
   < < _ > > -> 0 at 0 at,
   _ -> drop 0
-] ::
+;
 "#,
         r#"
 function isub(a, b) { return a - b; }
@@ -1969,7 +1969,7 @@ if (nested([[]]) !== 0 || nested([]) !== 0 || nested([[1, 2]]) !== 0) throw new 
 "#,
     );
     assert_eq!(
-        js_err(".bad ( Int -- Int ) [ 0n -> drop 1n ] ::\n"),
+        js_err(".def bad ( Int -- Int ) 0n -> drop 1n ;\n"),
         "non-exhaustive match: Int"
     );
 }
@@ -1977,20 +1977,20 @@ if (nested([[]]) !== 0 || nested([]) !== 0 || nested([[1, 2]]) !== 0) throw new 
 #[test]
 fn javascript_runs_named_field_patterns() {
     let code = js(
-        ".Person ( Person .name Str .year Int ) ;\n\n.nameOf ( Person -- Str ) [ Person -> name>> ] ::\n",
+        ".data Person .name Str .year Int ;\n\n.def nameOf ( Person -- Str ) Person -> name>> ;\n",
     );
     assert!(code.contains(".name"), "{code}");
     assert!(!code.contains(".value"), "{code}");
     run(
         r#"
-.Person ( Person .name Str .year Int ) ;
+.data Person .name Str .year Int ;
 
-.nameOf ( Person -- Str ) [ Person -> name>> ] ::
+.def nameOf ( Person -- Str ) Person -> name>> ;
 
-.born ( Person -- Str ) [
+.def born ( Person -- Str )
   (Person _ 1815n) -> name>>,
   (Person _ _) -> name>>
-] ::
+;
 "#,
         r#"
 const ada = Person("Ada", 36n);
@@ -2005,29 +2005,29 @@ if (born(Person("Grace", 1906n)) !== "Grace") throw new Error("grace");
 fn a_method_constraint_is_passed_at_the_call() {
     run(
         r#"
-.Comparable ( a. .eq ( a a -- Bool ) ) &
+.class Comparable a .eq ( a a -- Bool ) ;
 
-.eqInt ( Int Int -- Bool ) [ drop drop true ] ::
+.def eqInt ( Int Int -- Bool ) drop drop true ;
 
-( Comparable Int ) [ .eq eqInt ] #
+.impl Comparable Int .eq eqInt ;
 
-.Wrappable ( f. .wrap ( a -- (f a) ) ) &
+.class Wrappable f .wrap ( a -- (f a) ) ;
 
-.Box ( a. Mk a ) ;
+.data Box a | Mk a ;
 
-.wrapBox ( a -- (Box a) ) [ Mk ] ::
+.def wrapBox ( a -- (Box a) ) Mk ;
 
-( Wrappable Box ) [ .wrap wrapBox ] #
+.impl Wrappable Box .wrap wrapBox ;
 
-.Walk ( t. .step ( f. Wrappable f => (t Int) -- (f (t Int)) ) ) &
+.class Walk t .step ( f. Wrappable f => (t Int) -- (f (t Int)) ) ;
 
-.stepBox ( f. Comparable Int, Wrappable f => (Box Int) -- (f (Box Int)) ) [ wrap ] ::
+.def stepBox ( f. Comparable Int, Wrappable f => (Box Int) -- (f (Box Int)) ) wrap ;
 
-( Walk Box ) [ .step stepBox ] #
+.impl Walk Box .step stepBox ;
 
-.use ( (Box Int) -- (Box (Box Int)) ) [ step ] ::
-.usePoly ( t f. Walk t, Wrappable f => (t Int) -- (f (t Int)) ) [ step ] ::
-.useVia ( (Box Int) -- (Box (Box Int)) ) [ usePoly ] ::
+.def use ( (Box Int) -- (Box (Box Int)) ) step ;
+.def usePoly ( t f. Walk t, Wrappable f => (t Int) -- (f (t Int)) ) step ;
+.def useVia ( (Box Int) -- (Box (Box Int)) ) usePoly ;
 "#,
         r#"
 const once = use(Mk(1n));
@@ -2045,27 +2045,27 @@ if (twice.$$tag !== "Mk" || twice.value.$$tag !== "Mk" || twice.value.value !== 
 #[test]
 fn javascript_runs_a_place() {
     let source = r#"
-.nadd ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
 
-10 .base ( Num ) :
+.var base ( Num ) 10 ;
 
-.seed ( -- Num ) [ base ] ::
+.def seed ( -- Num ) base ;
 
-seed .scale :
+.val scale seed ;
 
-.bumped ( -- Num ) [
+.def bumped ( -- Num )
   base 1 nadd dup .base =
-] ::
+;
 
-.localScoped ( Num -- Num Num ) [
+.def localScoped ( Num -- Num Num )
   0 .acc :
   acc swap .acc =
   acc
-] ::
+;
 
-.outer ( -- Num ) [ base ] ::
-.scaled ( -- Num ) [ scale ] ::
+.def outer ( -- Num ) base ;
+.def scaled ( -- Num ) scale ;
 "#;
     let code = js(source);
     assert!(code.contains("let ply$var$base;"), "{code}");
@@ -2097,61 +2097,61 @@ if (base() !== 25) throw new Error("setter " + base());
 fn javascript_runs_quotation_arithmetic() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
-.amap ( (Array a) (a -- b) -- (Array b) ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
+.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;
 
-.Person ( Person .name Str .age Num ) ;
-.Box ( Box .inner Person .tag Num ) ;
+.data Person .name Str .age Num ;
+.data Box .inner Person .tag Num ;
 
-.dup2Call ( Num (Num -- Num) -- Num (Num -- Num) Num ) [ dup2 call ] ::
-.dup2Lit ( Num -- Num (Num -- Num) Num ) [ [ 10 nadd ] dup2 call ] ::
-.consCopy ( Num (Num -- Num) -- ( -- Num ) Num ) [ cons dup call ] ::
-.consTwice ( Num (Num -- Num) -- Num Num ) [ cons dup call swap call ] ::
-.dupConsZero ( Num -- ( -- Num ) ( -- Num Num ) ) [ [ 1 ] dup rot swap cons ] ::
-.multiCons ( Num Num Num -- Num ) [ [ nadd nadd ] cons cons cons call ] ::
-.nestedCall ( Num (Num -- Num) -- Num ) [ [ [ call ] call ] call ] ::
-.compose ( a b c. (a -- b) (b -- c) -- (a -- c) ) [ .g : .f : [ f call g call ] ] ::
-.composeCons ( a b c. (a -- b) (b -- c) -- (a -- c) ) [ [ [ call ] dip call ] cons cons ] ::
-.higher ( a b. ((a -- b) -- b) (a -- b) -- b ) [ swap call ] ::
-.useHigher ( -- Num ) [ [ 1 swap call ] [ 2 nadd ] higher ] ::
-.dropAsNip ( -- (Num Num -- Num) ) [ [ drop ] ] ::
-.liftParam ( (Num -- ) -- (Num Num -- Num) ) [ dup drop ] ::
-.liftBoth ( -- (Num -- ) (Num Num -- Num) ) [ [ drop ] dup ] ::
-.liftQuote ( Num -- (Num -- Num Num) ) [ quote ] ::
-.run2 ( Num Num (Num Num -- Num) -- Num ) [ call ] ::
-.passLifted ( (Num -- ) -- Num ) [ 10 20 rot run2 ] ::
-.join1 ( Bool -- (Num Num -- Num) ) [ [ [ drop ] ] [ [ nip ] ] if ] ::
-.join2 ( Bool -- (Num Num -- Num) ) [ [ [ nip ] ] [ [ drop ] ] if ] ::
-.dynChoose ( Num Num Bool (Num -- ) (Num Num -- Num) -- Num ) [ [ if ] cons cons call ] ::
-.arrFns ( -- (Array (Num Num -- Num)) ) [ < [ drop ] [ nip ] > ] ::
-.chainField ( Box -- Str ) [ [ inner>> name>> ] call ] ::
-.getter ( -- (Person -- Str) ) [ [ name>> ] ] ::
-.allNames ( (Array Person) -- (Array Str) ) [ [ name>> ] amap ] ::
-.bumpAge ( Person -- Person ) [ [ dup age>> 1 nadd >>age ] call ] ::
+.def dup2Call ( Num (Num -- Num) -- Num (Num -- Num) Num ) dup2 call ;
+.def dup2Lit ( Num -- Num (Num -- Num) Num ) [ 10 nadd ] dup2 call ;
+.def consCopy ( Num (Num -- Num) -- ( -- Num ) Num ) cons dup call ;
+.def consTwice ( Num (Num -- Num) -- Num Num ) cons dup call swap call ;
+.def dupConsZero ( Num -- ( -- Num ) ( -- Num Num ) ) [ 1 ] dup rot swap cons ;
+.def multiCons ( Num Num Num -- Num ) [ nadd nadd ] cons cons cons call ;
+.def nestedCall ( Num (Num -- Num) -- Num ) [ [ call ] call ] call ;
+.def compose ( a b c. (a -- b) (b -- c) -- (a -- c) ) .g : .f : [ f call g call ] ;
+.def composeCons ( a b c. (a -- b) (b -- c) -- (a -- c) ) [ [ call ] dip call ] cons cons ;
+.def higher ( a b. ((a -- b) -- b) (a -- b) -- b ) swap call ;
+.def useHigher ( -- Num ) [ 1 swap call ] [ 2 nadd ] higher ;
+.def dropAsNip ( -- (Num Num -- Num) ) [ drop ] ;
+.def liftParam ( (Num -- ) -- (Num Num -- Num) ) dup drop ;
+.def liftBoth ( -- (Num -- ) (Num Num -- Num) ) [ drop ] dup ;
+.def liftQuote ( Num -- (Num -- Num Num) ) quote ;
+.def run2 ( Num Num (Num Num -- Num) -- Num ) call ;
+.def passLifted ( (Num -- ) -- Num ) 10 20 rot run2 ;
+.def join1 ( Bool -- (Num Num -- Num) ) [ [ drop ] ] [ [ nip ] ] if ;
+.def join2 ( Bool -- (Num Num -- Num) ) [ [ nip ] ] [ [ drop ] ] if ;
+.def dynChoose ( Num Num Bool (Num -- ) (Num Num -- Num) -- Num ) [ if ] cons cons call ;
+.def arrFns ( -- (Array (Num Num -- Num)) ) < [ drop ] [ nip ] > ;
+.def chainField ( Box -- Str ) [ inner>> name>> ] call ;
+.def getter ( -- (Person -- Str) ) [ name>> ] ;
+.def allNames ( (Array Person) -- (Array Str) ) [ name>> ] amap ;
+.def bumpAge ( Person -- Person ) [ dup age>> 1 nadd >>age ] call ;
 
-.nsub ( Num Num -- Num ) **
-.ngt ( Num Num -- Bool ) **
+.foreign nsub ( Num Num -- Num ) ;
+.foreign ngt ( Num Num -- Bool ) ;
 
-.loopRec ( a (a -- Bool) (a -- a) -- a ) [
+.def loopRec ( a (a -- Bool) (a -- a) -- a )
   [ dup2 call ] dip swap
   [ swapd [ call ] keep swapd loopRec ]
   [ drop2 ] if
-] ::
+;
 
-.countDown ( Num -- Num ) [ [ 0 ngt ] [ 1 nsub ] loopRec ] ::
-.dupCallFn ( -- (( -- Bool ) -- ( -- Bool ) Bool) ) [ [ dup call ] ] ::
+.def countDown ( Num -- Num ) [ 0 ngt ] [ 1 nsub ] loopRec ;
+.def dupCallFn ( -- (( -- Bool ) -- ( -- Bool ) Bool) ) [ dup call ] ;
 
-.Boxable ( f. .wrap ( a -- (f a) ) ) &
+.class Boxable f .wrap ( a -- (f a) ) ;
 
-( Boxable Array ) [ .wrap wrapArr ] #
+.impl Boxable Array .wrap wrapArr ;
 
-.wrapArr ( a -- (Array a) ) **
-.aconcat ( (Array a) (Array a) -- (Array a) ) **
+.foreign wrapArr ( a -- (Array a) ) ;
+.foreign aconcat ( (Array a) (Array a) -- (Array a) ) ;
 
-.dipResolvesClass ( Num (Array Num) -- (Array Num) ) [
+.def dipResolvesClass ( Num (Array Num) -- (Array Num) )
   [ [ wrap ] call ] dip aconcat
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2231,61 +2231,61 @@ if (dipResolvesClass(1, [2, 3]).join(",") !== "1,2,3") throw new Error("dipResol
 
 #[test]
 fn javascript_runs_constructor_unpack_and_instance_context() {
-    let code = js(".Sum ( a. Sum a ) ==\n\n.unSum ( (Sum a) -- a ) [ Sum>> ] ::\n");
+    let code = js(".newtype Sum a = a ;\n\n.def unSum ( (Sum a) -- a ) Sum>> ;\n");
     assert!(!code.contains(".value"), "{code}");
     assert!(!code.contains("$$tag"), "{code}");
 
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.iadd ( Int Int -- Int ) **
-.foldl ( (Array a) b (b a -- b) -- b ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign iadd ( Int Int -- Int ) ;
+.foreign foldl ( (Array a) b (b a -- b) -- b ) ;
 
-.Number ( a. .add ( a a -- a ) .zero ( -- a ) ) &
+.class Number a .add ( a a -- a ) .zero ( -- a ) ;
 
-.zeroNum ( -- Num ) [ 0 ] ::
-.zeroInt ( -- Int ) [ 0n ] ::
+.def zeroNum ( -- Num ) 0 ;
+.def zeroInt ( -- Int ) 0n ;
 
-( Number Num ) [ .add nadd .zero zeroNum ] #
-( Number Int ) [ .add iadd .zero zeroInt ] #
+.impl Number Num .add nadd .zero zeroNum ;
+.impl Number Int .add iadd .zero zeroInt ;
 
-.Semigroup ( a. .concat ( a a -- a ) ) &
-.Monoid ( a. Semigroup a => .empty ( -- a ) ) &
+.class Semigroup a .concat ( a a -- a ) ;
+.class Semigroup a => Monoid a .empty ( -- a ) ;
 
-.Sum ( a. Sum a ) ==
+.newtype Sum a = a ;
 
-.concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) ) [
+.def concatSum ( Number a => (Sum a) (Sum a) -- (Sum a) )
   [ Sum>> ] dip Sum>> add Sum
-] ::
+;
 
-.emptySum ( Number a => -- (Sum a) ) [ zero Sum ] ::
+.def emptySum ( Number a => -- (Sum a) ) zero Sum ;
 
-( Number a => Semigroup, Monoid (Sum a) ) [
+.impl Number a => Semigroup, Monoid (Sum a)
   .concat concatSum
   .empty emptySum
-] #
+;
 
-.foldMap ( Monoid m => (Array a) (a -- m) -- m ) [
+.def foldMap ( Monoid m => (Array a) (a -- m) -- m )
   .f : empty [ f call concat ] foldl
-] ::
+;
 
-.sumNums ( (Array Num) -- Num ) [ [ Sum ] foldMap Sum>> ] ::
-.sumInts ( (Array Int) -- Int ) [ [ Sum ] foldMap Sum>> ] ::
-.emptyNum ( -- Num ) [ empty Sum>> ] ::
+.def sumNums ( (Array Num) -- Num ) [ Sum ] foldMap Sum>> ;
+.def sumInts ( (Array Int) -- Int ) [ Sum ] foldMap Sum>> ;
+.def emptyNum ( -- Num ) empty Sum>> ;
 
-.Pair ( a b. Pair .fst a .snd b ) ;
-.Box ( a. Box a ) ;
-.Token ( Token ) ;
-.Maybe ( a. Nothing | Just a ) ;
+.data Pair a b .fst a .snd b ;
+.data Box a | Box a ;
+.data Token | Token ;
+.data Maybe a | Nothing | Just a ;
 
-.addPair ( (Pair Num Num) -- Num ) [ Pair>> nadd ] ::
-.unbox ( (Box Str) -- Str ) [ Box>> ] ::
-.consumeToken ( Num Token -- Num ) [ Token>> ] ::
+.def addPair ( (Pair Num Num) -- Num ) Pair>> nadd ;
+.def unbox ( (Box Str) -- Str ) Box>> ;
+.def consumeToken ( Num Token -- Num ) Token>> ;
 
-.orZero ( (Maybe Num) -- Num ) [
+.def orZero ( (Maybe Num) -- Num )
   Nothing -> drop 0,
   Just -> Just>>
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2308,63 +2308,63 @@ if (orZero(Nothing) !== 0 || orZero(Just(42)) !== 42) throw new Error("orZero");
 fn javascript_runs_newtype_instance_forwarding() {
     // Concrete forwarded call emits a direct call to `neq` with zero wrapper overhead.
     let code = js("\
-.neq ( Num Num -- Bool ) **
-.Eq ( a. .eq ( a a -- Bool ) ) &
-( Eq Num ) [ .eq neq ] #
-.Age ( Age Num ) ==
-( Eq Age ) == #
-.sameAge ( Age Age -- Bool ) [ eq ] ::
+.foreign neq ( Num Num -- Bool ) ;
+.class Eq a .eq ( a a -- Bool ) ;
+.impl Eq Num .eq neq ;
+.newtype Age = Num ;
+.impl Eq Age == ;
+.def sameAge ( Age Age -- Bool ) eq ;
 ");
     assert!(code.contains("neq(v0, v1)"), "{code}");
     assert!(!code.contains("$$tag"), "{code}");
 
     run(
         r#"
-.neq ( Num Num -- Bool ) **
-.ncmp ( Num Num -- Num ) **
-.amap ( (Array a) (a -- b) -- (Array b) ) **
-.nadd ( Num Num -- Num ) **
+.foreign neq ( Num Num -- Bool ) ;
+.foreign ncmp ( Num Num -- Num ) ;
+.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;
+.foreign nadd ( Num Num -- Num ) ;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-.Ord ( a. Eq a => .compare ( a a -- Num ) ) &
+.class Eq a => Ord a .compare ( a a -- Num ) ;
 
-( Eq Num ) [ .eq neq ] #
-( Ord Num ) [ .compare ncmp ] #
+.impl Eq Num .eq neq ;
+.impl Ord Num .compare ncmp ;
 
-.Functor ( f. .map ( (f a) (a -- b) -- (f b) ) ) &
+.class Functor f .map ( (f a) (a -- b) -- (f b) ) ;
 
-( Functor Array ) [ .map amap ] #
+.impl Functor Array .map amap ;
 
-.Age ( Age Num ) ==
-( Eq, Ord Age ) == #
+.newtype Age = Num ;
+.impl Eq, Ord Age == ;
 
-.Sum ( a. Sum a ) ==
-( Eq a => Eq (Sum a) ) == #
-( Ord a => Ord (Sum a) ) == #
+.newtype Sum a = a ;
+.impl Eq a => Eq (Sum a) == ;
+.impl Ord a => Ord (Sum a) == ;
 
-.Stack ( a. Stack (Array a) ) ==
-( Functor Stack ) == #
+.newtype Stack a = Array a ;
+.impl Functor Stack == ;
 
-.eqViaOrd ( Ord a => a a -- Bool ) [ eq ] ::
-.cmpViaOrd ( Ord a => a a -- Num ) [ compare ] ::
-.checkAge ( Age Age -- Bool Num ) [ dup2 eqViaOrd [ cmpViaOrd ] dip swap ] ::
-.checkSumPoly ( Ord a => (Sum a) (Sum a) -- Bool Num ) [ dup2 eqViaOrd [ cmpViaOrd ] dip swap ] ::
-.checkSumNum ( (Sum Num) (Sum Num) -- Bool Num ) [ checkSumPoly ] ::
-.incStack ( (Stack Num) -- (Stack Num) ) [ [ 1 nadd ] map ] ::
+.def eqViaOrd ( Ord a => a a -- Bool ) eq ;
+.def cmpViaOrd ( Ord a => a a -- Num ) compare ;
+.def checkAge ( Age Age -- Bool Num ) dup2 eqViaOrd [ cmpViaOrd ] dip swap ;
+.def checkSumPoly ( Ord a => (Sum a) (Sum a) -- Bool Num ) dup2 eqViaOrd [ cmpViaOrd ] dip swap ;
+.def checkSumNum ( (Sum Num) (Sum Num) -- Bool Num ) checkSumPoly ;
+.def incStack ( (Stack Num) -- (Stack Num) ) [ 1 nadd ] map ;
 
 ' Custom superclass (`Eq`) with forwarded subclass (`Ord ==`): concrete and polymorphic.
-.Custom ( a. Custom a ) ==
+.newtype Custom a = a ;
 
-.alwaysFalse ( (Custom a) (Custom a) -- Bool ) [ drop drop false ] ::
+.def alwaysFalse ( (Custom a) (Custom a) -- Bool ) drop drop false ;
 
-( Eq (Custom a) ) [ .eq alwaysFalse ] #
+.impl Eq (Custom a) .eq alwaysFalse ;
 
-( Ord a => Ord (Custom a) ) == #
+.impl Ord a => Ord (Custom a) == ;
 
-.checkCustomConcrete ( (Custom Num) (Custom Num) -- Bool Num ) [ dup2 eqViaOrd [ cmpViaOrd ] dip swap ] ::
-.checkCustomPoly ( Ord a => (Custom a) (Custom a) -- Bool Num ) [ dup2 eqViaOrd [ cmpViaOrd ] dip swap ] ::
-.runCustomPoly ( (Custom Num) (Custom Num) -- Bool Num ) [ checkCustomPoly ] ::
+.def checkCustomConcrete ( (Custom Num) (Custom Num) -- Bool Num ) dup2 eqViaOrd [ cmpViaOrd ] dip swap ;
+.def checkCustomPoly ( Ord a => (Custom a) (Custom a) -- Bool Num ) dup2 eqViaOrd [ cmpViaOrd ] dip swap ;
+.def runCustomPoly ( (Custom Num) (Custom Num) -- Bool Num ) checkCustomPoly ;
 "#,
         r#"
 function neq(a, b) { return a === b; }
@@ -2399,60 +2399,60 @@ if (peq2 !== false || pcmp2 !== -1) throw new Error("custom poly lt " + [peq2, p
 fn javascript_runs_local_mutable_variables() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
-.forEach ( (Array a) (a -- ) -- ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
+.foreign forEach ( (Array a) (a -- ) -- ) ;
 
 ' Snapshot semantics: pushing `x` captures its value at that point before `.x =`.
-.snapshot ( -- Num Num ) [
+.def snapshot ( -- Num Num )
   0 .x :
   x
   1 .x =
   x
-] ::
+;
 
 ' Explicit type annotation on local variable plus multiple updates.
-.annotated ( Num -- Num Num Num ) [
+.def annotated ( Num -- Num Num Num )
   .v ( Num ) :
   v
   v 10 nadd .v =
   v
   v 2 nmul .v =
   v
-] ::
+;
 
 ' Mutation inside `if` branches (both branches mutate, and one-sided mutation).
-.branchMutate ( Bool -- Num ) [
+.def branchMutate ( Bool -- Num )
   10 .x :
   [ 20 .x = ] [ 30 .x = ] if
   x
-] ::
+;
 
-.oneBranchMutate ( Bool -- Num ) [
+.def oneBranchMutate ( Bool -- Num )
   5 .x :
   [ x 7 nadd .x = ] [ ] if
   x
-] ::
+;
 
 ' Capture and mutate a local variable from a quotation passed to a higher-order word.
-.sumViaVar ( (Array Num) -- Num ) [
+.def sumViaVar ( (Array Num) -- Num )
   0 .total :
   [ total nadd .total = ] forEach
   total
-] ::
+;
 
 ' Return a stateful closure capturing and mutating a local variable across invocations.
-.makeCounter ( Num -- ( -- Num ) ) [
+.def makeCounter ( Num -- ( -- Num ) )
   .n :
   [ n dup 1 nadd .n = ]
-] ::
+;
 
 ' Two closures sharing one local variable (increment and read).
-.makeCell ( Num -- (Num -- ) ( -- Num ) ) [
+.def makeCell ( Num -- (Num -- ) ( -- Num ) )
   .cell :
   [ cell nadd .cell = ]
   [ cell ]
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2492,29 +2492,29 @@ if (readCell() !== 20) throw new Error("cell after add2");
 #[test]
 fn javascript_runs_module_mutable_variables() {
     let source = r#"
-.nadd ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
 
-0 .counter :
-10 .step ( Num ) :
+.var counter 0 ;
+.var step ( Num ) 10 ;
 
-.inc ( -- Num ) [
+.def inc ( -- Num )
   counter step nadd dup .counter =
-] ::
+;
 
-.reset ( Num -- ) [
+.def reset ( Num -- )
   .counter =
-] ::
+;
 
-.makeStepper ( -- ( -- Num ) ) [
+.def makeStepper ( -- ( -- Num ) )
   [ counter 1 nadd dup .counter = ]
-] ::
+;
 
-.snapshotMod ( -- Num Num ) [
+.def snapshotMod ( -- Num Num )
   counter
   counter 5 nadd .counter =
   counter
-] ::
+;
 "#;
     let code = js(source);
     assert!(code.contains("let ply$var$counter;"), "{code}");
@@ -2553,71 +2553,71 @@ if (inc() !== 103) throw new Error("after ply_set_step");
 fn javascript_runs_local_recursive_and_capturing_words() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.nsub ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
-.nle ( Num Num -- Bool ) **
-.iadd ( Int Int -- Int ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nsub ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
+.foreign nle ( Num Num -- Bool ) ;
+.foreign iadd ( Int Int -- Int ) ;
 
 ' Local recursive helper word (tail-recursive accumulator style).
-.factLocal ( Num -- Num ) [
-  .loop ( Num Num -- Num ) [
+.def factLocal ( Num -- Num )
+  .def loop ( Num Num -- Num )
     over 1 nle
     [ nip ]
     [ over nmul [ 1 nsub ] dip loop ]
     if
-  ] ::
+  ;
   1 loop
-] ::
+;
 
 ' Local recursive word using match clauses.
-.triSum ( Num -- Num ) [
-  .go ( Num Num -- Num ) [
+.def triSum ( Num -- Num )
+  .def go ( Num Num -- Num )
     0 _ -> nip,
     _ _ -> .acc : .n : n 1 nsub acc n nadd go
-  ] ::
+  ;
   0 go
-] ::
+;
 
 ' Local word capturing an outer local variable and an outer mutable variable.
-.scaledAccum ( Num -- Num Num ) [
+.def scaledAccum ( Num -- Num Num )
   .k :
   0 .acc :
-  .addScaled ( Num -- ) [
+  .def addScaled ( Num -- )
     k nmul acc nadd .acc =
-  ] ::
+  ;
   2 addScaled
   3 addScaled
   acc
   4 addScaled
   acc
-] ::
+;
 
 ' Local word inside a polymorphic word capturing a class constraint.
-.Number ( a. .add ( a a -- a ) ) &
-( Number Num ) [ .add nadd ] #
-( Number Int ) [ .add iadd ] #
+.class Number a .add ( a a -- a ) ;
+.impl Number Num .add nadd ;
+.impl Number Int .add iadd ;
 
-.quadruple ( a. Number a => a -- a ) [
-  .twice ( a -- a ) [ dup add ] ::
+.def quadruple ( a. Number a => a -- a )
+  .def twice ( a -- a ) dup add ;
   twice twice
-] ::
+;
 
-.quadNum ( Num -- Num ) [ quadruple ] ::
-.quadInt ( Int -- Int ) [ quadruple ] ::
+.def quadNum ( Num -- Num ) quadruple ;
+.def quadInt ( Int -- Int ) quadruple ;
 
 ' Local recursive word using an outer class constraint.
-.repeatAdd ( a. Number a => a Num -- a ) [
+.def repeatAdd ( a. Number a => a Num -- a )
   .count : .base :
-  .step ( a Num -- a ) [
+  .def step ( a Num -- a )
     _ 0 -> drop,
     _ _ -> .n : .acc : acc base add n 1 nsub step
-  ] ::
+  ;
   base count step
-] ::
+;
 
-.repNum ( Num Num -- Num ) [ repeatAdd ] ::
-.repInt ( Int Num -- Int ) [ repeatAdd ] ::
+.def repNum ( Num Num -- Num ) repeatAdd ;
+.def repInt ( Int Num -- Int ) repeatAdd ;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2647,17 +2647,17 @@ if (repInt(5n, 3) !== 20n) throw new Error("repInt " + repInt(5n, 3));
 fn javascript_runs_top_level_stack_computed_words() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
 
 ' Top-level stack-computed word built with `cons`.
-1 [ nadd ] cons .add1 ( Num -- Num ) ::
+.def add1 ( Num -- Num ) = 1 [ nadd ] cons ;
 
 ' Top-level stack-computed word built from multiple `cons` calls: x -> x 2 3 nmul nadd = x + 6.
-2 3 [ nmul nadd ] cons cons .add6 ( Num -- Num ) ::
+.def add6 ( Num -- Num ) = 2 3 [ nmul nadd ] cons cons ;
 
 ' Top-level word calling top-level stack-computed words.
-.useTop ( Num -- Num ) [ add1 add6 ] ::
+.def useTop ( Num -- Num ) add1 add6 ;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2674,25 +2674,25 @@ if (useTop(4) !== 11) throw new Error("useTop " + useTop(4));
 fn javascript_runs_local_stack_computed_words() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
 
 ' Local stack-computed words capturing stack values and outer bindings.
-.makeAndUseLocal ( Num Num -- Num ) [
+.def makeAndUseLocal ( Num Num -- Num )
   .b : .a :
-  a [ nadd ] cons .addA ( Num -- Num ) ::
-  b [ nmul ] cons .mulB ( Num -- Num ) ::
+  .def addA ( Num -- Num ) = a [ nadd ] cons ;
+  .def mulB ( Num -- Num ) = b [ nmul ] cons ;
   10 addA mulB
-] ::
+;
 
 ' Local stack-computed word closing over a local mutable variable snapshot.
-.localConsSnapshot ( Num -- Num Num ) [
+.def localConsSnapshot ( Num -- Num Num )
   .x :
-  x [ nadd ] cons .addOld ( Num -- Num ) ::
+  .def addOld ( Num -- Num ) = x [ nadd ] cons ;
   100 .x =
   5 addOld
   x
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2709,27 +2709,27 @@ if (r0 !== 12 || r1 !== 100) throw new Error("snapshot " + [r0, r1]);
 fn javascript_runs_local_sum_data_and_distinct_ctor_newtype() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.foldl ( (Array a) b (b a -- b) -- b ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign foldl ( (Array a) b (b a -- b) -- b ) ;
 
 ' Local sum type inside a word with match.
-.classifySum ( (Array Num) -- Num ) [
-  .Acc ( Empty | Running Num ) ;
+.def classifySum ( (Array Num) -- Num )
+  .data Acc | Empty | Running Num ;
   Empty [
     Empty _ -> nip Running,
     Running _ -> [ Running>> ] dip nadd Running
   ] foldl
   [ Empty -> drop 0, Running -> Running>> ] call
-] ::
+;
 
 ' Local newtype with distinct constructor name (type name != ctor name).
-.sumWithDistinctNewtype ( (Array Num) -- Num ) [
-  .Total ( MkTotal Num ) ==
+.def sumWithDistinctNewtype ( (Array Num) -- Num )
+  .newtype Total | MkTotal Num ;
   0 MkTotal [
     MkTotal _ -> [ MkTotal>> ] dip nadd MkTotal
   ] foldl
   MkTotal>>
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2748,20 +2748,20 @@ if (sumWithDistinctNewtype([10, 20, 30]) !== 60) throw new Error("newtype sum " 
 fn javascript_runs_local_data_and_newtypes() {
     run(
         r#"
-.scat ( Str Str -- Str ) **
-.nadd ( Num Num -- Num ) **
-.foldl ( (Array a) b (b a -- b) -- b ) **
+.foreign scat ( Str Str -- Str ) ;
+.foreign nadd ( Num Num -- Num ) ;
+.foreign foldl ( (Array a) b (b a -- b) -- b ) ;
 
-.Semigroup ( a. .concat ( a a -- a ) ) &
-.Monoid ( a. Semigroup a => .empty ( -- a ) ) &
+.class Semigroup a .concat ( a a -- a ) ;
+.class Semigroup a => Monoid a .empty ( -- a ) ;
 
-( Semigroup Str ) [ .concat scat ] #
-( Monoid Str ) [ .empty [ "" ] ] #
+.impl Semigroup Str .concat scat ;
+.impl Monoid Str .empty [ "" ] ;
 
 ' `intercalate`-style word with a local product data type using field access, update, match, and unpack.
-.intercalate ( m. Monoid m => (Array m) m -- m ) [
+.def intercalate ( m. Monoid m => (Array m) m -- m )
   .sep : .xs :
-  .Store ( Store .isEmpty Bool .value m ) ;
+  .data Store .isEmpty Bool .value m ;
   xs true empty Store [
     .x : .s :
     s isEmpty>>
@@ -2770,18 +2770,18 @@ fn javascript_runs_local_data_and_newtypes() {
     if
   ] foldl
   Store>> nip
-] ::
+;
 
-.joinWords ( (Array Str) Str -- Str ) [ intercalate ] ::
+.def joinWords ( (Array Str) Str -- Str ) intercalate ;
 
 ' Local newtype inside a word with constructor, unpack, and pattern match.
-.sumWithNewtype ( (Array Num) -- Num ) [
-  .Total ( Total Num ) ==
+.def sumWithNewtype ( (Array Num) -- Num )
+  .newtype Total = Num ;
   0 Total [
     Total _ -> [ Total>> ] dip nadd Total
   ] foldl
   Total>>
-] ::
+;
 "#,
         r#"
 function scat(a, b) { return a + b; }
@@ -2802,43 +2802,43 @@ if (sumWithNewtype([10, 20, 30]) !== 60) throw new Error("newtype sum " + sumWit
 fn javascript_runs_first_class_match_quotations() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.amap ( (Array a) (a -- b) -- (Array b) ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign amap ( (Array a) (a -- b) -- (Array b) ) ;
 
-.Maybe ( a. Nothing | Just a ) ;
+.data Maybe a | Nothing | Just a ;
 
 ' Pass a first-class match quotation to a higher-order word.
-.incAll ( (Array (Maybe Num)) -- (Array Num) ) [
+.def incAll ( (Array (Maybe Num)) -- (Array Num) )
   [ Just -> Just>> 1 nadd, Nothing -> drop 0 ] amap
-] ::
+;
 
 ' Pass a match quotation to a user-defined higher-order word that invokes it with `call`.
-.applyToMaybe ( a b. (Maybe a) ((Maybe a) -- b) -- b ) [ call ] ::
+.def applyToMaybe ( a b. (Maybe a) ((Maybe a) -- b) -- b ) call ;
 
-.unwrapOrInc ( (Maybe Num) -- Num ) [
+.def unwrapOrInc ( (Maybe Num) -- Num )
   [ Just -> Just>> 1 nadd, Nothing -> drop 0 ] applyToMaybe
-] ::
+;
 
 ' Return a match quotation from a word so JS can invoke it directly.
-.matcher ( Num -- ((Maybe Num) -- Num) ) [
+.def matcher ( Num -- ((Maybe Num) -- Num) )
   .fallback :
   [ Just -> Just>>, Nothing -> drop fallback ]
-] ::
+;
 
 ' Multi-slot match quotation invoked with `call`.
-.combine ( Num Num -- Num ) [
+.def combine ( Num Num -- Num )
   [ 0 _ -> nip, _ 0 -> drop, _ _ -> nadd ] call
-] ::
+;
 
 ' Match quotation capturing and mutating an outer local variable.
-.countJusts ( (Array (Maybe Num)) -- (Array Num) Num ) [
+.def countJusts ( (Array (Maybe Num)) -- (Array Num) Num )
   0 .seen :
   [
     Just -> seen 1 nadd .seen = Just>>,
     Nothing -> drop 0
   ] amap
   seen
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2862,54 +2862,54 @@ if (vals.join(",") !== "10,0,20,0,30" || count !== 3) throw new Error("countJust
 fn javascript_runs_inline_instance_quotations() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.neq ( Num Num -- Bool ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign neq ( Num Num -- Bool ) ;
 
-.Maybe ( a. Nothing | Just a ) ;
-.Sum ( a. Sum a ) ==
+.data Maybe a | Nothing | Just a ;
+.newtype Sum a = a ;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
-.Number ( a. .add ( a a -- a ) .zero ( -- a ) ) &
-.Semigroup ( a. .concat ( a a -- a ) ) &
-.Monoid ( a. Semigroup a => .empty ( -- a ) ) &
-.Tagged ( a. Eq a => ) &
+.class Eq a .eq ( a a -- Bool ) ;
+.class Number a .add ( a a -- a ) .zero ( -- a ) ;
+.class Semigroup a .concat ( a a -- a ) ;
+.class Semigroup a => Monoid a .empty ( -- a ) ;
+.class Eq a => Tagged a ;
 
-( Eq Bool ) [
+.impl Eq Bool
   .eq [
     true true -> drop2 true,
     false false -> drop2 true,
     _ _ -> drop2 false
   ]
-] #
+;
 
-( Eq Num ) [ .eq [ neq ] ] #
+.impl Eq Num .eq [ neq ] ;
 
-( Eq a => Eq (Maybe a) ) [
+.impl Eq a => Eq (Maybe a)
   .eq [
     Nothing Nothing -> drop2 true,
     Just Just -> [ Just>> ] bia eq,
     _ _ -> drop2 false
   ]
-] #
+;
 
-( Number Num ) [
+.impl Number Num
   .add [ nadd ]
   .zero [ 0 ]
-] #
+;
 
-( Number a => Semigroup, Monoid (Sum a) ) [
+.impl Number a => Semigroup, Monoid (Sum a)
   .concat [ [ Sum>> ] dip Sum>> add Sum ]
   .empty [ zero Sum ]
-] #
+;
 
-( Tagged Bool ) [] #
+.impl Tagged Bool ;
 
-.eqBool ( Bool Bool -- Bool ) [ eq ] ::
-.eqMaybeBool ( (Maybe Bool) (Maybe Bool) -- Bool ) [ eq ] ::
-.eqTagged ( a. Tagged a => a a -- Bool ) [ eq ] ::
-.useTagged ( Bool Bool -- Bool ) [ eqTagged ] ::
-.sumTwo ( Num Num -- Num ) [ [ Sum ] bia concat Sum>> ] ::
-.emptySumNum ( -- Num ) [ empty Sum>> ] ::
+.def eqBool ( Bool Bool -- Bool ) eq ;
+.def eqMaybeBool ( (Maybe Bool) (Maybe Bool) -- Bool ) eq ;
+.def eqTagged ( a. Tagged a => a a -- Bool ) eq ;
+.def useTagged ( Bool Bool -- Bool ) eqTagged ;
+.def sumTwo ( Num Num -- Num ) [ Sum ] bia concat Sum>> ;
+.def emptySumNum ( -- Num ) empty Sum>> ;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -2934,25 +2934,25 @@ if (emptySumNum() !== 0) throw new Error("emptySumNum " + emptySumNum());
 #[test]
 fn javascript_runs_top_level_code_in_source_order() {
     let source = r#"
-.nadd ( Num Num -- Num ) **
-.record ( Str -- ) **
-.recordNum ( Num -- ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign record ( Str -- ) ;
+.foreign recordNum ( Num -- ) ;
 
-"step-1" record
+.run "step-1" record ;
 
-10 .x :
-x recordNum
+.var x 10 ;
+.run x recordNum ;
 
-.bumpX ( Num -- ) [ x nadd .x = ] ::
+.def bumpX ( Num -- ) x nadd .x = ;
 
-5 bumpX
-x recordNum
+.run 5 bumpX ;
+.run x recordNum ;
 
-x [ nadd ] cons .addInitX ( Num -- Num ) ::
+.def addInitX ( Num -- Num ) = x [ nadd ] cons ;
 
-"step-2" record
-20 .x =
-x recordNum
+.run "step-2" record ;
+.run 20 .x = ;
+.run x recordNum ;
 "#;
     let code = js(source);
     assert!(code.contains("function ply$init()"), "{code}");
@@ -2980,39 +2980,39 @@ if (addInitX(7) !== 22) throw new Error("addInitX " + addInitX(7));
 #[test]
 fn javascript_runs_throw_builtin_across_clauses_if_and_combinators() {
     let source = r#"
-.Maybe ( a. Just a | Nothing ) ;
-.nadd ( Num Num -- Num ) **
+.data Maybe a | Just a | Nothing ;
+.foreign nadd ( Num Num -- Num ) ;
 
-.fromJust ( ( Maybe a ) -- a ) [
+.def fromJust ( ( Maybe a ) -- a )
   Just -> Just>>,
   _ -> "fromJust :: value is Nothing" throw
-] ::
+;
 
-.fail ( Str -- a ) [ throw ] ::
+.def fail ( Str -- a ) throw ;
 
-.guard ( Bool Num -- Num ) [
+.def guard ( Bool Num -- Num )
   swap [ ] [ "guard failed" throw ] if
-] ::
+;
 
-.guardLeft ( Bool Num -- Num ) [
+.def guardLeft ( Bool Num -- Num )
   swap [ "left failed" throw ] [ ] if
-] ::
+;
 
-.bothThrow ( Bool -- Num ) [
+.def bothThrow ( Bool -- Num )
   [ "yes boom" throw ] [ "no boom" throw ] if
-] ::
+;
 
-.apply ( ( a -- b ) a -- b ) [ swap call ] ::
+.def apply ( ( a -- b ) a -- b ) swap call ;
 
-.applyThrow ( Num -- Str ) [
+.def applyThrow ( Num -- Str )
   [ "applied boom" throw ] swap apply
-] ::
+;
 
-.inDip ( Num -- Num ) [ [ "dip boom" throw ] dip ] ::
+.def inDip ( Num -- Num ) [ "dip boom" throw ] dip ;
 
-.inBi ( Num -- Num Num ) [ [ 1 nadd ] [ "bi boom" throw ] bi ] ::
+.def inBi ( Num -- Num Num ) [ 1 nadd ] [ "bi boom" throw ] bi ;
 
-.deadAfter ( -- Num ) [ "stop here" throw 42 ] ::
+.def deadAfter ( -- Num ) "stop here" throw 42 ;
 "#;
     let code = js(source);
     assert!(code.contains("throw new Error("), "{code}");
@@ -3058,69 +3058,69 @@ expectThrow(() => deadAfter(), "stop here");
 fn javascript_runs_pure_pattern_refinements_and_combinators() {
     run(
         r#"
-.nadd ( Num Num -- Num ) **
-.nmul ( Num Num -- Num ) **
-.neq ( Num Num -- Bool ) **
-.at ( (Array a) Num -- a ) **
+.foreign nadd ( Num Num -- Num ) ;
+.foreign nmul ( Num Num -- Num ) ;
+.foreign neq ( Num Num -- Bool ) ;
+.foreign at ( (Array a) Num -- a ) ;
 
-.Maybe ( a. Nothing | Just a ) ;
-.Pair ( a b. Pair .fst a .snd b ) ;
+.data Maybe a | Nothing | Just a ;
+.data Pair a b .fst a .snd b ;
 
 ' Nested constructor pattern matching & recursive refinements.
-.deepUnwrap ( (Maybe (Maybe Num)) -- Num ) [
+.def deepUnwrap ( (Maybe (Maybe Num)) -- Num )
   ( Just ( Just 0 ) ) -> drop 100,
   ( Just ( Just _ ) ) -> Just>> Just>>,
   ( Just Nothing ) -> drop -1,
   Nothing -> drop 0
-] ::
+;
 
-.unwrapOrBump ( (Maybe Num) -- Num ) [
+.def unwrapOrBump ( (Maybe Num) -- Num )
   ( Just 0 ) -> drop 100,
   Just -> Just>> 1 nadd,
   Nothing -> drop 0
-] ::
+;
 
-.nestedPairJust ( (Pair (Maybe Num) (Maybe Num)) -- Num ) [
+.def nestedPairJust ( (Pair (Maybe Num) (Maybe Num)) -- Num )
   ( Pair Just Just ) -> Pair>> [ Just>> ] bia nadd,
   ( Pair Just Nothing ) -> Pair>> drop Just>>,
   ( Pair Nothing Just ) -> Pair>> nip Just>>,
   ( Pair Nothing Nothing ) -> drop 0
-] ::
+;
 
 ' Combinator refinement propagation: dip, bia, bis, keep.
-.mapJustDip ( (Maybe Num) (Num -- Num) -- (Maybe Num) ) [
+.def mapJustDip ( (Maybe Num) (Num -- Num) -- (Maybe Num) )
   Just _ -> [ Just>> ] dip call Just,
   Nothing _ -> drop2 Nothing
-] ::
+;
 
-.eqMaybeNum ( (Maybe Num) (Maybe Num) -- Bool ) [
+.def eqMaybeNum ( (Maybe Num) (Maybe Num) -- Bool )
   Nothing Nothing -> drop2 true,
   Just Just -> [ Just>> ] bia neq,
   _ _ -> drop2 false
-] ::
+;
 
-.spreadMaybe ( (Maybe Num) (Maybe Num) -- Num Num ) [
+.def spreadMaybe ( (Maybe Num) (Maybe Num) -- Num Num )
   Just Nothing -> [ Just>> ] [ drop 0 ] bis,
   Nothing Just -> [ drop 0 ] [ Just>> ] bis,
   Just Just -> [ Just>> ] bia,
   Nothing Nothing -> drop2 0 0
-] ::
+;
 
-.keepJust ( (Maybe Num) -- Num (Maybe Num) ) [
+.def keepJust ( (Maybe Num) -- Num (Maybe Num) )
   Just -> [ Just>> ] keep,
   Nothing -> 0 swap
-] ::
+;
 
 ' Non-mutating literal and array patterns.
-.keepZero ( Num -- Num ) [
+.def keepZero ( Num -- Num )
   0 -> ,
   _ -> 10 nadd
-] ::
+;
 
-.keepPairArray ( (Array Num) -- (Array Num) Num ) [
+.def keepPairArray ( (Array Num) -- (Array Num) Num )
   < 1 _ > -> dup 1 at,
   _ -> dup 0 at
-] ::
+;
 "#,
         r#"
 function nadd(a, b) { return a + b; }
@@ -3183,26 +3183,26 @@ if (a2 !== arr2 || v2 !== 7) throw new Error("keepPairArray fallback");
 fn javascript_runs_local_data_deferred_fields_and_closed_quotes() {
     run(
         r#"
-.foldArr ( a b. (Array a) b (b a -- b) -- b ) **
-.appendArr ( a. (Array a) a -- (Array a) ) **
-.nadd ( Num Num -- Num ) **
+.foreign foldArr ( a b. (Array a) b (b a -- b) -- b ) ;
+.foreign appendArr ( a. (Array a) a -- (Array a) ) ;
+.foreign nadd ( Num Num -- Num ) ;
 
-.extractItems ( a. (Array a) -- (Array a) ) [
-  .Keyed ( a. Keyed .idx Num .item a ) ;
+.def extractItems ( a. (Array a) -- (Array a) )
+  .data Keyed a .idx Num .item a ;
   <> [ 0 swap Keyed appendArr ] foldArr
   <> [ item>> appendArr ] foldArr
-] ::
+;
 
-.bumpField ( (Array Num) -- Num ) [
-  .Box ( Box .val Num .tag Num ) ;
+.def bumpField ( (Array Num) -- Num )
+  .data Box .val Num .tag Num ;
   <> [ 0 Box appendArr ] foldArr
   0 [ 10 >>val val>> nadd ] foldArr
-] ::
+;
 
-.closedOverLocalData ( -- Num Num ) [
-  [ .Box ( Box .val Num .tag Num ) ; [ 42 0 Box val>> ] ] call call
-  [ .Wrap ( Wrap Num ) ; [ 7 Wrap Wrap>> ] ] call call
-] ::
+.def closedOverLocalData ( -- Num Num )
+  [ .data Box .val Num .tag Num ; [ 42 0 Box val>> ] ] call call
+  [ .data Wrap | Wrap Num ; [ 7 Wrap Wrap>> ] ] call call
+;
 "#,
         r#"
 function foldArr(arr, init, f) {

@@ -392,8 +392,10 @@ struct Checker {
     ctor_words: HashMap<String, CtorWord>,
     /// Local spelling of an import to the name the provider published.
     renamed: HashMap<String, String>,
-    /// Module-level and imported mutable variables (`name -> type`).
+    /// Module-level and imported variables (`name -> type`).
     module_vars: HashMap<String, TyId>,
+    /// Module-level and imported immutable `.val` names (cannot be assigned via `.name =`).
+    immutable_vars: HashSet<String>,
     /// Mutable variables declared with `:` in each lexical frame (parallel to `locals`).
     local_vars: Vec<HashMap<String, TyId>>,
     /// Enclosing rigid type variables in scope inside word bodies (for local types/defs/vars).
@@ -486,6 +488,7 @@ impl Checker {
             ctor_words: HashMap::new(),
             renamed: HashMap::new(),
             module_vars: HashMap::new(),
+            immutable_vars: HashSet::new(),
             local_vars: Vec::new(),
             scoped_ty_vars: Vec::new(),
             next_local_type: 0,
@@ -564,6 +567,7 @@ impl Checker {
         self.ctor_words.clear();
         self.renamed.clear();
         self.module_vars.clear();
+        self.immutable_vars.clear();
         self.local_vars.clear();
         self.scoped_ty_vars.clear();
         self.next_local_type = 0;
@@ -618,7 +622,9 @@ impl Checker {
                     }
                 }
                 Item::Def(def) => self.register_def(def)?,
-                Item::Var(var) => self.register_var_ast(&var.name, var.name_span, &var.ty)?,
+                Item::Var(var) => {
+                    self.register_var_ast(&var.name, var.name_span, &var.ty, var.mutable)?
+                }
                 Item::Exec(terms) => {
                     for term in terms {
                         match &term.node {
@@ -627,16 +633,18 @@ impl Checker {
                                 name,
                                 name_span,
                                 ty: Some(ty),
+                                mutable,
                                 ..
-                            } => self.register_var_ast(name, *name_span, ty)?,
+                            } => self.register_var_ast(name, *name_span, ty, *mutable)?,
                             TermNode::VarDecl {
                                 name,
                                 name_span,
                                 ty: None,
+                                mutable,
                                 ..
                             } => {
                                 let fresh = self.ty_var();
-                                self.register_module_var(name, *name_span, fresh)?;
+                                self.register_module_var(name, *name_span, fresh, *mutable)?;
                             }
                             _ => {}
                         }
@@ -708,7 +716,9 @@ impl Checker {
                     }
                 }
                 Item::Var(var) => {
-                    if let Err(error) = self.register_var_ast(&var.name, var.name_span, &var.ty) {
+                    if let Err(error) =
+                        self.register_var_ast(&var.name, var.name_span, &var.ty, var.mutable)
+                    {
                         errors.push(error);
                     }
                 }
@@ -724,9 +734,12 @@ impl Checker {
                                 name,
                                 name_span,
                                 ty: Some(ty),
+                                mutable,
                                 ..
                             } => {
-                                if let Err(error) = self.register_var_ast(name, *name_span, ty) {
+                                if let Err(error) =
+                                    self.register_var_ast(name, *name_span, ty, *mutable)
+                                {
                                     errors.push(error);
                                 }
                             }
@@ -734,10 +747,12 @@ impl Checker {
                                 name,
                                 name_span,
                                 ty: None,
+                                mutable,
                                 ..
                             } => {
                                 let fresh = self.ty_var();
-                                if let Err(error) = self.register_module_var(name, *name_span, fresh)
+                                if let Err(error) =
+                                    self.register_module_var(name, *name_span, fresh, *mutable)
                                 {
                                     errors.push(error);
                                 }
@@ -1243,8 +1258,9 @@ impl Checker {
                 name,
                 name_span,
                 ty,
+                mutable,
                 ..
-            } => self.check_var_decl(*name_span, name, ty.as_ref(), stack),
+            } => self.check_var_decl(*name_span, name, ty.as_ref(), *mutable, stack),
             TermNode::VarSet { name, name_span } => self.check_var_set(*name_span, name, stack),
             TermNode::LocalDef(def) => self.check_local_def(def, stack),
             TermNode::LocalData(data) => {
@@ -1464,6 +1480,7 @@ impl Checker {
         span: Span,
         name: &str,
         ann: Option<&crate::ast::Type>,
+        mutable: bool,
         stack: StackId,
     ) -> Result<StackId, Diagnostic> {
         let (rest, slot_ty) = self.pop_slot(stack, span)?;
@@ -1482,7 +1499,7 @@ impl Checker {
                 self.unify_ty(existing, var_ty)
                     .map_err(|message| self.error(span, message))?;
             } else {
-                self.register_module_var(name, span, var_ty)?;
+                self.register_module_var(name, span, var_ty, mutable)?;
             }
             self.bind_tys.push((span, name.to_string(), var_ty));
             return Ok(rest);
@@ -2179,7 +2196,7 @@ fn file_key(path: &str) -> String {
 
 
 fn parsed_scheme(signature: &str) -> Scheme {
-    let source = format!(".w ( {signature} ) [ 0 ] ::");
+    let source = format!(".def w ( {signature} ) 0 ;");
     let module = parse(&source, ParseMode::Source)
         .unwrap_or_else(|error| panic!("builtin `{signature}`: {}", error.message));
     match &module.items[0] {
@@ -2192,18 +2209,18 @@ fn parsed_scheme(signature: &str) -> Scheme {
 /// The classes are already in scope. A snippet that matches `Num` or `(Array Num)` needs them.
 #[cfg(test)]
 const SERVICE_CHECKS: &str = "\
-.isNum ( b. b -- Bool ) **
-.isInt ( b. b -- Bool ) **
-.isStr ( b. b -- Bool ) **
-.isBool ( b. b -- Bool ) **
-.isUnit ( b. b -- Bool ) **
-.isArray ( b. b -- Bool ) **
-.everyArray ( a. (Array a) (a -- Bool) -- Bool ) **
-( Nullary Num ) [ .checkNullary isNum ] #
-( Nullary Int ) [ .checkNullary isInt ] #
-( Nullary Str ) [ .checkNullary isStr ] #
-( Nullary Bool ) [ .checkNullary isBool ] #
-( Nullary Unit ) [ .checkNullary isUnit ] #
-( Unary Array ) [ .checkUnary isArray .checkUnary_1 everyArray ] #
+.foreign isNum ( b. b -- Bool ) ;
+.foreign isInt ( b. b -- Bool ) ;
+.foreign isStr ( b. b -- Bool ) ;
+.foreign isBool ( b. b -- Bool ) ;
+.foreign isUnit ( b. b -- Bool ) ;
+.foreign isArray ( b. b -- Bool ) ;
+.foreign everyArray ( a. (Array a) (a -- Bool) -- Bool ) ;
+.impl Nullary Num .checkNullary isNum ;
+.impl Nullary Int .checkNullary isInt ;
+.impl Nullary Str .checkNullary isStr ;
+.impl Nullary Bool .checkNullary isBool ;
+.impl Nullary Unit .checkNullary isUnit ;
+.impl Unary Array .checkUnary isArray .checkUnary_1 everyArray ;
 ";
 

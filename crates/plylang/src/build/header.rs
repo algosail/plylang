@@ -13,10 +13,7 @@ use super::{classify, module_key_of, Session, Spec};
 
 impl Session {
     pub(super) fn js_header(&self, id: usize, from_js: &Path, anf: &AnfModule) -> String {
-        if self.units[id].module.has_exports() {
-            return self.list_js_header(id, from_js, anf);
-        }
-        self.closed_js_header(id, from_js, anf)
+        self.list_js_header(id, from_js, anf)
     }
 
     /// A `@` list. A name from an import is re-exported when the body does
@@ -43,11 +40,7 @@ impl Session {
             let mut local_names = Vec::new();
             let mut reexport_names = Vec::new();
             for (remote, local_name) in brought {
-                if import.reexport {
-                    reexport_names.push((remote, local_name));
-                    continue;
-                }
-                let exported = publish.contains(&local_name);
+                let exported = import.reexport || publish.contains(&local_name);
                 if exported && !referenced.contains(&local_name) {
                     reexport_names.push((remote, local_name));
                 } else if referenced.contains(&local_name) {
@@ -116,9 +109,6 @@ impl Session {
             return self.unit_js_spec(home, from_js);
         }
         for (import, dep) in imports.iter().zip(deps) {
-            if import.reexport {
-                continue;
-            }
             let surface = self.value_surface(*dep);
             if import
                 .bindings(surface)
@@ -160,44 +150,6 @@ impl Session {
         } else {
             Some(format!("{name}/{module_path}"))
         }
-    }
-
-    /// A file with no name list. Test entries are this. Imports are used here
-    /// and are not re-exported. A name the built program does not mention stays
-    /// out of the import. Every local word is a JavaScript export, so the
-    /// runner can call it.
-    fn closed_js_header(&self, id: usize, from_js: &Path, anf: &AnfModule) -> String {
-        let referenced: HashSet<String> = referenced_words(anf).into_iter().collect();
-        let mut groups: Vec<(String, Vec<(String, String)>)> = Vec::new();
-        let imports = self.units[id].module.imports.clone();
-        let deps = self.units[id].deps.clone();
-        for (import, dep) in imports.iter().zip(&deps) {
-            let names: Vec<(String, String)> = self
-                .imported_values(*dep, import)
-                .into_iter()
-                .filter(|(_, local_name)| referenced.contains(local_name))
-                .collect();
-            if names.is_empty() {
-                continue;
-            }
-            let Some(spec) = self.import_spec(import, *dep, from_js) else {
-                continue;
-            };
-            push_group(&mut groups, spec, names);
-        }
-        self.import_referenced(id, from_js, anf, &imports, &deps, &mut groups, None);
-        let mut header = String::new();
-        for (spec, names) in &groups {
-            header.push_str(&import_line(spec, names));
-            header.push('\n');
-        }
-        header.push_str(&foreign_header(
-            &self.units[id].module,
-            self.foreign_js(id),
-            from_js,
-            &referenced,
-        ));
-        header
     }
 
     /// Names the body mentions that this module does not define.
@@ -246,7 +198,6 @@ impl Session {
     pub(super) fn javascript_deps(&self, id: usize, anf: &AnfModule) -> Vec<usize> {
         let referenced: HashSet<String> = referenced_words(anf).into_iter().collect();
         let publish = publish_names(&self.units[id].module);
-        let closed = !self.units[id].module.has_exports();
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let mut push = |dep: usize| {
@@ -266,7 +217,7 @@ impl Session {
                     continue;
                 }
                 let mentioned = referenced.contains(&local_name);
-                let reexport = !closed && publish.contains(&local_name) && !mentioned;
+                let reexport = publish.contains(&local_name) && !mentioned;
                 if mentioned || reexport {
                     push(*dep);
                 }
@@ -373,9 +324,6 @@ impl Session {
             .list()
             .is_some_and(|list| list.has(local));
         for (import, dep) in imports.iter().zip(deps) {
-            if at_root && import.reexport {
-                continue;
-            }
             if !at_root && !import.reexport && !listed {
                 continue;
             }
@@ -407,9 +355,6 @@ impl Session {
             return (format!("ply_set_{canon}"), name.to_string());
         }
         for (import, dep) in imports.iter().zip(deps) {
-            if import.reexport {
-                continue;
-            }
             if let Some((remote, _)) = import
                 .bindings(self.value_surface(*dep))
                 .into_iter()
@@ -498,10 +443,8 @@ fn publish_names(module: &Module) -> HashSet<String> {
         Some(list) => list.names.iter().map(|item| item.name.clone()).collect(),
         None => HashSet::new(),
     };
-    if module.has_exports() {
-        for name in crate::surface::own_method_words(module) {
-            names.insert(name);
-        }
+    for name in crate::surface::own_method_words(module) {
+        names.insert(name);
     }
     names
 }

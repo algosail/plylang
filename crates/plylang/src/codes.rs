@@ -255,6 +255,10 @@ pub enum Error {
         ctor: String,
         fields: Vec<String>,
     },
+    /// `.name =` attempted to mutate an immutable `.val` binding.
+    ImmutableVar(String),
+    /// A declaration is missing its terminating `;`.
+    ExpectedSemi,
 }
 
 impl Error {
@@ -434,9 +438,9 @@ impl Error {
             }
             CyclicInstance(key) => ("PL0090", format!("cyclic instance: {key}")),
             ImportNotExported { path, name } => {
-                ("PL0091", format!("~ \"{path}\" does not export {name}"))
+                ("PL0091", format!(".use \"{path}\" does not export {name}"))
             }
-            CannotResolveImport(path) => ("PL0092", format!("cannot resolve ~ \"{path}\"")),
+            CannotResolveImport(path) => ("PL0092", format!("cannot resolve .use \"{path}\"")),
             ImportCycle(names) => ("PL0093", format!("import cycle: {names}")),
             ModuleNotExported(name) => ("PL0094", format!("module {name} is not exported")),
             ModuleSegment(segment) => (
@@ -567,6 +571,11 @@ impl Error {
                     fields.join(", ")
                 ),
             ),
+            ImmutableVar(name) => (
+                "PL0155",
+                format!("cannot assign to immutable .val {name}"),
+            ),
+            ExpectedSemi => static_text("PL0156", "expected ';'"),
         }
     }
 }
@@ -925,12 +934,12 @@ mod tests {
                     path: "Data/Maybe".into(),
                     name: "hidden".into(),
                 },
-                "~ \"Data/Maybe\" does not export hidden",
+                ".use \"Data/Maybe\" does not export hidden",
                 "PL0091",
             ),
             (
                 Error::CannotResolveImport("Data/Num".into()),
-                "cannot resolve ~ \"Data/Num\"",
+                "cannot resolve .use \"Data/Num\"",
                 "PL0092",
             ),
             (
@@ -1232,8 +1241,14 @@ mod tests {
                 "User is missing fields: email, role",
                 "PL0154",
             ),
+            (
+                Error::ImmutableVar("theme".into()),
+                "cannot assign to immutable .val theme",
+                "PL0155",
+            ),
+            (Error::ExpectedSemi, "expected ';'", "PL0156"),
         ];
-        assert_eq!(samples.len(), 148);
+        assert_eq!(samples.len(), 150);
         for (error, message, code) in samples {
             assert_eq!(error.code(), code, "{message}");
             assert_eq!(error.message(), message);

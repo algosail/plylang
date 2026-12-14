@@ -20,49 +20,55 @@ fn err(source: &str, mode: ParseMode) -> String {
 
 #[test]
 fn parses_whitespace_independent_module_on_one_line() {
-    let source = "( Maybe, Just, Nothing, fromMaybe ) @ \"Data/Ord\" ( Ord, lte .lessEq ) ~ .Maybe ( a. Just a | Nothing ) ; .Sum ( a. Sum a ) == .Human ( Person ) - .Hub ( a. ) * .Gate () * .fromMaybe ( (Maybe a) a -- a ) [ Just _ -> drop Just>>, _ _ -> swap drop ] :: \"fromMaybe\" < 5 > [ 5 Just 0 fromMaybe ] ?";
-    let printed = ok(source);
-    assert!(printed.contains("( Maybe, Just, Nothing, fromMaybe ) @"), "{printed}");
-    assert!(printed.contains("\"Data/Ord\" ( Ord, lte .lessEq ) ~"), "{printed}");
-    assert!(printed.contains(".Maybe ( a. Just a | Nothing ) ;"), "{printed}");
-    assert!(printed.contains(".Sum ( a. Sum a ) =="), "{printed}");
-    assert!(printed.contains(".Human ( Person ) -"), "{printed}");
-    assert!(printed.contains(".Hub ( a. ) *"), "{printed}");
-    assert!(printed.contains(".Gate () *"), "{printed}");
-    assert!(printed.contains(".fromMaybe ( (Maybe a) a -- a ) ["), "{printed}");
-    assert!(printed.contains("\"fromMaybe\" < 5 > [ 5 Just 0 fromMaybe ] ?"), "{printed}");
+    let source = ".use \"Data/Ord\" Ord lte .lessEq ; ..data Maybe a | Just a | Nothing ; .newtype Sum a = a ; .alias Human = Person ; .foreign Hub a ; .foreign Gate ; ..def fromMaybe ( (Maybe a) a -- a ) Just _ -> drop Just>>, _ _ -> swap drop ; .test \"fromMaybe\" < 5 > 5 Just 0 fromMaybe ;";
+    let module = parse(source, ParseMode::Source).unwrap_or_else(|e| panic!("{}", render(source, &e)));
+    let exports = module.exports.list().expect("public list");
+    assert!(exports.has("Maybe"));
+    assert!(exports.has("Just"));
+    assert!(exports.has("Nothing"));
+    assert!(exports.has("fromMaybe"));
+    let printed = module.to_string();
+    assert!(printed.contains(".use \"Data/Ord\" Ord lte .lessEq ;"), "{printed}");
+    assert!(printed.contains(".data Maybe a | Just a | Nothing ;"), "{printed}");
+    assert!(printed.contains(".newtype Sum a = a ;"), "{printed}");
+    assert!(printed.contains(".alias Human = Person ;"), "{printed}");
+    assert!(printed.contains(".foreign Hub a ;"), "{printed}");
+    assert!(printed.contains(".foreign Gate ;"), "{printed}");
+    assert!(printed.contains(".def fromMaybe ( (Maybe a) a -- a )"), "{printed}");
+    assert!(printed.contains(".test \"fromMaybe\" < 5 > 5 Just 0 fromMaybe ;"), "{printed}");
     // Round-trip
     assert_eq!(ok(&printed), printed);
 }
 
 #[test]
 fn parses_named_constructor_fields_and_errors() {
-    let text = ok(".Person ( Person .name Str .age Num ) ;\n.Pair ( a b. Pair .fst a .snd b ) ;\n");
-    assert!(text.contains(".Person ( Person .name Str .age Num ) ;"), "{text}");
-    assert!(text.contains(".Pair ( a b. Pair .fst a .snd b ) ;"), "{text}");
+    let text = ok("\
+.data Person .name Str .age Num ;
+.data Pair a b .fst a .snd b ;
+.data Box a .value a ;
+.data Tuple a b | Tuple a b ;
+.newtype Meters | MkMeters Num ;
+");
+    assert!(text.contains(".data Person .name Str .age Num ;"), "{text}");
+    assert!(text.contains(".data Pair a b .fst a .snd b ;"), "{text}");
+    assert!(text.contains(".data Box a .value a ;"), "{text}");
+    assert!(text.contains(".data Tuple a b | Tuple a b ;"), "{text}");
+    assert!(text.contains(".newtype Meters | MkMeters Num ;"), "{text}");
     assert_eq!(
-        err(".Pair ( a b. Pair a b ) ;", ParseMode::Source),
-        "a constructor with several fields names each one"
-    );
-    assert_eq!(
-        err(".Box ( a. Box .value a ) ;", ParseMode::Source),
-        "a single field has no name"
-    );
-    assert_eq!(
-        err(".Bad ( Bad .x Num .x Num ) ;", ParseMode::Source),
+        err(".data Bad .x Num .x Num ;", ParseMode::Source),
         "duplicate field name"
     );
     assert_eq!(
-        err(".Bad ( a. A a | B a ) ==", ParseMode::Source),
-        "newtype expects one constructor"
+        err(".newtype Bad a | A a | B a ;", ParseMode::Source),
+        "expected ';'"
     );
     assert_eq!(
-        err(".Bad ( Bad ) ==", ParseMode::Source),
-        "newtype expects one field"
+        err(".newtype Bad ;", ParseMode::Source),
+        "expected '='"
     );
     assert_eq!(
-        err(".Bad ( a. Mk a ) *", ParseMode::Source),
-        "foreign type has no constructors"
+        err(".foreign Bad a | Mk a ;", ParseMode::Source),
+        "expected ';'"
     );
 }
 
@@ -70,30 +76,32 @@ fn parses_named_constructor_fields_and_errors() {
 fn parses_classes_and_instances_with_inline_quotes_and_newtype_forward() {
     let source = "\
 '' Equality.
-.Eq ( a.
+.class Eq a
   '' Two values match.
   .eq ( a a -- Bool )
-) &
+;
 
-.Ord ( a. Eq a =>
+.class Eq a => Ord a
   .lte ( a a -- Bool )
-) &
+;
 
-.lte_num ( Num Num -- Bool ) **
+.foreign lte_num ( Num Num -- Bool ) ;
 
-( Ord Num ) [ .lte lte_num ] #
+.impl Ord Num
+  .lte lte_num
+;
 
-( Eq a => Eq (Maybe a) ) [
+.impl Eq a => Eq (Maybe a)
   .eq [
     Just    Just    -> [ Just>> ] bia eq,
     Nothing Nothing -> drop2 true,
     _       _       -> drop2 false
   ]
-] #
+;
 
-( Ord a => Ord (Sum a) ) == #
-( Monad Maybe ) [] #
-( Alternative Maybe ) #
+.impl Ord a => Ord (Sum a) == ;
+.impl Monad Maybe ;
+.impl Alternative Maybe ;
 ";
     let module = parse(source, ParseMode::Source).unwrap_or_else(|e| panic!("{}", render(source, &e)));
     let Item::Class(eq) = &module.items[0] else {
@@ -114,7 +122,7 @@ fn parses_classes_and_instances_with_inline_quotes_and_newtype_forward() {
     assert!(nt_inst.methods.is_empty());
 
     assert_eq!(
-        err("( Eq Age ) == [ .eq eqNum ] #", ParseMode::Source),
+        err(".impl Eq Age == .eq eqNum ;", ParseMode::Source),
         "newtype instance takes no methods"
     );
 }
@@ -122,20 +130,21 @@ fn parses_classes_and_instances_with_inline_quotes_and_newtype_forward() {
 #[test]
 fn parses_words_local_defs_local_types_vars_and_first_class_match() {
     let source = "\
-0 .counter :
-Nothing .opt ( Maybe Num ) :
-1 Just .opt =
-10 .Mod:counter =
-[ 1 add ] .incA ( Num -- Num ) ::
-.incB ( Num -- Num ) [ 1 add ] ::
-1 [ add ] cons .incC ( Num -- Num ) ::
-.nop ( -- ) [] ::
-.intercalate ( (Array Num) Num -- Num ) [
+.var counter 0 ;
+.var opt ( Maybe Num ) Nothing ;
+.val answer 42 ;
+.run 1 Just .opt = ;
+.run 10 .Mod/counter = ;
+.def incA ( Num -- Num ) 1 add ;
+.def incB ( Num -- Num ) 1 add ;
+.def incC ( Num -- Num ) = 1 [ add ] cons ;
+.def nop ( -- ) ;
+.def intercalate ( (Array Num) Num -- Num )
   .sep :
-  .Store ( Store .empty Bool .value Num ) ;
-  .step ( Store Num -- Store ) [ .item : dup drop ] ::
+  .data Store .empty Bool .value Num ;
+  .def step ( Store Num -- Store ) .item : dup drop ;
   xs [ Just -> Just>>, Nothing -> drop 0 ] map
-] ::
+;
 ";
     let module = parse(source, ParseMode::Source).unwrap_or_else(|e| panic!("{}", render(source, &e)));
     assert!(module.has_top_level_code());
@@ -144,7 +153,7 @@ Nothing .opt ( Maybe Num ) :
     assert!(module.items.iter().any(|i| matches!(i, Item::Def(d) if d.name == "nop" && d.has_body && d.body.is_empty())));
     // Stack-computed `incC` sits inside `Item::Exec` as `TermNode::LocalDef`.
     assert!(module.top_defs().iter().any(|d| d.name == "incC" && d.from_stack));
-    assert_eq!(module.top_var_decls().len(), 2);
+    assert_eq!(module.top_var_decls().len(), 3);
 
     // Check local declarations inside `intercalate`.
     let intercalate = module
@@ -164,30 +173,29 @@ Nothing .opt ( Maybe Num ) :
 #[test]
 fn parses_interfaces_and_rejects_bodies_or_new_versions() {
     let iface = "\
-language 2
+.language 3 ;
 
-( Maybe, Just, Nothing, fromMaybe, counter ) @
-
-.Maybe ( a. Just a | Nothing ) ;
-.Hub ( a. ) *
-.fromMaybe ( (Maybe a) a -- a ) ::
-.lte_num ( Num Num -- Bool ) **
-.counter ( Num ) :
-( Eq a => Eq (Sum a) ) == #
+..data Maybe a | Just a | Nothing ;
+.foreign Hub a ;
+..def fromMaybe ( (Maybe a) a -- a ) ;
+.foreign lte_num ( Num Num -- Bool ) ;
+..var counter ( Num ) ;
+..val pi ( Num ) ;
+.impl Eq a => Eq (Sum a) == ;
 ";
     let module = parse(iface, ParseMode::Interface)
         .unwrap_or_else(|e| panic!("{}", e.render("Maybe.d.ply", iface)));
-    assert_eq!(module.language, Some(2));
+    assert_eq!(module.language, Some(3));
     assert_eq!(
-        err("language 3\n", ParseMode::Interface),
-        "language version 3 is newer than this compiler (2)"
+        err(".language 4 ;\n", ParseMode::Interface),
+        "language version 4 is newer than this compiler (3)"
     );
     assert_eq!(
-        err("language 2\n.f ( Int -- Int ) [ dup ] ::", ParseMode::Interface),
-        "interface declaration has a body"
+        err(".language 3 ;\n.def f ( Int -- Int ) dup ;", ParseMode::Interface),
+        "expected ';'"
     );
     assert_eq!(
-        err("language 2\n.f ( Int -- Int ) ::", ParseMode::Source),
+        err(".language 3 ;\n.def f ( Int -- Int ) ;", ParseMode::Source),
         "language directive is only valid in an interface"
     );
     assert_eq!(err("", ParseMode::Interface), "expected language directive");
@@ -196,53 +204,51 @@ language 2
 #[test]
 fn parses_imports_exports_and_unpack() {
     let text = ok("\
-() @
-\"Data/Bus\" ( Bus, send .busSend ) ~
-\"Data/Bus\" () ~
-\"Data/Bus\" .Bus ~
-\"Data/Bus\" ~
-\"Data/Bus\" @
-\"Data/Bus\" ( Bus, send .busSend ) @
-\"Data/Bus\" () @
-.use ( (Sum Num) -- Num ) [ Sum>> Mod:Sum>> name>> >>age ] ::
+.use \"Data/Bus\" Bus send .busSend ;
+.use \"Data/Bus\" ;
+.use \"Data/Bus\" .Bus ;
+.use \"Data/Bus\" * ;
+..use \"Data/Bus\" * ;
+..use \"Data/Bus\" Bus send .busSend ;
+..use \"Data/Bus\" ;
+.def useUnpack ( (Sum Num) -- Num ) Sum>> Mod/Sum>> name>> >>age ;
 ");
-    assert!(text.contains("() @"), "{text}");
-    assert!(text.contains("\"Data/Bus\" ( Bus, send .busSend ) ~"), "{text}");
-    assert!(text.contains("\"Data/Bus\" () ~"), "{text}");
-    assert!(text.contains("\"Data/Bus\" .Bus ~"), "{text}");
-    assert!(text.contains("\"Data/Bus\" ~"), "{text}");
-    assert!(text.contains("\"Data/Bus\" @"), "{text}");
-    assert!(text.contains("\"Data/Bus\" ( Bus, send .busSend ) @"), "{text}");
-    assert!(text.contains("\"Data/Bus\" () @"), "{text}");
-    assert!(text.contains("Sum>> Mod:Sum>> name>> >>age"), "{text}");
+    assert!(text.contains(".use \"Data/Bus\" Bus send .busSend ;"), "{text}");
+    assert!(text.contains(".use \"Data/Bus\" ;"), "{text}");
+    assert!(text.contains(".use \"Data/Bus\" .Bus ;"), "{text}");
+    assert!(text.contains(".use \"Data/Bus\" * ;"), "{text}");
+    assert!(text.contains("..use \"Data/Bus\" * ;"), "{text}");
+    assert!(text.contains("..use \"Data/Bus\" Bus send .busSend ;"), "{text}");
+    assert!(text.contains("..use \"Data/Bus\" ;"), "{text}");
+    assert!(text.contains("Sum>> Mod/Sum>> name>> >>age"), "{text}");
     assert_eq!(
-        err("() @ () @", ParseMode::Source),
-        "duplicate definition @"
+        err(".def f ( -- ) ; .def f ( -- ) ;", ParseMode::Source),
+        "duplicate definition f"
     );
     assert_eq!(
-        err("'' bad\n() @", ParseMode::Source),
+        err("'' bad\n.use \"Data/Bus\" ;", ParseMode::Source),
         "doc comment must sit above a declaration"
     );
     assert_eq!(
-        err("\"Data/Bus\" .bus ~", ParseMode::Source),
-        "module segment 'bus' must start with an uppercase letter"
+        err(".use \"Data/Bus\" .bus ;", ParseMode::Source),
+        "type constructor must start with an uppercase letter"
     );
 }
 
 #[test]
 fn parses_pure_patterns_and_rejects_binders_or_spill() {
     let text = ok("\
-.f ( (Maybe (Maybe Num)) -- Num ) [
+.def f ( (Maybe (Maybe Num)) -- Num )
   ( Just ( Just 0 ) ) -> drop 1,
   ( Just ( Just _ ) ) -> Just>> Just>>,
   ( Just Nothing ) -> drop 2,
   Nothing -> drop 3
-] ::
-.g ( (Array Num) -- Num ) [
+;
+.def g ( (Array Num) -- Num )
   <> -> drop 0,
   < 0 _ > -> drop 1,
   ( Array Num ) -> drop 2
-] ::
+;
 ");
     assert!(text.contains("(Just (Just 0)) -> drop 1"), "{text}");
     assert!(text.contains("(Just (Just _)) -> Just>> Just>>"), "{text}");
@@ -253,15 +259,15 @@ fn parses_pure_patterns_and_rejects_binders_or_spill() {
 
     // Pattern binders and spill `..` are removed.
     assert_eq!(
-        err(".bad ( (Maybe Num) -- Num ) [ (Just x) -> x, Nothing -> drop 0 ] ::", ParseMode::Source),
+        err(".def bad ( (Maybe Num) -- Num ) (Just x) -> x, Nothing -> drop 0 ;", ParseMode::Source),
         "expected pattern"
     );
     assert_eq!(
-        err(".bad ( (Maybe Num) -- Num ) [ (Just ..) ->, Nothing -> drop 0 ] ::", ParseMode::Source),
+        err(".def bad ( (Maybe Num) -- Num ) (Just ..) ->, Nothing -> drop 0 ;", ParseMode::Source),
         "expected pattern"
     );
     assert_eq!(
-        err(".bad ( Num -- Num ) [ x -> x ] ::", ParseMode::Source),
+        err(".def bad ( Num -- Num ) x -> x ;", ParseMode::Source),
         "expected term"
     );
 }

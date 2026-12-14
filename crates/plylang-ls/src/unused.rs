@@ -1,10 +1,11 @@
 //! Imported names the module never mentions.
 //!
-//! A word, type, class, or place on a `~` line fades when this file does not
-//! use it. A constructor is a word. A synonym is a type. A bare `~ "Path"`
-//! brings instances and has no name to fade. An alias fades when no
-//! `Alias:name` is written. A name in `@`, a signature, a pattern, a place
-//! sigil, or a `?` line is used. `plylang check` does not see these notes.
+//! A word, type, class, or variable on a `.use` line fades when this file does not
+//! use it. A constructor is a word. A synonym is a type. A bare `.use "Path" ;`
+//! brings instances and has no name to fade. A `..use` re-exports and never
+//! fades. An alias fades when no `Alias/name` is written. A name in a signature,
+//! a pattern, a variable write, or a `.test`/`.example` line is used.
+//! `plylang check` does not see these notes.
 
 use std::collections::HashSet;
 
@@ -69,7 +70,7 @@ fn fade_import(
 
 fn alias_is_used(alias: &str, uses: &HashSet<String>) -> bool {
     let mut prefix = String::from(alias);
-    prefix.push(':');
+    prefix.push('/');
     uses.iter().any(|name| {
         name.strip_prefix(&prefix)
             .is_some_and(|rest| !rest.is_empty())
@@ -378,7 +379,7 @@ mod tests {
             fs::create_dir_all(path.join("src")).unwrap();
             fs::write(
                 path.join("package.json"),
-                "{\n  \"ply\": { \"language\": 2, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
+                "{\n  \"ply\": { \"language\": 3, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
             )
             .unwrap();
             Self(path)
@@ -400,15 +401,13 @@ mod tests {
     }
 
     const HOST: &str = "\
-( answer, spare, Box, Show, base, Just, Age ) @
-
-.answer ( -- Num ) [ 1 ] ::
-.spare ( -- Num ) [ 1 ] ::
-.Box ( Box ) ;
-.Show ( a. .show ( a -- Str ) ) &
-0 .base ( Num ) :
-.Wrap ( Just ) ;
-.Age ( Num ) -
+..def answer ( -- Num ) 1 ;
+..def spare ( -- Num ) 1 ;
+..data Box | Box ;
+..class Show a .show ( a -- Str ) ;
+..var base ( Num ) 0 ;
+..data Wrap | Just ;
+..alias Age = Num ;
 ";
 
     fn messages(source: &str, temp: &Temp) -> Vec<String> {
@@ -429,15 +428,14 @@ mod tests {
     #[test]
     fn fades_an_unused_word_type_class_and_variable() {
         let temp = Temp::new("kinds");
-        temp.write("src/Instances.ply", "() @\n");
+        temp.write("src/Instances.ply", "");
         let source = "\
-( kept ) @
-\"Host\" ( answer, spare .echo, Box, Show, base, Just, Age ) ~
-\"Instances\" ~
-\"Host\" .Host ~
+.use \"Host\" answer spare .echo Box Show base Just Age ;
+.use \"Instances\" ;
+.use \"Host\" .Host ;
 
-.kept ( a. Show a => a -- a ) [ dup drop ] ::
-.boxed ( Box -- Box ) [ dup drop ] ::
+..def kept ( a. Show a => a -- a ) dup drop ;
+.def boxed ( Box -- Box ) dup drop ;
 ";
         let temp_messages = messages(source, &temp);
         assert_eq!(
@@ -461,15 +459,14 @@ mod tests {
     fn a_check_an_export_and_a_qualified_name_count_as_uses() {
         let temp = Temp::new("uses");
         let source = "\
-( answer ) @
-\"Host\" ( answer, spare, base, Just ) ~
-\"Host\" .Host ~
-\"Host\" ( Age ) @
+..use \"Host\" answer Age ;
+.use \"Host\" spare base Just ;
+.use \"Host\" .Host ;
 
-.write ( Num -- ) [ .base = ] ::
-.build ( -- Num ) [ Just drop Host:answer ] ::
+.def write ( Num -- ) .base = ;
+.def build ( -- Num ) Just drop Host/answer ;
 
-\"spare\" < 1 > [ spare ] ?
+.test \"spare\" < 1 > spare ;
 ";
         let found = messages(source, &temp);
         assert!(found.is_empty(), "{found:?}");
@@ -479,10 +476,9 @@ mod tests {
     fn a_type_error_still_fades_the_unused_import() {
         let temp = Temp::new("beside-error");
         let source = "\
-() @
-\"Host\" ( spare ) ~
+.use \"Host\" spare ;
 
-.bad ( Int -- Int ) [ dup ] ::
+.def bad ( Int -- Int ) dup ;
 ";
         let path = temp.0.join("src/App.ply");
         temp.write("src/Host.ply", HOST);
@@ -503,9 +499,9 @@ mod tests {
     #[test]
     fn a_reexported_type_fades_when_this_file_does_not_name_it() {
         let temp = Temp::new("reexport");
-        temp.write("src/Data.ply", "( Box ) @\n.Box ( Box ) ;\n");
-        temp.write("src/Host.ply", "( Box ) @\n\"Data\" ( Box ) ~\n");
-        let source = "() @\n\"Host\" ( Box ) ~\n.run ( -- Unit ) [ unit ] ::\n";
+        temp.write("src/Data.ply", "..data Box | Box ;\n");
+        temp.write("src/Host.ply", "..use \"Data\" Box ;\n");
+        let source = ".use \"Host\" Box ;\n.def run ( -- Unit ) unit ;\n";
         temp.write("src/App.ply", source);
         let notes = buffer_notes_editor_with(
             &temp.0.join("src/App.ply"),
@@ -524,7 +520,7 @@ mod tests {
         );
         let host = buffer_notes_editor_with(
             &temp.0.join("src/Host.ply"),
-            "( Box ) @\n\"Data\" ( Box ) ~\n",
+            "..use \"Data\" Box ;\n",
             &[],
             super::unused_imports,
         );
@@ -535,14 +531,13 @@ mod tests {
     fn unpack_and_instance_context_count_as_uses() {
         let temp = Temp::new("unpack-context");
         let source = "\
-() @
-\"Host\" ( Box, Show ) ~
+.use \"Host\" Box Show ;
 
-.Marker ( a. ) &
-.Wrap ( a. Wrap a ) ==
-( Show a => Marker (Wrap a) ) #
+.class Marker a ;
+.newtype Wrap a = a ;
+.impl Show a => Marker ( Wrap a ) ;
 
-.open ( Box -- ) [ Box>> ] ::
+.def open ( Box -- ) Box>> ;
 ";
         let found = messages(source, &temp);
         assert!(found.is_empty(), "{found:?}");

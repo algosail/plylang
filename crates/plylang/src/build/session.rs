@@ -1061,9 +1061,6 @@ impl Session {
             })
             .collect();
         let module = self.units[id].module.clone();
-        if self.unit_needs_public(id) && !module.has_exports() {
-            return Err(self.fail(id, module.span, Error::MissingPublicList));
-        }
         let key = module_key_of(
             &self.units[id].package_root,
             self.units[id].module_path.as_deref(),
@@ -1077,7 +1074,17 @@ impl Session {
         // Attach inferred types for exported top-level variables with omitted annotations
         // so downstream intra-package modules see their types when importing this unit.
         for (name, ty_str) in &checked.var_types {
-            let snippet = format!("language {}\n.{name} ( {ty_str} ) :\n", crate::LANGUAGE_VERSION);
+            let is_mut = self.units[id].module.items.iter().any(|item| match item {
+                Item::Exec(terms) => terms.iter().any(|t| {
+                    matches!(&t.node, TermNode::VarDecl { name: n, mutable: true, .. } if n == name)
+                }),
+                _ => false,
+            });
+            let dir = if is_mut { "var" } else { "val" };
+            let snippet = format!(
+                ".language {} ;\n.{dir} {name} ( {ty_str} ) ;\n",
+                crate::LANGUAGE_VERSION
+            );
             if let Ok(parsed_var) = parse(&snippet, ParseMode::Interface) {
                 for item in parsed_var.items {
                     if matches!(item, Item::Var(_)) {
@@ -1215,13 +1222,6 @@ impl Session {
         Ok(())
     }
 
-    fn unit_needs_public(&self, id: usize) -> bool {
-        if self.units[id].kind == Kind::External {
-            return false;
-        }
-        path_under(&self.package.source, &self.units[id].path)
-    }
-
     pub(super) fn fail(&self, id: usize, span: Span, error: Error) -> BuildError {
         located(
             Path::new(&self.units[id].display),
@@ -1305,7 +1305,7 @@ pub(super) fn import_carries_value(
             })
         }
         ImportKind::Alias { name: alias, .. } => {
-            let prefix = format!("{alias}:");
+            let prefix = format!("{alias}/");
             for remote in published_names(target) {
                 let local = format!("{prefix}{remote}");
                 if name_is_value(&local, used, exported, bound_kind(target, &remote)) {

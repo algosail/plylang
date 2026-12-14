@@ -241,16 +241,18 @@ impl Checker {
             for term in terms {
                 match &term.node {
                     TermNode::VarDecl { name, .. } => {
+                        let standalone = self.module_key.is_empty() && !module.has_exports();
                         vars.push(AnfVar {
                             name: name.clone(),
-                            export: var_is_exported(module, name),
+                            export: standalone || var_is_exported(module, name),
                             is_fn: false,
                         });
                     }
                     TermNode::LocalDef(def) => {
+                        let standalone = self.module_key.is_empty() && !module.has_exports();
                         vars.push(AnfVar {
                             name: def.name.clone(),
-                            export: crate::surface::js_exports_def(module, def),
+                            export: standalone || crate::surface::js_exports_def(module, def),
                             is_fn: true,
                         });
                     }
@@ -684,9 +686,10 @@ impl Checker {
                 result.len()
             );
         }
+        let standalone = self.module_key.is_empty() && !module.has_exports();
         Ok(AnfDef {
             name: def.name.clone(),
-            export: crate::surface::js_exports_def(module, def),
+            export: standalone || crate::surface::js_exports_def(module, def),
             params,
             body: Expr {
                 lets: frame.lets,
@@ -804,8 +807,9 @@ impl Checker {
                 name,
                 name_span,
                 ty,
+                mutable,
                 ..
-            } => self.lower_var_decl(*name_span, name, ty.as_ref(), stack, frame)?,
+            } => self.lower_var_decl(*name_span, name, ty.as_ref(), *mutable, stack, frame)?,
             TermNode::VarSet { name, .. } => self.lower_var_set(term.span, name, stack, frame)?,
             TermNode::LocalDef(def) => self.lower_local_def(def, stack, frame)?,
             TermNode::LocalData(data) => self.lower_local_data(data, stack, frame)?,
@@ -848,11 +852,12 @@ impl Checker {
         span: Span,
         name: &str,
         ann: Option<&crate::ast::Type>,
+        mutable: bool,
         stack: StackId,
         frame: &mut Frame,
     ) -> Result<StackId, Diagnostic> {
         let (_, slot_ty) = self.pop_slot(stack, span)?;
-        let output = self.check_var_decl(span, name, ann, stack)?;
+        let output = self.check_var_decl(span, name, ann, mutable, stack)?;
         let operand = frame.pop_one(self);
         let init_id = frame.force_as(self, operand, Some(slot_ty))?;
         if self.at_module_top && self.locals.len() == 1 {
@@ -2025,8 +2030,7 @@ pub(super) fn force_all_as(
 fn var_is_exported(module: &crate::ast::Module, name: &str) -> bool {
     match &module.exports {
         crate::ast::Exports::List(list) => list.has(name),
-        crate::ast::Exports::Closed if module.has_reexports() => false,
-        crate::ast::Exports::Closed => true,
+        crate::ast::Exports::Closed => false,
     }
 }
 

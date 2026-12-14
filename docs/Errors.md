@@ -1216,3 +1216,15 @@ Fix: write the target constructor name or `>>` directly after `}`.
 A `{ ... } CTOR` record construction omitted one or more fields declared on `CTOR`.
 
 Fix: supply a value for every missing field inside `{ ... }`.
+
+## PL0155
+
+`cannot assign to immutable .val <name>`
+
+A `.val` binding is immutable and cannot be updated with `.name =`. Declare it with `.var` if mutation is intended.
+
+## PL0156
+
+`expected ';'`
+
+Every top-level directive (`.use`, `.def`, `.val`, `.var`, `.run`, `.data`, `.newtype`, `.alias`, `.class`, `.impl`, `.foreign`, `.test`, `.example`) must end with `;`.

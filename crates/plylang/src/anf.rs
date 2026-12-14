@@ -988,7 +988,7 @@ fn js_string(value: &str) -> String {
 }
 
 pub(crate) fn js_ident(name: &str) -> String {
-    let mangled = name.replace(':', "$");
+    let mangled = name.replace('/', "$");
     if JS_RESERVED.contains(&mangled.as_str()) {
         format!("ply_{mangled}")
     } else {

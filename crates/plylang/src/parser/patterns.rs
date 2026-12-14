@@ -10,14 +10,21 @@ impl Parser {
     /// Inside `[ ... ]`, true when the first clause starts with one or more patterns followed by `->`
     /// at bracket depth 0 before `,` or `]`.
     pub(super) fn match_block_starts(&self) -> bool {
+        self.match_block_starts_until(&TokenKind::RBrack)
+    }
+
+    pub(super) fn match_block_starts_until(&self, close: &TokenKind) -> bool {
         let mut index = self.pos;
         let mut count = 0;
         loop {
             let Some(token) = self.tokens.get(index) else {
                 return false;
             };
+            if std::mem::discriminant(&token.kind) == std::mem::discriminant(close) {
+                return false;
+            }
             match &token.kind {
-                TokenKind::Eof | TokenKind::RBrack | TokenKind::Comma => return false,
+                TokenKind::Eof | TokenKind::Comma => return false,
                 TokenKind::Arrow => return count > 0,
                 _ => {
                     let Some(next) = self.skip_one_pattern(index) else {
@@ -30,12 +37,12 @@ impl Parser {
         }
     }
 
-    /// `Bus:Nothing` is one pattern.
+    /// `Bus/Nothing` is one pattern.
     fn skip_qualifier(&self, index: usize) -> usize {
-        let Some(colon) = self.tokens.get(index + 1) else {
+        let Some(slash) = self.tokens.get(index + 1) else {
             return index + 1;
         };
-        if !matches!(colon.kind, TokenKind::Colon) {
+        if !matches!(slash.kind, TokenKind::Slash) {
             return index + 1;
         }
         let Some(rest) = self.tokens.get(index + 2) else {
@@ -110,30 +117,43 @@ impl Parser {
     /// Parse comma-separated clauses inside `[ ... ]` (`[` already consumed).
     /// Optional trailing comma before `]`.
     pub(super) fn parse_match_clauses(&mut self, start: Span) -> Result<Vec<Clause>, Diagnostic> {
+        self.parse_match_clauses_until(start, &TokenKind::RBrack)
+    }
+
+    pub(super) fn parse_match_clauses_until(
+        &mut self,
+        start: Span,
+        close: &TokenKind,
+    ) -> Result<Vec<Clause>, Diagnostic> {
         let mut clauses = Vec::new();
+        let eof_err = if matches!(close, TokenKind::Semi) {
+            Error::ExpectedSemi
+        } else {
+            Error::UnterminatedQuotation
+        };
         loop {
-            if self.eat(&TokenKind::RBrack) {
+            if self.eat(close) {
                 break;
             }
             if self.is_eof() {
-                return Err(self.error_at(start, Error::UnterminatedQuotation));
+                return Err(self.error_at(start, eof_err));
             }
-            clauses.push(self.parse_match_clause()?);
+            clauses.push(self.parse_match_clause_until(close)?);
             if self.eat(&TokenKind::Comma) {
                 continue;
             }
-            if self.eat(&TokenKind::RBrack) {
+            if self.eat(close) {
                 break;
             }
             if self.is_eof() {
-                return Err(self.error_at(start, Error::UnterminatedQuotation));
+                return Err(self.error_at(start, eof_err));
             }
             return Err(self.error(Error::ExpectedTerm));
         }
         Ok(clauses)
     }
 
-    fn parse_match_clause(&mut self) -> Result<Clause, Diagnostic> {
+    fn parse_match_clause_until(&mut self, close: &TokenKind) -> Result<Clause, Diagnostic> {
         let start = self.cur().span;
         let mut patterns = Vec::new();
         loop {
@@ -154,7 +174,7 @@ impl Parser {
         }
         self.expect(&TokenKind::Arrow, Error::ExpectedArrow)?;
         let mut body = Vec::new();
-        while !self.is(TokenKind::Comma) && !self.is(TokenKind::RBrack) && !self.is_eof() {
+        while !self.is(TokenKind::Comma) && !self.is(close.clone()) && !self.is_eof() {
             body.push(self.parse_term()?);
         }
         let end = body.last().map(|term| term.span).unwrap_or(self.last_span);

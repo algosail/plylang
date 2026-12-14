@@ -1,6 +1,6 @@
 {
   "name": "@plylang/language-server",
-  "version": "2.1.2",
+  "version": "3.0.0",
   "description": "Ply language server",
   "license": "MIT",
   "author": "Algosail",
@@ -29,14 +29,14 @@
     "bin/plylang-ls.js"
   ],
   "dependencies": {
-    "@plylang/plylang": "2.1.2"
+    "@plylang/plylang": "3.0.0"
   },
   "optionalDependencies": {
-    "@plylang/language-server-darwin-arm64": "2.1.2",
-    "@plylang/language-server-darwin-x64": "2.1.2",
-    "@plylang/language-server-linux-arm64": "2.1.2",
-    "@plylang/language-server-linux-x64": "2.1.2",
-    "@plylang/language-server-win32-arm64": "2.1.2",
-    "@plylang/language-server-win32-x64": "2.1.2"
+    "@plylang/language-server-darwin-arm64": "3.0.0",
+    "@plylang/language-server-darwin-x64": "3.0.0",
+    "@plylang/language-server-linux-arm64": "3.0.0",
+    "@plylang/language-server-linux-x64": "3.0.0",
+    "@plylang/language-server-win32-arm64": "3.0.0",
+    "@plylang/language-server-win32-x64": "3.0.0"
   }
 }

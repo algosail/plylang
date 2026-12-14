@@ -36,16 +36,16 @@ impl Checker {
     /// sees them. They are not defined by the module, so the orphan rule stays.
     pub(super) fn install_service_classes(&mut self) {
         const SOURCE: &str = "\
-.Nullary ( a. .checkNullary ( b. b -- Bool ) ) &
-.Unary ( f.
+.class Nullary a .checkNullary ( b. b -- Bool ) ;
+.class Unary f
   .checkUnary ( a. (f a) -- Bool )
   .checkUnary_1 ( a. (f a) (a -- Bool) -- Bool )
-) &
-.Binary ( f.
+;
+.class Binary f
   .checkBinary ( a b. (f a b) -- Bool )
   .checkBinary_1 ( a b. (f a b) (a -- Bool) -- Bool )
   .checkBinary_2 ( a b. (f a b) (b -- Bool) -- Bool )
-) &
+;
 ";
         let module = crate::parser::parse(SOURCE, crate::paths::ParseMode::Source)
             .unwrap_or_else(|error| panic!("service classes: {}", error.message));
@@ -820,7 +820,10 @@ impl Checker {
                         && !crate::surface::instance_head_is_hidden(module, instance)
                     {
                         if let Some(list) = module.exports.list() {
-                            if !list.has(&ctor.name) {
+                            let is_opaque = module.items.iter().any(|item| {
+                                matches!(item, Item::Data(d) if d.name == data_name && d.opaque)
+                            });
+                            if is_opaque || !list.has(&ctor.name) {
                                 return Err(self.error(
                                     instance.span,
                                     Error::NewtypeInstancePrivateCtor {

@@ -49,6 +49,9 @@ pub fn definition(source: &str, path: &Path, line: u32, character: u32) -> Optio
             resolve(path, &module, offset, &name, space)
         }
         TokenKind::Sym(name) => {
+            if is_directive_token(&tokens, index) {
+                return None;
+            }
             let space = name_space_at(&tokens, index);
             resolve(path, &module, offset, name, space)
         }
@@ -158,9 +161,6 @@ fn here(path: &Path, span: Span) -> Definition {
 
 fn imported(from: &Path, module: &Module, name: &str, target: Target) -> Option<Definition> {
     for import in &module.imports {
-        if import.reexport {
-            continue;
-        }
         let Some(file) = provider_file(from, &import.path) else {
             continue;
         };
@@ -183,29 +183,86 @@ fn imported(from: &Path, module: &Module, name: &str, target: Target) -> Option<
 
 fn qualified_name(tokens: &[Token], index: usize, name: &str) -> String {
     if index >= 2 {
-        if let (TokenKind::Ident(left), TokenKind::Colon) =
+        if let (TokenKind::Ident(left), TokenKind::Slash) =
             (&tokens[index - 2].kind, &tokens[index - 1].kind)
         {
-            let colon = &tokens[index - 1];
-            if is_upper(left) && !(colon.line_start && colon.col == 0) {
-                return format!("{left}:{name}");
+            if is_upper(left) {
+                return format!("{left}/{name}");
             }
         }
     }
-    if let Some(TokenKind::Colon) = tokens.get(index + 1).map(|token| &token.kind) {
+    if let Some(TokenKind::Slash) = tokens.get(index + 1).map(|token| &token.kind) {
         let right = match tokens.get(index + 2).map(|token| &token.kind) {
             Some(TokenKind::Ident(right)) => Some(right.as_str()),
             Some(TokenKind::Field(right)) if is_upper(right) => Some(right.as_str()),
             _ => None,
         };
         if let Some(right) = right {
-            let colon = &tokens[index + 1];
-            if is_upper(name) && !(colon.line_start && colon.col == 0) {
-                return format!("{name}:{right}");
+            if is_upper(name) {
+                return format!("{name}/{right}");
             }
         }
     }
     name.to_string()
+}
+
+fn in_parens(tokens: &[Token], idx: usize) -> bool {
+    let mut depth = 0u32;
+    for tok in &tokens[..idx] {
+        match tok.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
+fn is_directive_token(tokens: &[Token], idx: usize) -> bool {
+    let next = tokens.get(idx + 1).map(|t| &t.kind);
+    if matches!(next, Some(TokenKind::Colon | TokenKind::Eq | TokenKind::LParen)) {
+        return false;
+    }
+    match &tokens[idx].kind {
+        TokenKind::Tail(name) => {
+            if in_parens(tokens, idx) {
+                return false;
+            }
+            match name.as_str() {
+                "use" => matches!(next, Some(TokenKind::String(_))),
+                "def" => {
+                    matches!(next, Some(TokenKind::Ident(_)))
+                        && matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokenKind::LParen))
+                }
+                "val" | "var" | "foreign" => matches!(next, Some(TokenKind::Ident(_))),
+                "data" | "newtype" | "opaque" | "alias" | "class" => {
+                    matches!(next, Some(TokenKind::Ident(n)) if is_upper(n))
+                }
+                _ => false,
+            }
+        }
+        TokenKind::Sym(name) => match name.as_str() {
+            "language" => matches!(next, Some(TokenKind::Number(_))),
+            "use" | "test" | "example" => matches!(next, Some(TokenKind::String(_))),
+            "def" => {
+                matches!(next, Some(TokenKind::Ident(_)))
+                    && matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokenKind::LParen))
+            }
+            "val" | "var" | "foreign" => matches!(next, Some(TokenKind::Ident(_))),
+            "data" | "newtype" | "alias" | "class" | "impl" => {
+                matches!(next, Some(TokenKind::Ident(n)) if is_upper(n))
+            }
+            "run" => {
+                idx == 0
+                    || matches!(
+                        tokens.get(idx - 1).map(|t| &t.kind),
+                        Some(TokenKind::Semi | TokenKind::Doc(_))
+                    )
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn found_span(found: &Found, name: &str, target: Target) -> Option<Span> {
@@ -436,12 +493,12 @@ mod tests {
 
     #[test]
     fn jumps_to_a_word() {
-        let source = ".double ( Int -- Int ) [ dup drop ] ::\n\n.use ( Int -- Int ) [ double ] ::\n";
-        let declared = jump(source, at(source, ".double"));
+        let source = ".def double ( Int -- Int ) dup drop ;\n\n.def useDouble ( Int -- Int ) double ;\n";
+        let declared = jump(source, at(source, "double"));
         let used = jump(source, at_offset(source, source.rfind("double").unwrap()));
         assert_eq!(declared.span, used.span);
         assert_eq!(declared.path, PathBuf::from("M.ply"));
-        assert_eq!(slice(source, declared.span), ".double");
+        assert_eq!(slice(source, declared.span), "double");
         assert!(definition(
             source,
             Path::new("M.ply"),
@@ -460,114 +517,114 @@ mod tests {
 
     #[test]
     fn jumps_to_a_constructor_in_a_check() {
-        let source = ".Box ( Box Int ) ;\n\n\"made\" <\n  1n Box\n> [\n  dup\n] ?\n";
-        let type_name = jump(source, at(source, ".Box"));
-        let ctor = jump(source, at_offset(source, source.find("( Box").unwrap() + 2));
+        let source = ".data Box | Box Int ;\n\n.test \"made\" <\n  1n Box\n>\n  dup\n;\n";
+        let type_name = jump(source, at(source, "Box |"));
+        let ctor = jump(source, at_offset(source, source.find("| Box").unwrap() + 2));
         let used = jump(
             source,
             at_offset(source, source.find("1n Box").unwrap() + 3),
         );
-        assert_eq!(slice(source, type_name.span), ".Box");
+        assert_eq!(slice(source, type_name.span), "Box");
         assert_eq!(ctor.span, used.span);
         assert_ne!(type_name.span, used.span);
-        assert_eq!(slice(source, used.span), "Box Int");
+        assert_eq!(slice(source, used.span), "Box");
     }
 
     #[test]
     fn jumps_to_a_constructor_from_unpack() {
-        let source = ".Sum ( a. Sum a ) ==\n\n.unwrap ( (Sum Num) -- Num ) [ Sum>> ] ::\n";
-        let ctor = jump(source, at_offset(source, source.find("a. Sum").unwrap() + 3));
+        let source = ".newtype Sum a = a ;\n\n.def unwrap ( ( Sum Num ) -- Num ) Sum>> ;\n";
+        let ctor = jump(source, at(source, "Sum a"));
         let unpack = jump(source, at(source, "Sum>>"));
         assert_eq!(ctor.span, unpack.span);
-        assert_eq!(slice(source, unpack.span), "Sum a");
+        assert_eq!(slice(source, unpack.span), "Sum");
     }
 
     #[test]
     fn splits_a_type_and_its_constructor() {
-        let source = ".Maybe ( a. Nothing | Just a ) ;\n\n.none ( -- (Maybe Int) ) [ Nothing ] ::\n";
-        let declared = jump(source, at(source, ".Maybe"));
+        let source = ".data Maybe a | Nothing | Just a ;\n\n.def none ( -- ( Maybe Int ) ) Nothing ;\n";
+        let declared = jump(source, at(source, "Maybe a"));
         let scheme = jump(
             source,
-            at_offset(source, source.find("(Maybe").unwrap() + 1),
+            at_offset(source, source.find("( Maybe").unwrap() + 2),
         );
         assert_eq!(declared.span, scheme.span);
-        assert_eq!(slice(source, scheme.span), ".Maybe");
+        assert_eq!(slice(source, scheme.span), "Maybe");
         let ctor = jump(source, at(source, "Nothing"));
         let used = jump(source, at_offset(source, source.rfind("Nothing").unwrap()));
         assert_eq!(ctor.span, used.span);
         assert_eq!(slice(source, used.span), "Nothing");
         assert_ne!(scheme.span, used.span);
 
-        let source = ".Box ( a. Box ) ;\n\n.pass ( a. a -- (Box a) ) [ Box ] ::\n";
-        let type_name = jump(source, at(source, ".Box"));
-        let in_scheme = jump(source, at_offset(source, source.find("(Box").unwrap() + 1));
-        let ctor = jump(source, at_offset(source, source.find("a. Box").unwrap() + 3));
+        let source = ".data Box a | Box ;\n\n.def pass ( a. a -- ( Box a ) ) Box ;\n";
+        let type_name = jump(source, at(source, "Box a"));
+        let in_scheme = jump(source, at_offset(source, source.find("( Box").unwrap() + 2));
+        let ctor = jump(source, at_offset(source, source.find("| Box").unwrap() + 2));
         let used = jump(source, at_offset(source, source.rfind("Box").unwrap()));
         assert_eq!(type_name.span, in_scheme.span);
-        assert_eq!(slice(source, type_name.span), ".Box");
+        assert_eq!(slice(source, type_name.span), "Box");
         assert_eq!(ctor.span, used.span);
         assert_ne!(type_name.span, ctor.span);
     }
 
     #[test]
     fn jumps_to_a_foreign_type() {
-        let source = ".Hub ( a. ) *\n\n.pass ( (Hub a) -- (Hub a) ) [ .hub : hub ] ::\n";
-        let declared = jump(source, at(source, ".Hub"));
-        let used = jump(source, at_offset(source, source.find("(Hub").unwrap() + 1));
+        let source = ".foreign Hub a ;\n\n.def pass ( ( Hub a ) -- ( Hub a ) ) .hub : hub ;\n";
+        let declared = jump(source, at(source, "Hub a"));
+        let used = jump(source, at_offset(source, source.find("( Hub").unwrap() + 2));
         assert_eq!(declared.span, used.span);
-        assert_eq!(slice(source, used.span), ".Hub");
+        assert_eq!(slice(source, used.span), "Hub");
     }
 
     #[test]
     fn a_word_after_a_foreign_type_is_still_a_value() {
         let source = "\
-.Promise ( a. ) *
+.foreign Promise a ;
 
-.await ( a. (Promise a) -- a ) [
+.def await ( a. ( Promise a ) -- a )
   drop
-] ::
+;
 
-.fork ( a. (Promise a) -- a ) [
+.def fork ( a. ( Promise a ) -- a )
   await
-] ::
+;
 ";
-        let declared = jump(source, at(source, ".await"));
+        let declared = jump(source, at(source, "await"));
         let used = jump(source, at_offset(source, source.rfind("await").unwrap()));
         assert_eq!(declared.span, used.span);
-        assert_eq!(slice(source, used.span), ".await");
-        let fork = jump(source, at(source, ".fork"));
-        assert_eq!(slice(source, fork.span), ".fork");
+        assert_eq!(slice(source, used.span), "await");
+        let fork = jump(source, at(source, "fork"));
+        assert_eq!(slice(source, fork.span), "fork");
     }
 
     #[test]
     fn jumps_to_a_synonym() {
-        let source = ".Person ( Person .name Str .age Num ) ;\n.Human ( Person ) -\n\n.older ( Human -- Human ) [ dup name>> ] ::\n";
-        let declared = jump(source, at(source, ".Human"));
+        let source = ".data Person .name Str .age Num ;\n.alias Human = Person ;\n\n.def older ( Human -- Human ) dup name>> ;\n";
+        let declared = jump(source, at(source, "Human ="));
         let used = jump(source, at(source, "Human --"));
         assert_eq!(declared.span, used.span);
-        assert_eq!(slice(source, used.span), ".Human");
+        assert_eq!(slice(source, used.span), "Human");
         let field = at(source, "name>>");
         assert!(definition(source, Path::new("M.ply"), field.0, field.1).is_none());
     }
 
     #[test]
     fn jumps_to_a_binder() {
-        let source = ".pass ( Int -- Int ) [ .n : n ] ::\n";
+        let source = ".def pass ( Int -- Int ) .n : n ;\n";
         let used = jump(source, at_offset(source, source.rfind('n').unwrap()));
         assert_eq!(used.span.start as usize, source.find(".n :").unwrap());
         assert_eq!(slice(source, used.span), ".n");
 
-        let source = ".pass ( Int Int -- Int ) [ [ .m : .n : m ] call ] ::\n";
+        let source = ".def pass ( Int Int -- Int ) [ .m : .n : m ] call ;\n";
         let used = jump(source, at_offset(source, source.rfind('m').unwrap()));
         assert_eq!(used.span.start as usize, source.find(".m :").unwrap());
         assert_eq!(slice(source, used.span), ".m");
 
-        let source = ".pass ( Int -- Int ) [ .n : n [ .n : n ] call ] ::\n";
+        let source = ".def pass ( Int -- Int ) .n : n [ .n : n ] call ;\n";
         let used = jump(source, at_offset(source, source.rfind('n').unwrap()));
         assert_eq!(used.span.start as usize, source.rfind(".n :").unwrap());
         assert_ne!(used.span.start as usize, source.find(".n :").unwrap());
 
-        let source = ".pass ( Int -- Int ) [ 0n -> .n : n, _ -> .n : n ] ::\n";
+        let source = ".def pass ( Int -- Int ) 0n -> .n : n, _ -> .n : n ;\n";
         let used = jump(source, at_offset(source, source.rfind('n').unwrap()));
         assert_eq!(used.span.start as usize, source.rfind(".n :").unwrap());
         assert_ne!(used.span.start as usize, source.find(".n :").unwrap());
@@ -575,10 +632,10 @@ mod tests {
 
     #[test]
     fn a_type_variable_stays_in_the_scheme() {
-        let source = ".a ( Int -- Int ) [ dup drop ] ::\n\n.pass ( a. a -- a ) [ drop ] ::\n";
-        let word = jump(source, at(source, ".a"));
-        assert_eq!(slice(source, word.span), ".a");
-        assert_eq!(word.span.start as usize, 0);
+        let source = ".def a ( Int -- Int ) dup drop ;\n\n.def pass ( a. a -- a ) drop ;\n";
+        let word = jump(source, at(source, "a ("));
+        assert_eq!(slice(source, word.span), "a");
+        assert_eq!(word.span.start as usize, 5);
         let scheme_at = source.find("( a. a -- a )").unwrap();
         let scheme = "( a. a -- a )";
         for (index, ch) in scheme.char_indices() {
@@ -591,29 +648,32 @@ mod tests {
 
     #[test]
     fn a_word_wins_over_a_method() {
-        let source = ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eq ( Int Int -- Bool ) [ drop drop true ] ::\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
-        let class = jump(source, at(source, ".Eq"));
-        assert_eq!(slice(source, class.span), ".Eq");
+        let source = ".class Eq a .eq ( a a -- Bool ) ;\n\n.def useEq ( Int Int -- Bool )\n  .def eq ( Int Int -- Bool ) drop drop true ;\n  eq\n;\n";
+        let class = jump(source, at(source, "Eq a"));
+        assert_eq!(slice(source, class.span), "Eq");
         let used = jump(source, at_offset(source, source.rfind("eq").unwrap()));
-        assert_eq!(used.span.start as usize, source.find("\n\n.eq").unwrap() + 2);
+        assert_eq!(
+            used.span.start as usize,
+            source.find(".def eq").unwrap() + ".def ".len()
+        );
         assert_ne!(used.span.start as usize, source.find(".eq ( a a").unwrap());
     }
 
     #[test]
     fn an_instance_binding_jumps_to_the_method() {
-        let source = ".Eq ( a. .eq ( a a -- Bool ) ) &\n\n.eqInt ( Int Int -- Bool ) [ drop drop true ] ::\n\n( Eq Int ) [ .eq eqInt ] #\n\n.use ( Int Int -- Bool ) [ eq ] ::\n";
+        let source = ".class Eq a .eq ( a a -- Bool ) ;\n\n.def eqInt ( Int Int -- Bool ) drop drop true ;\n\n.impl Eq Int .eq eqInt ;\n\n.def useEq ( Int Int -- Bool ) eq ;\n";
         let method = source.find(".eq (").unwrap();
         let used = jump(
             source,
-            at_offset(source, source.rfind("eq ]").unwrap()),
+            at_offset(source, source.rfind("eq ;").unwrap()),
         );
         let bound = jump(source, at(source, ".eq eqInt"));
         assert_eq!(used.span.start as usize, method);
         assert_eq!(bound.span.start as usize, method);
-        let word = source.find(".eqInt").unwrap();
+        let word = source.find("eqInt (").unwrap();
         let impl_use = jump(source, at_offset(source, source.rfind("eqInt").unwrap()));
         assert_eq!(impl_use.span.start as usize, word);
-        assert_eq!(slice(source, impl_use.span), ".eqInt");
+        assert_eq!(slice(source, impl_use.span), "eqInt");
     }
 
     #[test]
@@ -621,47 +681,51 @@ mod tests {
         let temp = Temp::new("goto");
         temp.write(
             "package.json",
-            "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+            "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
         );
         let provider = "\
-( Hub, add ) @
+..foreign Hub a ;
 
-.Hub ( a. ) *
-
-.add ( Int Int -- Int ) [
+..def add ( Int Int -- Int )
   drop
-] ::
+;
 
-.hidden ( Int -- Int ) [
+.def hidden ( Int -- Int )
   dup drop
-] ::
+;
 ";
         temp.write("src/Data/Num.ply", provider);
         let app = temp.0.join("src/App.ply");
-        let source = "\"Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [\n  dup add\n] ::\n";
+        let source = ".use \"Data/Num\" add ;\n\n.def twice ( Int -- Int )\n  dup add\n;\n";
         let line = source.lines().nth(3).unwrap();
         let found = definition(&source, &app, 3, line.find("add").unwrap() as u32).unwrap();
         assert_eq!(found.path, temp.0.join("src/Data/Num.ply"));
-        assert_eq!(slice(provider, found.span), ".add");
-        assert_ne!(found.span.start as usize, provider.find(".hidden").unwrap());
+        assert_eq!(slice(provider, found.span), "add");
+        assert_ne!(found.span.start as usize, provider.find("hidden").unwrap());
 
         let path_at = at_offset(source, source.find("Data/Num").unwrap());
         let anchor = definition(&source, &app, path_at.0, path_at.1).unwrap();
         assert_eq!(anchor.path, found.path);
-        assert_eq!(slice(provider, anchor.span), ".Hub");
+        assert_eq!(slice(provider, anchor.span), "Hub");
 
-        let hub = "\"Data/Num\" ( Hub ) ~\n\n.pass ( (Hub a) -- (Hub a) ) [ .hub : hub ] ::\n";
-        let hub_at = at_offset(hub, hub.find("(Hub").unwrap() + 1);
+        let hub = ".use \"Data/Num\" Hub ;\n\n.def pass ( ( Hub a ) -- ( Hub a ) ) .hub : hub ;\n";
+        let hub_at = at_offset(hub, hub.find("( Hub").unwrap() + 2);
         let hub_def = definition(&hub, &app, hub_at.0, hub_at.1).unwrap();
         assert_eq!(hub_def.path, found.path);
         assert_eq!(hub_def.span, anchor.span);
 
-        let wildcard = "\"Data/Num\" ~\n\n.use ( Int -- Int ) [\n  add\n] ::\n";
+        let qualified = ".use \"Data/Num\" .N ;\n\n.def twice ( Int -- Int )\n  dup N/add\n;\n";
+        let qline = qualified.lines().nth(3).unwrap();
+        let qfound = definition(&qualified, &app, 3, qline.find("add").unwrap() as u32).unwrap();
+        assert_eq!(qfound.path, found.path);
+        assert_eq!(slice(provider, qfound.span), "add");
+
+        let wildcard = ".use \"Data/Num\" * ;\n\n.def useAdd ( Int -- Int )\n  add\n;\n";
         let wild_found = definition(&wildcard, &app, 3, 2).unwrap();
         assert_eq!(wild_found.path, found.path);
-        assert_eq!(slice(provider, wild_found.span), ".add");
+        assert_eq!(slice(provider, wild_found.span), "add");
 
-        let empty = "\"Data/Num\" () ~\n\n.use ( Int -- Int ) [\n  add\n] ::\n";
+        let empty = ".use \"Data/Num\" ;\n\n.def useAdd ( Int -- Int )\n  add\n;\n";
         assert!(definition(&empty, &app, 3, 2).is_none());
     }
 
@@ -670,36 +734,34 @@ mod tests {
         let temp = Temp::new("facade");
         temp.write(
             "package.json",
-            "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 }\n}\n",
+            "{\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 }\n}\n",
         );
         let lib = "\
-( answer, eqNum ) @
-
 '' A number.
-.answer ( -- Num ) [
+..def answer ( -- Num )
   1
-] ::
+;
 
 '' Equal numbers.
-.eqNum ( Num Num -- Bool ) [
+..def eqNum ( Num Num -- Bool )
   drop drop true
-] ::
+;
 
-.Eq ( a. .eq ( a a -- Bool ) ) &
+.class Eq a .eq ( a a -- Bool ) ;
 
-( Eq Num ) [ .eq eqNum ] #
+.impl Eq Num .eq eqNum ;
 ";
         temp.write("src/Lib.ply", lib);
-        temp.write("src/Door.ply", "( answer, eqNum ) @\n\"Lib\" ( answer, eqNum ) ~\n");
+        temp.write("src/Door.ply", "..use \"Lib\" answer eqNum ;\n");
         let app = temp.0.join("src/App.ply");
-        let source = "\"Door\" ( eqNum ) ~\n\n.use ( Num Num -- Bool ) [\n  eqNum\n] ::\n";
+        let source = ".use \"Door\" eqNum ;\n\n.def useEq ( Num Num -- Bool )\n  eqNum\n;\n";
         let found = definition(&source, &app, 3, 2).unwrap();
         assert_eq!(found.path, temp.0.join("src/Lib.ply"));
-        assert_eq!(slice(lib, found.span), ".eqNum");
-        let answer = "\"Door\" ( answer ) ~\n\n.use ( -- Num ) [\n  answer\n] ::\n";
+        assert_eq!(slice(lib, found.span), "eqNum");
+        let answer = "..use \"Door\" answer ;\n\n.def useAnswer ( -- Num )\n  answer\n;\n";
         let found = definition(&answer, &app, 3, 2).unwrap();
         assert_eq!(found.path, temp.0.join("src/Lib.ply"));
-        assert_eq!(slice(lib, found.span), ".answer");
+        assert_eq!(slice(lib, found.span), "answer");
     }
 
     #[test]
@@ -708,23 +770,23 @@ mod tests {
         let root = temp.0.join("node_modules/@algosail/nums");
         temp.write(
             "node_modules/@algosail/nums/package.json",
-            "{\n  \"name\": \"@algosail/nums\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 2 },\n  \"exports\": { \"./Data/Num\": { \"ply\": \"./dist/Data/Num.d.ply\" } }\n}\n",
+            "{\n  \"name\": \"@algosail/nums\",\n  \"ply\": { \"source\": \"src\", \"out\": \"dist\", \"language\": 3 },\n  \"exports\": { \"./Data/Num\": { \"ply\": \"./dist/Data/Num.d.ply\" } }\n}\n",
         );
-        let source_text = "( add ) @\n\n.add ( Int Int -- Int ) [ drop ] ::\n";
+        let source_text = "..def add ( Int Int -- Int ) drop ;\n";
         temp.write("node_modules/@algosail/nums/src/Data/Num.ply", source_text);
         let interface =
-            "language 2\n\n( add ) @\n\n'' From the interface.\n\n.add ( Int Int -- Int ) ::\n";
+            ".language 3 ;\n\n'' From the interface.\n..def add ( Int Int -- Int ) ;\n";
         temp.write("node_modules/@algosail/nums/dist/Data/Num.d.ply", interface);
         let from = temp.0.join("App.ply");
-        let source = "\"@algosail/nums/Data/Num\" ( add ) ~\n\n.twice ( Int -- Int ) [\n  dup add\n] ::\n";
+        let source = ".use \"@algosail/nums/Data/Num\" add ;\n\n.def twice ( Int -- Int )\n  dup add\n;\n";
         let found = definition(&source, &from, 3, 6).unwrap();
         assert_eq!(found.path, root.join("src/Data/Num.ply"));
-        assert_eq!(slice(source_text, found.span), ".add");
+        assert_eq!(slice(source_text, found.span), "add");
 
         fs::remove_file(root.join("src/Data/Num.ply")).unwrap();
         let found = definition(&source, &from, 3, 6).unwrap();
         assert_eq!(found.path, root.join("dist/Data/Num.d.ply"));
-        assert_eq!(slice(interface, found.span), ".add");
+        assert_eq!(slice(interface, found.span), "add");
     }
 
     fn jump(source: &str, at: (u32, u32)) -> super::Definition {

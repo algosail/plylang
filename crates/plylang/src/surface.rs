@@ -83,12 +83,11 @@ pub fn defines(module: &Module, name: &str) -> bool {
     })
 }
 
-/// The generated JavaScript exports this word.
+/// The generated JavaScript exports this word (in a package module).
 pub(crate) fn js_exports_def(module: &Module, def: &Def) -> bool {
     match &module.exports {
         Exports::List(list) => list.has(&def.name) || local_instance_word(module, &def.name),
-        Exports::Closed if module.has_reexports() => local_instance_word(module, &def.name),
-        Exports::Closed => true,
+        Exports::Closed => local_instance_word(module, &def.name),
     }
 }
 
@@ -122,9 +121,11 @@ pub(crate) fn own_public_values(module: &Module) -> Vec<String> {
             let mut names = Vec::new();
             for item in &module.items {
                 if let Item::Data(data) = item {
-                    for ctor in &data.ctors {
-                        if list.has(&ctor.name) {
-                            names.push(ctor.name.clone());
+                    if !data.opaque {
+                        for ctor in &data.ctors {
+                            if list.has(&ctor.name) {
+                                names.push(ctor.name.clone());
+                            }
                         }
                     }
                 }
@@ -374,6 +375,7 @@ fn own_found(module: &Module, name: &str) -> Option<Found> {
                             name: vname,
                             name_span,
                             ty: Some(ty),
+                            mutable,
                             doc,
                         } if vname == name && listed(vname) => {
                             return Some(Found::Var(Var {
@@ -381,6 +383,7 @@ fn own_found(module: &Module, name: &str) -> Option<Found> {
                                 name: vname.clone(),
                                 name_span: *name_span,
                                 ty: ty.clone(),
+                                mutable: *mutable,
                                 span: term.span,
                             }));
                         }
@@ -396,7 +399,7 @@ fn own_found(module: &Module, name: &str) -> Option<Found> {
     }
     for item in &module.items {
         if let Item::Data(data) = item {
-            if data.ctors.iter().any(|ctor| ctor.name == name) && listed(name) {
+            if !data.opaque && data.ctors.iter().any(|ctor| ctor.name == name) && listed(name) {
                 return Some(Found::Data(data.clone()));
             }
         }

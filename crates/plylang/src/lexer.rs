@@ -136,15 +136,9 @@ impl<'a> Lexer<'a> {
             ']' => TokenKind::RBrack,
             '{' => TokenKind::LBrace,
             '}' => TokenKind::RBrace,
-            ':' if self.peek() == Some(':') => {
-                self.bump();
-                TokenKind::ColonColon
-            }
             ':' => TokenKind::Colon,
-            '*' if self.peek() == Some('*') => {
-                self.bump();
-                TokenKind::StarStar
-            }
+            '/' => TokenKind::Slash,
+            ';' => TokenKind::Semi,
             '*' => TokenKind::Star,
             ',' => TokenKind::Comma,
             '|' => TokenKind::Pipe,
@@ -169,16 +163,6 @@ impl<'a> Lexer<'a> {
                 return Ok(self.make(TokenKind::FieldSet(name), start, self.index));
             }
             '>' => TokenKind::RAngle,
-            '@' => TokenKind::Export,
-            '~' => TokenKind::Import,
-            ';' => TokenKind::Data,
-            '&' => TokenKind::Class,
-            '#' => TokenKind::Instance,
-            '?' if self.peek() == Some('?') => {
-                self.bump();
-                TokenKind::ExampleProbe
-            }
-            '?' => TokenKind::Probe,
             '\'' => return self.doc_line(start),
             '.' => return self.dot(start),
             '"' => return self.string(start),
@@ -298,9 +282,9 @@ impl<'a> Lexer<'a> {
                 .chars()
                 .next()
                 .is_some_and(|ch| ch.is_ascii_uppercase());
-            if upper && self.peek() == Some(':') && self.peek_at(1).is_some_and(is_ident_start) {
+            if upper && self.peek() == Some('/') && self.peek_at(1).is_some_and(is_ident_start) {
                 self.bump();
-                name.push(':');
+                name.push('/');
                 let rest_at = self.index;
                 while self.peek().is_some_and(is_ident_continue) {
                     self.bump();
@@ -324,7 +308,7 @@ impl<'a> Lexer<'a> {
         if self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             return self.number(start);
         }
-        Ok(self.make(TokenKind::Type, start, self.index))
+        Err(self.error(start, Error::StrayDash))
     }
 
     fn number(&mut self, start: usize) -> Result<Token, Diagnostic> {
@@ -523,23 +507,16 @@ mod tests {
             ]
         );
         assert_eq!(
-            spell(".inc .Maybe .Mod:counter :: : * ** ; == - & # ~ @ ?"),
+            spell(".inc .Maybe .Mod/counter : * ; == /"),
             vec![
                 "Sym(\"inc\")".to_string(),
                 "Sym(\"Maybe\")".to_string(),
-                "Sym(\"Mod:counter\")".to_string(),
-                "ColonColon".to_string(),
+                "Sym(\"Mod/counter\")".to_string(),
                 "Colon".to_string(),
                 "Star".to_string(),
-                "StarStar".to_string(),
-                "Data".to_string(),
+                "Semi".to_string(),
                 "EqEq".to_string(),
-                "Type".to_string(),
-                "Class".to_string(),
-                "Instance".to_string(),
-                "Import".to_string(),
-                "Export".to_string(),
-                "Probe".to_string(),
+                "Slash".to_string(),
             ]
         );
     }
@@ -676,15 +653,7 @@ mod tests {
                 "Ident(\"y\")".to_string(),
             ]
         );
-        assert_eq!(
-            spell(".Human ( Person ) -"),
-            vec![
-                "Sym(\"Human\")".to_string(),
-                "LParen".to_string(),
-                "Ident(\"Person\")".to_string(),
-                "RParen".to_string(),
-                "Type".to_string(),
-            ]
-        );
+        let error = tokenize("-").unwrap_err();
+        assert_eq!(error.message, "stray '-'");
     }
 }

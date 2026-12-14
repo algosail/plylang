@@ -27,14 +27,16 @@ impl Checker {
                 }
                 Item::Data(data) => {
                     let mut hidden = None;
-                    for ctor in &data.ctors {
-                        if !list.has(&ctor.name) {
-                            continue;
-                        }
-                        for field in &ctor.fields {
-                            if let Some(name) = hidden_type(module, &field.ty) {
-                                hidden = Some(name);
-                                break;
+                    if !data.opaque {
+                        for ctor in &data.ctors {
+                            if !list.has(&ctor.name) {
+                                continue;
+                            }
+                            for field in &ctor.fields {
+                                if let Some(name) = hidden_type(module, &field.ty) {
+                                    hidden = Some(name);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -479,7 +481,6 @@ impl Checker {
                     self.reexported_names.insert(exported, span);
                 }
             }
-            return Ok(noted);
         }
         for (remote, local) in import.bindings(&surface) {
             if let Err(error) = self.export_surface_name(
@@ -841,10 +842,10 @@ impl Checker {
             registered?;
             found = true;
         }
-        if let Some((var_ty, var_span)) = find_var_type(provider, remote) {
+        if let Some((var_ty, var_span, mutable)) = find_var_type(provider, remote) {
             let saved = self.relax_visibility;
             self.relax_visibility = true;
-            let registered = self.register_var_ast(local, var_span, &var_ty);
+            let registered = self.register_var_ast(local, var_span, &var_ty, mutable);
             self.relax_visibility = saved;
             registered?;
             found = true;
@@ -993,10 +994,11 @@ impl Checker {
         name: &str,
         span: Span,
         ty_ast: &Type,
+        mutable: bool,
     ) -> Result<(), Diagnostic> {
         let mut scope = Scope::new();
         let ty = self.elab_type(ty_ast, &mut scope, span)?;
-        self.register_module_var(name, span, ty)
+        self.register_module_var(name, span, ty, mutable)
     }
 
     pub(super) fn register_module_var(
@@ -1004,6 +1006,7 @@ impl Checker {
         name: &str,
         span: Span,
         ty: TyId,
+        mutable: bool,
     ) -> Result<(), Diagnostic> {
         if self.builtin_words.contains(name) {
             return Err(self.error(span, Error::CannotRedefineBuiltin(name.to_string())));
@@ -1014,6 +1017,9 @@ impl Checker {
         let scheme = self.binding_scheme(ty);
         self.words.insert(name.to_string(), scheme);
         self.module_vars.insert(name.to_string(), ty);
+        if !mutable {
+            self.immutable_vars.insert(name.to_string());
+        }
         Ok(())
     }
 
@@ -1023,13 +1029,21 @@ impl Checker {
         name: &str,
         stack: StackId,
     ) -> Result<StackId, Diagnostic> {
-        let var_ty = self
+        let var_ty = if let Some(ty) = self
             .local_vars
             .iter()
             .rev()
             .find_map(|frame| frame.get(name).copied())
-            .or_else(|| self.module_vars.get(name).copied())
-            .ok_or_else(|| self.error(span, Error::UndefinedPlace(name.to_string())))?;
+        {
+            ty
+        } else if let Some(&ty) = self.module_vars.get(name) {
+            if self.immutable_vars.contains(name) {
+                return Err(self.error(span, Error::ImmutableVar(name.to_string())));
+            }
+            ty
+        } else {
+            return Err(self.error(span, Error::UndefinedPlace(name.to_string())));
+        };
         let (rest, got) = self.pop_slot(stack, span)?;
         self.unify_ty(got, var_ty)
             .map_err(|message| self.error(span, message))?;
@@ -1431,7 +1445,9 @@ pub(super) fn find_data<'a>(module: &'a Module, name: &str) -> Option<&'a crate:
 
 pub(super) fn data_of_ctor<'a>(module: &'a Module, name: &str) -> Option<&'a crate::ast::Data> {
     module.items.iter().find_map(|item| match item {
-        Item::Data(data) if data.ctors.iter().any(|ctor| ctor.name == name) => Some(data),
+        Item::Data(data) if !data.opaque && data.ctors.iter().any(|ctor| ctor.name == name) => {
+            Some(data)
+        }
         _ => None,
     })
 }
@@ -1440,12 +1456,29 @@ pub(super) fn find_def<'a>(module: &'a Module, name: &str) -> Option<&'a crate::
     module.top_defs().into_iter().find(|def| def.name == name)
 }
 
-pub(super) fn find_var_type(module: &Module, name: &str) -> Option<(Type, Span)> {
-    for (vname, span, ty, _) in module.top_var_decls() {
-        if vname == name {
-            if let Some(ty) = ty {
-                return Some((ty.clone(), span));
+pub(super) fn find_var_type(module: &Module, name: &str) -> Option<(Type, Span, bool)> {
+    for item in &module.items {
+        match item {
+            Item::Var(var) if var.name == name => {
+                return Some((var.ty.clone(), var.name_span, var.mutable));
             }
+            Item::Exec(terms) => {
+                for term in terms {
+                    if let TermNode::VarDecl {
+                        name: vname,
+                        name_span,
+                        ty: Some(ty),
+                        mutable,
+                        ..
+                    } = &term.node
+                    {
+                        if vname == name {
+                            return Some((ty.clone(), *name_span, *mutable));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     None
