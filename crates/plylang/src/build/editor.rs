@@ -16,8 +16,9 @@ use crate::paths::ParseMode;
 use crate::span::{line_col, Span};
 
 use super::package::{
-    canonical, classify, export_key, export_map, find_installed, find_ply_root, interface_file,
-    module_key_of, module_path_of, path_under, read_package, target_file, Package, Spec,
+    canonical, classify, exact_local_file, export_key, export_map, find_installed, find_ply_root,
+    interface_file, module_key_of, module_path_of, path_under, read_package, target_file, Package,
+    Spec,
 };
 use super::session::{
     export_name_set, file_label, import_carries_value, import_cycle, runtime_words, Color,
@@ -424,7 +425,9 @@ impl<'a> OpenDoc<'a> {
             if let Some(id) = self.by_module.get(module_path).copied() {
                 return Ok(id);
             }
-            let file = self.package.source.join(module_path).with_extension("ply");
+            let Some(file) = exact_local_file(&self.package.source, module_path) else {
+                return Err(missing(span, import_path));
+            };
             return self.load(
                 file,
                 package_root,

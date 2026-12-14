@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -139,14 +140,13 @@ fn locate_import(from_file: &Path, import_path: &str) -> Option<Located> {
         Spec::Local(module_path) => {
             let root = find_ply_root(from_file)?;
             let package = read_package(&root).ok()?;
-            let source_file = package.source.join(&module_path).with_extension("ply");
-            if source_file.is_file() {
+            if let Some(source_file) = exact_local_file(&package.source, &module_path) {
                 return Some(Located::Local(source_file));
             }
             if let Some(file) = interface_file(&package.root, &module_path) {
                 return Some(Located::Local(file));
             }
-            Some(Located::Local(source_file))
+            None
         }
         Spec::Package { name, subpath } => {
             let root = find_installed(from_file, &name)?;
@@ -573,6 +573,39 @@ pub(super) fn module_key_of(package_root: &Path, module_path: Option<&str>) -> S
     }
 }
 
+/// Locate `base/rel` only when every path segment matches the exact on-disk
+/// casing, so case-insensitive filesystems agree with `plylang build`.
+pub(super) fn exact_file_under(base: &Path, rel: &str) -> Option<PathBuf> {
+    let file = base.join(rel);
+    if !file.is_file() {
+        return None;
+    }
+    let mut cur = base.to_path_buf();
+    for segment in rel.split('/') {
+        if segment.is_empty() {
+            return None;
+        }
+        let found = fs::read_dir(&cur)
+            .ok()?
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name() == OsStr::new(segment));
+        if !found {
+            return None;
+        }
+        cur.push(segment);
+    }
+    Some(cur)
+}
+
+/// `{source}/{module}.ply` only when every directory and file segment matches
+/// the exact casing on disk.
+pub(super) fn exact_local_file(source: &Path, module_path: &str) -> Option<PathBuf> {
+    if module_path.is_empty() {
+        return None;
+    }
+    exact_file_under(source, &format!("{module_path}.ply"))
+}
+
 /// `{ply.out}/{module}.d.ply` when that file exists. A package specifier still
 /// resolves only through `exports`. This is the sibling of a local import.
 pub(super) fn interface_file(package_root: &Path, module_path: &str) -> Option<PathBuf> {
@@ -586,8 +619,7 @@ pub(super) fn interface_file(package_root: &Path, module_path: &str) -> Option<P
     if out.is_empty() {
         return None;
     }
-    let file = package_root.join(out).join(format!("{module_path}.d.ply"));
-    file.is_file().then_some(file)
+    exact_file_under(&package_root.join(out), &format!("{module_path}.d.ply"))
 }
 
 pub fn load_surface(from: &Path, import_path: &str) -> Option<(PathBuf, Module)> {

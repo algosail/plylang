@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
     build, build_exports, build_with, check_buffer, check_package, compile, compile_with,
-    relative_specifier, BuildFlags, CompileFlags,
+    load_provider, provider_file, relative_specifier, BuildFlags, CompileFlags,
 };
 
 struct Temp(PathBuf);
@@ -4024,6 +4024,47 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
         js.contains("export function ply_inst_Eq_Bool_eq("),
         "expected deterministic name, got:\n{js}"
     );
+}
+
+#[test]
+fn editor_local_imports_require_exact_case() {
+    let temp = Temp::new("editor-exact-case");
+    temp.write("package.json", &package_json(""));
+    temp.write(
+        "src/Ui/Header.ply",
+        "( title ) @\n.title ( -- Str ) [ \"ok\" ] ::\n",
+    );
+    let layout_path = temp.0.join("src/Ui/Layout.ply");
+
+    // Exact casing succeeds in check_buffer, provider_file, and load_provider.
+    let exact = "( view ) @\n\"Ui/Header\" ( title ) ~\n.view ( -- Str ) [ title ] ::\n";
+    temp.write("src/Ui/Layout.ply", exact);
+    check_buffer(&layout_path, exact).unwrap_or_else(|e| panic!("{}", e.message));
+    assert!(provider_file(&layout_path, "Ui/Header").is_some());
+    assert!(load_provider(&layout_path, "Ui/Header").is_some());
+
+    // Directory casing mismatch fails with PL0092 and resolves to None.
+    let bad_dir = "( view ) @\n\"UI/Header\" ( title ) ~\n.view ( -- Str ) [ title ] ::\n";
+    let err = check_buffer(&layout_path, bad_dir).unwrap_err();
+    assert_eq!(err.code, "PL0092", "{}", err.message);
+    assert!(provider_file(&layout_path, "UI/Header").is_none());
+    assert!(load_provider(&layout_path, "UI/Header").is_none());
+
+    // File name casing mismatch fails with PL0092 and resolves to None.
+    let bad_file = "( view ) @\n\"Ui/header\" ( title ) ~\n.view ( -- Str ) [ title ] ::\n";
+    let err = check_buffer(&layout_path, bad_file).unwrap_err();
+    assert_eq!(err.code, "PL0092", "{}", err.message);
+    assert!(provider_file(&layout_path, "Ui/header").is_none());
+    assert!(load_provider(&layout_path, "Ui/header").is_none());
+
+    // Interface-only fallback (.d.ply) also requires exact casing.
+    temp.write(
+        "dist/Ui/OnlyIface.d.ply",
+        "language 2\n( label ) @\n.label ( -- Str ) ::\n",
+    );
+    assert!(provider_file(&layout_path, "Ui/OnlyIface").is_some());
+    assert!(provider_file(&layout_path, "UI/OnlyIface").is_none());
+    assert!(provider_file(&layout_path, "Ui/onlyiface").is_none());
 }
 
 fn node(dir: &std::path::Path, script: &str) {
