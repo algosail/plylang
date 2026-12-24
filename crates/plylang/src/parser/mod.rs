@@ -725,18 +725,13 @@ impl Parser {
         if !seen_defs.insert(name.clone()) {
             return Err(self.error_at(name_span, Error::DuplicateDefinition(name)));
         }
-        let ty = if self.eat(&TokenKind::LParen) {
-            let ty = self.parse_paren_type_body()?;
-            self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
-            Some(ty)
-        } else {
-            None
-        };
+        self.expect(&TokenKind::LParen, Error::ExpectedLParen)?;
+        let ty = self.parse_paren_type_body()?;
+        self.expect(&TokenKind::RParen, Error::ExpectedRParen)?;
         if is_pub {
             push_export(exported_names, name_span, &name);
         }
         if self.mode == ParseMode::Interface {
-            let ty = ty.ok_or_else(|| self.error(Error::ExpectedLParen))?;
             self.expect(&TokenKind::Semi, Error::ExpectedSemi)?;
             return Ok(Item::Var(Var {
                 span: start.merge(self.last_span),
@@ -753,7 +748,7 @@ impl Parser {
             TermNode::VarDecl {
                 name,
                 name_span,
-                ty,
+                ty: Some(ty),
                 mutable,
                 doc,
             },

@@ -1,3 +1,4 @@
+mod cache;
 mod complete;
 mod definition;
 mod format;
@@ -8,7 +9,7 @@ mod unused;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
@@ -16,11 +17,13 @@ use lsp_types::{
     CompletionOptions, HoverProviderCapability, OneOf, ServerCapabilities,
     TextDocumentSyncCapability, TextDocumentSyncKind,
 };
+use plylang::span::Span;
 use plylang::{
     buffer_notes_editor_with, utf16_position, OpenFault, OpenText, Related, StackAt,
 };
 
-use complete::{complete, Completion, CompletionKind};
+use cache::{OpenBuffer, OpenBuffers, WorkspaceCache};
+use complete::{complete_with, Completion, CompletionKind};
 use definition::definition;
 use format::{format_document, FormatOptions};
 use hover::hover_with_sites;
@@ -66,8 +69,42 @@ fn serve(connection: Connection) -> Result<(), String> {
     connection
         .initialize(capabilities)
         .map_err(|error| error.to_string())?;
-    let mut docs = HashMap::new();
-    for message in &connection.receiver {
+    let mut docs: HashMap<String, Opened> = HashMap::new();
+    let mut cache = WorkspaceCache::new();
+    let mut pending: VecDeque<Message> = VecDeque::new();
+    let mut dirty: VecDeque<String> = VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            if let Some(uri) = dirty.pop_front() {
+                drain_into(&connection, &mut pending);
+                if !pending.is_empty() {
+                    dirty.push_front(uri);
+                    continue;
+                }
+                if docs.contains_key(&uri) {
+                    refresh_and_propagate(&connection, &mut docs, &uri)?;
+                }
+                continue;
+            }
+            let Ok(msg) = connection.receiver.recv() else {
+                break;
+            };
+            let is_shutdown = matches!(&msg, Message::Request(r) if r.method == "shutdown");
+            pending.push_back(msg);
+            if !is_shutdown {
+                drain_into(&connection, &mut pending);
+            }
+        } else {
+            let has_shutdown = pending
+                .iter()
+                .any(|m| matches!(m, Message::Request(r) if r.method == "shutdown"));
+            if !has_shutdown {
+                drain_into(&connection, &mut pending);
+            }
+        }
+        let Some(message) = pending.pop_front() else {
+            continue;
+        };
         match message {
             Message::Request(request) => {
                 if connection
@@ -76,7 +113,23 @@ fn serve(connection: Connection) -> Result<(), String> {
                 {
                     return Ok(());
                 }
+                if request.method == "textDocument/completion" {
+                    let response = completion_response(&docs, &mut cache, &request);
+                    connection
+                        .sender
+                        .send(response.into())
+                        .map_err(|error| error.to_string())?;
+                    continue;
+                }
                 if request.method == "textDocument/hover" {
+                    if let Some(uri) = request_document_uri(&request) {
+                        if let Some(pos) = dirty.iter().position(|u| u == &uri) {
+                            dirty.remove(pos);
+                            if docs.contains_key(&uri) {
+                                refresh_and_propagate(&connection, &mut docs, &uri)?;
+                            }
+                        }
+                    }
                     let response = hover_response(&docs, &request);
                     connection
                         .sender
@@ -86,14 +139,6 @@ fn serve(connection: Connection) -> Result<(), String> {
                 }
                 if request.method == "textDocument/definition" {
                     let response = definition_response(&docs, &request);
-                    connection
-                        .sender
-                        .send(response.into())
-                        .map_err(|error| error.to_string())?;
-                    continue;
-                }
-                if request.method == "textDocument/completion" {
-                    let response = completion_response(&docs, &request);
                     connection
                         .sender
                         .send(response.into())
@@ -136,7 +181,11 @@ fn serve(connection: Connection) -> Result<(), String> {
             }
             Message::Notification(notification) => {
                 if let Some(uri) = closed_uri(&notification) {
-                    let path = canonical_path(&uri);
+                    dirty.retain(|u| u != &uri);
+                    let path = docs
+                        .get(&uri)
+                        .map(|opened| opened.canonical.clone())
+                        .unwrap_or_else(|| canonical_path(&uri));
                     docs.remove(&uri);
                     let stale = importers_of(&docs, &path, &uri);
                     for other in stale {
@@ -145,28 +194,62 @@ fn serve(connection: Connection) -> Result<(), String> {
                     continue;
                 }
                 if let Some((uri, text, version)) = document_text(&notification) {
-                    let before = docs.get(&uri).and_then(|opened| opened.surface.clone());
                     match docs.get_mut(&uri) {
                         Some(opened) => {
                             opened.text = text;
                             opened.version = version;
                         }
                         None => {
-                            docs.insert(uri.clone(), Opened::new(text, version));
+                            let canonical = canonical_path(&uri);
+                            docs.insert(uri.clone(), Opened::new(canonical, text, version));
                         }
                     }
-                    refresh(&connection, &mut docs, &uri)?;
-                    let after = docs.get(&uri).and_then(|opened| opened.surface.clone());
-                    if before != after {
-                        let path = canonical_path(&uri);
-                        let stale = importers_of(&docs, &path, &uri);
-                        for other in stale {
-                            refresh(&connection, &mut docs, &other)?;
-                        }
+                    if !dirty.iter().any(|u| u == &uri) {
+                        dirty.push_back(uri);
                     }
                 }
             }
             Message::Response(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn drain_into(connection: &Connection, pending: &mut VecDeque<Message>) {
+    while let Ok(msg) = connection.receiver.try_recv() {
+        let is_shutdown = matches!(&msg, Message::Request(r) if r.method == "shutdown");
+        pending.push_back(msg);
+        if is_shutdown {
+            break;
+        }
+    }
+}
+
+fn request_document_uri(request: &Request) -> Option<String> {
+    request
+        .params
+        .get("textDocument")
+        .and_then(|td| td.get("uri"))
+        .and_then(|u| u.as_str())
+        .map(str::to_string)
+}
+
+fn refresh_and_propagate(
+    connection: &Connection,
+    docs: &mut HashMap<String, Opened>,
+    uri: &str,
+) -> Result<(), String> {
+    let before = docs.get(uri).and_then(|opened| opened.surface.clone());
+    refresh(connection, docs, uri)?;
+    let after = docs.get(uri).and_then(|opened| opened.surface.clone());
+    if before != after {
+        let path = docs
+            .get(uri)
+            .map(|opened| opened.canonical.clone())
+            .unwrap_or_else(|| canonical_path(uri));
+        let stale = importers_of(docs, &path, uri);
+        for other in stale {
+            refresh(connection, docs, &other)?;
         }
     }
     Ok(())
@@ -287,7 +370,26 @@ fn definition_response(docs: &HashMap<String, Opened>, request: &Request) -> Res
     )
 }
 
-fn completion_response(docs: &HashMap<String, Opened>, request: &Request) -> Response {
+fn open_buffers(docs: &HashMap<String, Opened>) -> OpenBuffers<'_> {
+    docs.values()
+        .map(|opened| {
+            (
+                opened.canonical.clone(),
+                OpenBuffer {
+                    text: opened.text.as_str(),
+                    checked: opened.checked.as_deref(),
+                    version: opened.version,
+                },
+            )
+        })
+        .collect()
+}
+
+fn completion_response(
+    docs: &HashMap<String, Opened>,
+    cache: &mut WorkspaceCache,
+    request: &Request,
+) -> Response {
     let params: HoverRequest = match serde_json::from_value(request.params.clone()) {
         Ok(params) => params,
         Err(_) => {
@@ -305,19 +407,37 @@ fn completion_response(docs: &HashMap<String, Opened>, request: &Request) -> Res
     };
     let text = &opened.text;
     let path = uri_path(&params.text_document.uri);
-    let items = complete(
+    let open = open_buffers(docs);
+    let reply = complete_with(
         text,
         std::path::Path::new(&path),
         params.position.line,
         params.position.character,
+        Some(&opened.sites),
+        cache,
+        &open,
     );
-    let items = items
+    let mut range_cache: Option<(Span, (u32, u32, u32, u32))> = None;
+    let items = reply
+        .items
         .into_iter()
-        .map(|item| completion_item(text, &item))
+        .map(|item| {
+            let range = match range_cache {
+                Some((span, coords)) if span == item.replace => coords,
+                _ => {
+                    let (sl, sc) = utf16_position(text, item.replace.start);
+                    let (el, ec) = utf16_position(text, item.replace.end);
+                    let coords = (sl, sc, el, ec);
+                    range_cache = Some((item.replace, coords));
+                    coords
+                }
+            };
+            completion_item(range, &item)
+        })
         .collect::<Vec<_>>();
     Response::new_ok(
         request.id.clone(),
-        serde_json::json!({ "isIncomplete": false, "items": items }),
+        serde_json::json!({ "isIncomplete": reply.is_incomplete, "items": items }),
     )
 }
 
@@ -416,9 +536,8 @@ fn references_response(docs: &HashMap<String, Opened>, request: &Request) -> Res
     Response::new_ok(request.id.clone(), serde_json::Value::Array(locations))
 }
 
-fn completion_item(text: &str, item: &Completion) -> serde_json::Value {
-    let (start_line, start_character) = utf16_position(text, item.replace.start);
-    let (end_line, end_character) = utf16_position(text, item.replace.end);
+fn completion_item(range: (u32, u32, u32, u32), item: &Completion) -> serde_json::Value {
+    let (start_line, start_character, end_line, end_character) = range;
     let filter_text = if item.insert.starts_with('.') {
         &item.insert
     } else {
@@ -668,6 +787,7 @@ fn uri_path(uri: &str) -> String {
 }
 
 struct Opened {
+    canonical: PathBuf,
     text: String,
     version: Option<i32>,
     sites: Vec<StackAt>,
@@ -682,8 +802,9 @@ struct Opened {
 }
 
 impl Opened {
-    fn new(text: String, version: Option<i32>) -> Self {
+    fn new(canonical: PathBuf, text: String, version: Option<i32>) -> Self {
         Self {
+            canonical,
             text,
             version,
             sites: Vec::new(),

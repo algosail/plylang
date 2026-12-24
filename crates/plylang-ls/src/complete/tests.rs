@@ -267,13 +267,13 @@ fn completes_words_in_the_body_without_brackets() {
     assert!(found.iter().any(|label| label == "dup"), "{found:?}");
     assert!(found.iter().any(|label| label == "double"), "{found:?}");
 
-    let in_val = "..val base ( Num ) 1 ;\n..val next b";
-    let found = labels(in_val, "next b");
+    let in_val = "..val base ( Num ) 1 ;\n..val next ( Num ) b";
+    let found = labels(in_val, "( Num ) b");
     assert!(found.iter().any(|label| label == "base"), "{found:?}");
     assert!(found.iter().any(|label| label == "dup"), "{found:?}");
 
-    let in_var = "..val base ( Num ) 1 ;\n..var count b";
-    let found = labels(in_var, "count b");
+    let in_var = "..val base ( Num ) 1 ;\n..var count ( Num ) b";
+    let found = labels(in_var, "( Num ) b");
     assert!(found.iter().any(|label| label == "base"), "{found:?}");
     assert!(found.iter().any(|label| label == "dup"), "{found:?}");
 
@@ -1354,4 +1354,70 @@ fn suppresses_spurious_popups_and_completes_records_and_left_to_right_contexts()
         inst_types.iter().all(|l| l != "eqNum"),
         "{inst_types:?}"
     );
+}
+
+#[test]
+fn narrows_import_paths_after_slash_without_resetting_filter() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("plylang-import-slash-{nanos}"));
+    let _cleanup = Cleanup(root.clone());
+    fs::create_dir_all(root.join("src/Pages/Catalog")).unwrap();
+    fs::create_dir_all(root.join("src/Pages/Card")).unwrap();
+    fs::create_dir_all(root.join("src/Ui")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{ "ply": { "source": "src", "out": "dist", "language": 3 } }"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/Pages/Catalog/View.ply"), "").unwrap();
+    fs::write(root.join("src/Pages/Catalog/Page.ply"), "").unwrap();
+    fs::write(root.join("src/Pages/Card/View.ply"), "").unwrap();
+    fs::write(root.join("src/Ui/Theme.ply"), "").unwrap();
+    let from = root.join("src/App.ply");
+    fs::write(&from, "").unwrap();
+
+    // Auto-closed `.use "Pages/|"` narrows to `Pages/*`, strips `Pages/`, and anchors after `/`.
+    let closed_src = ".use \"Pages/\" ;\n";
+    let closed = complete(closed_src, &from, 0, 12);
+    let closed_labels: Vec<&str> = closed.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(closed_labels, vec!["Card/View", "Catalog/Page", "Catalog/View"]);
+    for item in &closed {
+        assert_eq!(item.insert, item.label);
+        assert_eq!(item.replace.start, 12);
+        assert_eq!(item.replace.end, 12);
+    }
+
+    // Unclosed `.use "Pages/Ca|` replaces only the tail after `/`.
+    let unclosed_src = ".use \"Pages/Ca";
+    let unclosed = complete(unclosed_src, &from, 0, 14);
+    let view = unclosed
+        .iter()
+        .find(|i| i.label == "Catalog/View")
+        .expect("Catalog/View");
+    assert_eq!(view.insert, "Catalog/View");
+    assert_eq!(view.replace.start, 12);
+    assert_eq!(view.replace.end, 14);
+    assert!(unclosed.iter().all(|i| i.label != "Ui/Theme"));
+
+    // Second slash `.use "Pages/Catalog/|"` narrows to only `Pages/Catalog/*`.
+    let nested_src = ".use \"Pages/Catalog/\" ;\n";
+    let nested = complete(nested_src, &from, 0, 20);
+    let nested_labels: Vec<&str> = nested.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(nested_labels, vec!["Page", "View"]);
+    assert_eq!(nested[0].replace.start, 20);
+    assert_eq!(nested[0].replace.end, 20);
+
+    // Case-insensitive prefix `.use "pages/|"` still matches and fixes casing on accept.
+    let lower_src = ".use \"pages/\" ;\n";
+    let lower = complete(lower_src, &from, 0, 12);
+    let lower_view = lower
+        .iter()
+        .find(|i| i.label == "Catalog/View")
+        .expect("case-insensitive Catalog/View");
+    assert_eq!(lower_view.insert, "Pages/Catalog/View");
+    assert_eq!(lower_view.replace.start, 6);
+    assert_eq!(lower_view.replace.end, 12);
 }

@@ -5,9 +5,13 @@ use plylang::ast::{Item, Module, Scheme, Stack, StackEffect, StackTail, Type};
 use plylang::lexer::tokenize;
 use plylang::span::Span;
 use plylang::token::TokenKind;
-use plylang::{load_provider, mode_from_path, parse, stack_sites, StackAt};
+use plylang::{mode_from_path, parse, stack_sites, StackAt};
 
-use super::items::{entry, push};
+use crate::cache::{
+    extract_module_fields, OpenBuffers, ProductDecl, SynonymDecl, WorkspaceCache,
+};
+
+use super::items::{entry, CompletionList};
 use super::walk::{in_string, tokens_before, walk, Place};
 use super::{Completion, CompletionKind};
 
@@ -19,7 +23,14 @@ struct FieldEdit {
     replace: Span,
 }
 
-pub(super) fn complete_fields(source: &str, path: &Path, offset: usize) -> Option<Vec<Completion>> {
+pub(super) fn complete_fields(
+    source: &str,
+    path: &Path,
+    offset: usize,
+    sites: Option<&[StackAt]>,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> Option<Vec<Completion>> {
     let edit = field_edit(source, offset)?;
     if in_string(source, edit.mark) {
         return Some(Vec::new());
@@ -27,22 +38,19 @@ pub(super) fn complete_fields(source: &str, path: &Path, offset: usize) -> Optio
     if !in_body(source, edit.mark) {
         return None;
     }
-    let mut items = Vec::new();
-    for (name, detail) in fields_at(path, source, &edit) {
-        push(
-            &mut items,
-            entry(
-                &name,
-                &name,
-                CompletionKind::Field,
-                &detail,
-                "",
-                "1",
-                edit.replace,
-            ),
-        );
+    let mut list = CompletionList::new();
+    for (name, detail) in fields_at(path, source, &edit, sites, cache, open) {
+        list.push(entry(
+            &name,
+            &name,
+            CompletionKind::Field,
+            &detail,
+            "",
+            "1",
+            edit.replace,
+        ));
     }
-    Some(items)
+    Some(list.into_vec())
 }
 
 /// `>>` plus the field name around the cursor. The `>>` itself stays put.
@@ -94,14 +102,19 @@ fn in_body(source: &str, hash: usize) -> bool {
 }
 
 /// Unassigned `.field` names for `{ ... .| } Ctor` or `{ ... .| } >>`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_fields(
     path: &Path,
     source: &str,
     brace_open: usize,
     ctor: Option<&str>,
     seen: &[String],
+    sites: Option<&[StackAt]>,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
 ) -> Vec<(String, String)> {
-    let env = field_env(path, source, brace_open);
+    let module = module_around(path, source, brace_open);
+    let env = field_env_from(path, module.as_ref(), cache, open);
     let filter = |items: Vec<(String, String)>| -> Vec<(String, String)> {
         items
             .into_iter()
@@ -117,6 +130,18 @@ pub(super) fn record_fields(
                     .map(|(name, ty)| (name.clone(), plylang::ast::type_string(ty)))
                     .collect();
                 return filter(items);
+            }
+        }
+    }
+    if let Some(sites) = sites {
+        if let Some((stack, ctor_hint)) = stack_at_offset(sites, module.as_ref(), brace_open as u32)
+        {
+            if let Some(top) = top_slot(stack) {
+                if let Some(fields) = fields_for(top, ctor_hint, &env) {
+                    if !fields.is_empty() {
+                        return filter(fields);
+                    }
+                }
             }
         }
     }
@@ -147,7 +172,7 @@ pub(super) fn record_fields(
     }
     // Fallback to product types mentioned in the enclosing word's signature (handles
     // left-to-right `{ ... .|` before `} Ctor` has been typed!).
-    filter(signature_fields(path, source, brace_open, &env))
+    filter(signature_fields_from(module.as_ref(), brace_open, &env))
 }
 
 /// Matching named-field constructors for `{ ... } |`.
@@ -156,8 +181,11 @@ pub(super) fn record_targets(
     source: &str,
     brace_open: usize,
     seen: &[String],
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
 ) -> Vec<(String, String)> {
-    let env = field_env(path, source, brace_open);
+    let module = module_around(path, source, brace_open);
+    let env = field_env_from(path, module.as_ref(), cache, open);
     let mut out = Vec::new();
     for product in &env.products {
         for (cname, cfields) in &product.ctors {
@@ -181,8 +209,36 @@ pub(super) fn record_targets(
 }
 
 /// Fields of the one-constructor type under `>>name`. An unsolved top uses types in this def.
-fn fields_at(path: &Path, source: &str, edit: &FieldEdit) -> Vec<(String, String)> {
-    let env = field_env(path, source, edit.mark);
+fn fields_at(
+    path: &Path,
+    source: &str,
+    edit: &FieldEdit,
+    sites: Option<&[StackAt]>,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> Vec<(String, String)> {
+    let module = module_around(path, source, edit.mark);
+    let env = field_env_from(path, module.as_ref(), cache, open);
+    if let Some(sites) = sites {
+        if let Some((stack, under_ctor, top_ctor)) =
+            setter_stack_at_offset(sites, module.as_ref(), edit.mark as u32)
+        {
+            let under = under_top(stack).filter(|slot| !is_bottom(slot));
+            let slot = under.or_else(|| top_slot(stack));
+            let ctor = if under.is_some() {
+                under_ctor
+            } else {
+                top_ctor
+            };
+            if let Some(top) = slot {
+                if let Some(fields) = fields_for(top, ctor, &env) {
+                    if !fields.is_empty() {
+                        return fields;
+                    }
+                }
+            }
+        }
+    }
     let mut probe = String::new();
     probe.push_str(&source[..edit.mark]);
     probe.push(' ');
@@ -209,12 +265,20 @@ fn fields_at(path: &Path, source: &str, edit: &FieldEdit) -> Vec<(String, String
             }
         }
     }
-    signature_fields(path, source, edit.mark, &env)
+    signature_fields_from(module.as_ref(), edit.mark, &env)
 }
 
 /// `name>>` for the value on top, offered while a word or a reader is being typed.
 /// A setter `>>name` is handled by `field_edit` and yields nothing here.
-pub(super) fn reader_fields(path: &Path, source: &str, offset: usize) -> Vec<(String, String)> {
+pub(super) fn reader_fields(
+    path: &Path,
+    source: &str,
+    offset: usize,
+    parsed: Option<&Module>,
+    sites: Option<&[StackAt]>,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> Vec<(String, String)> {
     let bytes = source.as_bytes();
     let end = offset.min(bytes.len());
     let mut name_start = end;
@@ -241,6 +305,19 @@ pub(super) fn reader_fields(path: &Path, source: &str, offset: usize) -> Vec<(St
     if name_end + 1 < bytes.len() && bytes[name_end] == b'>' && bytes[name_end + 1] == b'>' {
         name_end += 2;
     }
+    if let Some(sites) = sites {
+        let env = field_env_from(path, parsed, cache, open);
+        if let Some((stack, ctor)) = stack_at_offset(sites, parsed, name_start as u32) {
+            let Some(top) = top_slot(stack) else {
+                return Vec::new();
+            };
+            return fields_for(top, ctor, &env).unwrap_or_default();
+        }
+        if let Some(top) = def_input_top(parsed, name_start as u32) {
+            return fields_for(&top, None, &env).unwrap_or_default();
+        }
+        return Vec::new();
+    }
     let mut probe = String::new();
     probe.push_str(&source[..name_start]);
     let marker = probe.len();
@@ -256,9 +333,134 @@ pub(super) fn reader_fields(path: &Path, source: &str, offset: usize) -> Vec<(St
     let Some(top) = top_slot(&site.before) else {
         return Vec::new();
     };
-    let env = field_env(path, source, name_start);
+    let fallback;
+    let module = match parsed {
+        Some(m) => Some(m),
+        None => {
+            fallback = module_around(path, source, name_start);
+            fallback.as_ref()
+        }
+    };
+    let env = field_env_from(path, module, cache, open);
     let ctor = ctor_at(&site, false);
     fields_for(top, ctor, &env).unwrap_or_default()
+}
+
+/// Find `(stack_before_offset, top_ctor_hint)` from cached `sites` without re-typechecking.
+fn stack_at_offset<'a>(
+    sites: &'a [StackAt],
+    module: Option<&Module>,
+    offset: u32,
+) -> Option<(&'a str, Option<&'a str>)> {
+    if sites.is_empty() {
+        return None;
+    }
+    let (item_start, item_end) = enclosing_item_span(module, offset);
+    // 1. Exact or narrowest site covering `offset`.
+    if let Some(site) = sites
+        .iter()
+        .filter(|s| s.span.start <= offset && offset <= s.span.end)
+        .min_by_key(|s| (s.span.end.saturating_sub(s.span.start), s.span.start))
+    {
+        return Some((site.before.as_str(), ctor_at(site, false)));
+    }
+    // 2. Closest preceding site in the same container/item with a known `after` stack.
+    let container = sites
+        .iter()
+        .filter(|s| s.span.start >= item_start && s.span.end <= item_end)
+        .filter(|s| s.span.start < offset && offset < s.span.end)
+        .max_by_key(|s| s.span.start);
+    let scope_start = container.map(|s| s.span.start).unwrap_or(item_start);
+    let scope_end = container.map(|s| s.span.end).unwrap_or(item_end);
+    if let Some(preceding) = sites
+        .iter()
+        .filter(|s| s.span.start >= scope_start && s.span.end <= offset && s.after.is_some())
+        .max_by_key(|s| (s.span.end, s.span.start))
+    {
+        return preceding.after.as_deref().map(|after| (after, None));
+    }
+    // 3. First site at or after `offset` inside the same scope (e.g. cursor before first word).
+    if let Some(first) = sites
+        .iter()
+        .filter(|s| s.span.start >= scope_start && s.span.end <= scope_end && s.span.start >= offset)
+        .min_by_key(|s| s.span.start)
+    {
+        return Some((first.before.as_str(), ctor_at(first, false)));
+    }
+    None
+}
+
+fn setter_stack_at_offset<'a>(
+    sites: &'a [StackAt],
+    module: Option<&Module>,
+    offset: u32,
+) -> Option<(&'a str, Option<&'a str>, Option<&'a str>)> {
+    if sites.is_empty() {
+        return None;
+    }
+    let (item_start, item_end) = enclosing_item_span(module, offset);
+    if let Some(site) = sites
+        .iter()
+        .filter(|s| s.span.start <= offset && offset <= s.span.end)
+        .min_by_key(|s| (s.span.end.saturating_sub(s.span.start), s.span.start))
+    {
+        return Some((
+            site.before.as_str(),
+            ctor_at(site, true),
+            ctor_at(site, false),
+        ));
+    }
+    let container = sites
+        .iter()
+        .filter(|s| s.span.start >= item_start && s.span.end <= item_end)
+        .filter(|s| s.span.start < offset && offset < s.span.end)
+        .max_by_key(|s| s.span.start);
+    let scope_start = container.map(|s| s.span.start).unwrap_or(item_start);
+    if let Some(preceding) = sites
+        .iter()
+        .filter(|s| s.span.start >= scope_start && s.span.end <= offset && s.after.is_some())
+        .max_by_key(|s| (s.span.end, s.span.start))
+    {
+        return preceding.after.as_deref().map(|after| (after, None, None));
+    }
+    None
+}
+
+fn def_input_top(module: Option<&Module>, offset: u32) -> Option<String> {
+    let module = module?;
+    for item in &module.items {
+        if let Item::Def(def) = item {
+            if def.span.start <= offset && offset <= def.span.end {
+                let last = def.scheme.effect.input.items.last()?;
+                return Some(plylang::ast::type_string(last));
+            }
+        }
+    }
+    None
+}
+
+fn enclosing_item_span(module: Option<&Module>, offset: u32) -> (u32, u32) {
+    let Some(module) = module else {
+        return (0, u32::MAX);
+    };
+    for item in &module.items {
+        let span = match item {
+            Item::Def(def) => Some(def.span),
+            Item::Probe(probe) => Some(probe.span),
+            Item::Instance(inst) => Some(inst.span),
+            Item::Exec(terms) => terms
+                .first()
+                .zip(terms.last())
+                .map(|(a, b)| Span::new(a.span.start as usize, b.span.end as usize)),
+            _ => None,
+        };
+        if let Some(span) = span {
+            if span.start <= offset && offset <= span.end {
+                return (span.start, span.end);
+            }
+        }
+    }
+    (0, u32::MAX)
 }
 
 fn marked_site(path: &Path, source: &str, marker: u32) -> Option<StackAt> {
@@ -286,30 +488,12 @@ fn fields_for(top: &str, ctor: Option<&str>, env: &FieldEnv) -> Option<Vec<(Stri
     fields_of_printed(top, env, 0)
 }
 
-fn common_fields(ctors: &[(String, Vec<(String, Type)>)]) -> Vec<(String, Type)> {
-    let Some((_, first)) = ctors.first() else {
-        return Vec::new();
-    };
-    first
-        .iter()
-        .filter(|(name, ty)| {
-            ctors.iter().skip(1).all(|(_, fields)| {
-                fields
-                    .iter()
-                    .any(|(other, other_ty)| other == name && other_ty == ty)
-            })
-        })
-        .cloned()
-        .collect()
-}
-
-fn signature_fields(
-    path: &Path,
-    source: &str,
+fn signature_fields_from(
+    module: Option<&Module>,
     hash: usize,
     env: &FieldEnv,
 ) -> Vec<(String, String)> {
-    let Some(module) = module_around(path, source, hash) else {
+    let Some(module) = module else {
         return Vec::new();
     };
     let Some(def) = module.items.iter().rev().find_map(|item| match item {
@@ -401,105 +585,42 @@ fn collect_type(ty: &Type, env: &FieldEnv, out: &mut Vec<(String, String)>) {
     }
 }
 
-struct ProductDecl {
-    name: String,
-    params: Vec<String>,
-    /// Fields offered when the value is not narrowed. A sum contributes the
-    /// names that every constructor has, with the same type.
-    fields: Vec<(String, Type)>,
-    ctors: Vec<(String, Vec<(String, Type)>)>,
-}
-
-struct SynonymDecl {
-    name: String,
-    params: Vec<String>,
-    rhs: Type,
-}
-
 struct FieldEnv {
     products: Vec<ProductDecl>,
     synonyms: Vec<SynonymDecl>,
 }
 
 /// Data and synonyms of this file and of the modules it imports.
-fn field_env(path: &Path, source: &str, hash: usize) -> FieldEnv {
-    let Some(module) = module_around(path, source, hash) else {
+fn field_env_from(
+    path: &Path,
+    module: Option<&Module>,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> FieldEnv {
+    let Some(module) = module else {
         return FieldEnv {
             products: Vec::new(),
             synonyms: Vec::new(),
         };
     };
-    let mut env = FieldEnv {
-        products: Vec::new(),
-        synonyms: Vec::new(),
-    };
-    add_fields(&mut env, &module);
+    let (mut products, mut synonyms) = extract_module_fields(module);
     for import in &module.imports {
-        if let Some(provider) = load_provider(path, &import.path) {
-            add_fields(&mut env, &provider);
+        if let Some(file) = cache.resolve_provider(path, &import.path) {
+            if let Some(dep_fields) = cache.fields_of(&file, open) {
+                for product in &dep_fields.products {
+                    if !products.iter().any(|have| have.name == product.name) {
+                        products.push(product.clone());
+                    }
+                }
+                for synonym in &dep_fields.synonyms {
+                    if !synonyms.iter().any(|have| have.name == synonym.name) {
+                        synonyms.push(synonym.clone());
+                    }
+                }
+            }
         }
     }
-    env
-}
-
-fn add_fields(env: &mut FieldEnv, module: &Module) {
-    for item in &module.items {
-        match item {
-            Item::Data(data) => {
-                if env.products.iter().any(|have| have.name == data.name) {
-                    continue;
-                }
-                if data.foreign || data.ctors.is_empty() {
-                    continue;
-                }
-                let ctors: Vec<(String, Vec<(String, Type)>)> = data
-                    .ctors
-                    .iter()
-                    .map(|ctor| {
-                        (
-                            ctor.name.clone(),
-                            ctor.fields
-                                .iter()
-                                .filter_map(|field| {
-                                    field.name.clone().map(|name| (name, field.ty.clone()))
-                                })
-                                .collect(),
-                        )
-                    })
-                    .collect();
-                if ctors.iter().all(|(_, fields)| fields.is_empty()) {
-                    continue;
-                }
-                let fields = if ctors.len() == 1 {
-                    ctors[0].1.clone()
-                } else {
-                    common_fields(&ctors)
-                };
-                env.products.push(ProductDecl {
-                    name: data.name.clone(),
-                    params: data.params.clone(),
-                    fields,
-                    ctors,
-                });
-            }
-            Item::Synonym(synonym) => {
-                if env.synonyms.iter().any(|have| have.name == synonym.name) {
-                    continue;
-                }
-                env.synonyms.push(SynonymDecl {
-                    name: synonym.name.clone(),
-                    params: synonym.params.clone(),
-                    rhs: synonym.rhs.clone(),
-                });
-            }
-            Item::Def(_)
-            | Item::Class(_)
-            | Item::Instance(_)
-            | Item::Var(_)
-            | Item::Exec(_)
-            | Item::Probe(_) => {}
-        }
-    }
+    FieldEnv { products, synonyms }
 }
 
 /// `None` when the slot is still `_` or `.._`. A known non-product is an empty list.

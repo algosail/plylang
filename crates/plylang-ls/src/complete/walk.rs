@@ -169,7 +169,7 @@ enum DefState {
 #[derive(Debug)]
 enum ValState {
     Name,
-    AfterName,
+    BeforeSig,
     Body,
 }
 
@@ -542,13 +542,7 @@ pub(super) fn walk_full(
             },
             Frame::Val(state) => match state {
                 ValState::Name => match &tok.kind {
-                    TokenKind::Ident(_) => *state = ValState::AfterName,
-                    TokenKind::Semi => {
-                        stack.pop();
-                    }
-                    _ => {}
-                },
-                ValState::AfterName => match &tok.kind {
+                    TokenKind::Ident(_) => *state = ValState::BeforeSig,
                     TokenKind::LParen => {
                         *state = ValState::Body;
                         stack.push(Frame::ParenSig {
@@ -559,13 +553,20 @@ pub(super) fn walk_full(
                     TokenKind::Semi => {
                         stack.pop();
                     }
-                    _ => {
+                    _ => {}
+                },
+                ValState::BeforeSig => match &tok.kind {
+                    TokenKind::LParen => {
                         *state = ValState::Body;
-                        if step_body_token(tokens, i, limit, &mut stack) {
-                            i += 2;
-                            continue;
-                        }
+                        stack.push(Frame::ParenSig {
+                            vars: Vec::new(),
+                            depth: 0,
+                        });
                     }
+                    TokenKind::Semi => {
+                        stack.pop();
+                    }
+                    _ => {}
                 },
                 ValState::Body => {
                     if step_body_token(tokens, i, limit, &mut stack) {
@@ -994,6 +995,7 @@ pub(super) fn walk_full(
         }
         Some(
             Frame::Def(DefState::BeforeSig)
+            | Frame::Val(ValState::BeforeSig)
             | Frame::Foreign(ForeignState::TypeParams | ForeignState::WordSig)
             | Frame::Alias(AliasState::Params { .. })
             | Frame::Newtype(NewtypeState::Params { .. })
@@ -1092,7 +1094,7 @@ pub(super) fn walk_full(
                 walked.state = Place::ProbePicture;
             }
         }
-        Some(Frame::Def(DefState::Body) | Frame::Val(ValState::AfterName | ValState::Body) | Frame::Run | Frame::Test(TestState::Body) | Frame::Brack) => {
+        Some(Frame::Def(DefState::Body) | Frame::Val(ValState::Body) | Frame::Run | Frame::Test(TestState::Body) | Frame::Brack) => {
             if !set_record_target_if_after_rbrace(tokens, cursor_idx, &mut walked) {
                 walked.state = Place::Body;
             }

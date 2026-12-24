@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use plylang::ast::{
@@ -6,15 +7,37 @@ use plylang::ast::{
 };
 use plylang::builtin;
 use plylang::span::Span;
-use plylang::surface::{self, Found};
 use plylang::token::{Token, TokenKind};
-use plylang::{
-    available_import_paths, is_upper, load_surface, mode_from_path, parse, parse_recovering,
-    provider_file, read_module,
-};
+use plylang::{available_import_paths, is_upper, mode_from_path, parse, parse_recovering};
+
+use crate::cache::{OpenBuffers, WorkspaceCache};
 
 use super::walk::{name_space_at, NameSpace};
 use super::{Completion, CompletionKind};
+
+pub(super) struct CompletionList {
+    items: Vec<Completion>,
+    seen: HashSet<String>,
+}
+
+impl CompletionList {
+    pub(super) fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, item: Completion) {
+        if self.seen.insert(item.label.clone()) {
+            self.items.push(item);
+        }
+    }
+
+    pub(super) fn into_vec(self) -> Vec<Completion> {
+        self.items
+    }
+}
 
 pub(super) fn top_directives(replace: Span) -> Vec<Completion> {
     directive_entries(
@@ -66,8 +89,57 @@ fn directive_entries(specs: &[(&str, &str)], replace: Span) -> Vec<Completion> {
         .collect()
 }
 
-pub(super) fn import_paths(from: &Path, replace: Span, quoted: bool) -> Vec<Completion> {
-    available_import_paths(from)
+pub(super) fn import_paths(
+    from: &Path,
+    source: &str,
+    offset: usize,
+    replace: Span,
+    quoted: bool,
+) -> Vec<Completion> {
+    let paths = available_import_paths(from);
+    if quoted {
+        let start = (replace.start as usize).min(source.len());
+        let cursor = offset.min(source.len()).max(start);
+        let typed = &source[start..cursor];
+        if let Some(slash_rel) = typed.rfind('/') {
+            let dir_prefix = &typed[..=slash_rel];
+            let after_slash = start + slash_rel + 1;
+            let tail_replace = Span::new(after_slash, (replace.end as usize).max(after_slash));
+            return paths
+                .into_iter()
+                .filter_map(|path| {
+                    if path.len() <= dir_prefix.len() || !path.is_char_boundary(dir_prefix.len()) {
+                        return None;
+                    }
+                    let (head, suffix) = path.split_at(dir_prefix.len());
+                    if head == dir_prefix {
+                        Some(entry(
+                            suffix,
+                            suffix,
+                            CompletionKind::Module,
+                            "",
+                            "",
+                            "1",
+                            tail_replace,
+                        ))
+                    } else if head.eq_ignore_ascii_case(dir_prefix) {
+                        Some(entry(
+                            suffix,
+                            &path,
+                            CompletionKind::Module,
+                            "",
+                            "",
+                            "1",
+                            replace,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+    }
+    paths
         .into_iter()
         .map(|path| {
             let insert = if quoted {
@@ -86,39 +158,38 @@ pub(super) fn import_names(
     seen: &[String],
     closed: bool,
     replace: Span,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
 ) -> Vec<Completion> {
     if closed {
         return Vec::new();
     }
-    let mut items = Vec::new();
-    if let Some(file) = provider_file(from, import) {
-        if let Some(module) = read_module(&file) {
-            let mut load_names = |start: &Path, path: &str| load_surface(start, path);
-            let names = surface::public_names_deep(&module, &file, &mut load_names);
-            for name in names {
-                if seen.iter().any(|have| have == &name) {
+    let mut list = CompletionList::new();
+    if let Some(file) = cache.resolve_provider(from, import) {
+        if let Some(exports) = cache.exports_of(&file, open) {
+            for exported in &exports.entries {
+                if seen.iter().any(|have| have == &exported.name) {
                     continue;
                 }
-                let mut load = |start: &Path, path: &str| load_surface(start, path);
-                let Some((_, found)) = surface::lookup(&module, &file, &name, &mut load) else {
-                    push(&mut items, unnamed_export(&name, replace));
-                    continue;
-                };
-                let exports = found_exports(&found, &name);
-                if exports.is_empty() {
-                    push(&mut items, unnamed_export(&name, replace));
+                if exported.variants.is_empty() {
+                    list.push(unnamed_export(&exported.name, replace));
                     continue;
                 }
-                for (kind, detail, doc) in exports {
-                    push(
-                        &mut items,
-                        entry(&name, &name, kind, &detail, &doc, "2", replace),
-                    );
+                for variant in &exported.variants {
+                    list.push(entry_preformatted(
+                        &exported.name,
+                        &exported.name,
+                        variant.kind,
+                        &variant.detail,
+                        &variant.doc,
+                        "2",
+                        replace,
+                    ));
                 }
             }
         }
     }
-    items
+    list.into_vec()
 }
 
 /// A published name whose definition could not be read. Uppercase is a type.
@@ -136,29 +207,28 @@ pub(super) fn instance_classes(
     module: Option<&Module>,
     seen: &[String],
     replace: Span,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
 ) -> Vec<Completion> {
-    let mut items = Vec::new();
+    let mut list = CompletionList::new();
     let Some(module) = module else {
-        return items;
+        return list.into_vec();
     };
-    for (local, class) in classes_in(from, module) {
+    for (local, class) in classes_in(from, module, cache, open) {
         if seen.iter().any(|have| have == &local) {
             continue;
         }
-        push(
-            &mut items,
-            entry(
-                &local,
-                &local,
-                CompletionKind::Class,
-                &class_detail(&class),
-                &class.doc,
-                "1",
-                replace,
-            ),
-        );
+        list.push(entry(
+            &local,
+            &local,
+            CompletionKind::Class,
+            &class_detail(&class),
+            &class.doc,
+            "1",
+            replace,
+        ));
     }
-    items
+    list.into_vec()
 }
 
 pub(super) fn instance_methods(
@@ -167,12 +237,14 @@ pub(super) fn instance_methods(
     classes: &[String],
     seen: &[String],
     replace: Span,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
 ) -> Vec<Completion> {
-    let mut items = Vec::new();
+    let mut list = CompletionList::new();
     let Some(module) = module else {
-        return items;
+        return list.into_vec();
     };
-    let known = classes_in(from, module);
+    let known = classes_in(from, module, cache, open);
     for name in classes {
         let Some((_, class)) = known.iter().find(|(local, _)| local == name) else {
             continue;
@@ -181,14 +253,19 @@ pub(super) fn instance_methods(
             if seen.iter().any(|have| have == &method.name) {
                 continue;
             }
-            push(&mut items, method_entry(class, method, "1", replace));
+            list.push(method_entry(class, method, "1", replace));
         }
     }
-    items
+    list.into_vec()
 }
 
 /// `(local name, class)` for classes defined here and classes this file imports.
-fn classes_in(from: &Path, module: &Module) -> Vec<(String, Class)> {
+fn classes_in(
+    from: &Path,
+    module: &Module,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> Vec<(String, Class)> {
     let mut found = Vec::new();
     for item in &module.items {
         if let Item::Class(class) = item {
@@ -196,22 +273,19 @@ fn classes_in(from: &Path, module: &Module) -> Vec<(String, Class)> {
         }
     }
     for import in &module.imports {
-        let Some(file) = provider_file(from, &import.path) else {
+        let Some(file) = cache.resolve_provider(from, &import.path) else {
             continue;
         };
-        let Some(provider) = read_module(&file) else {
+        let Some(exports) = cache.exports_of(&file, open) else {
             continue;
         };
-        // `selected_names` is `(remote, local)`. An alias binds `Box` as `M/Box`.
-        for (remote, local) in selected_names(from, import) {
-            let mut load = |start: &Path, path: &str| load_surface(start, path);
-            let Some((_, hit)) = surface::lookup(&provider, &file, &remote, &mut load) else {
+        // `bindings` is `(remote, local)`. An alias binds `Box` as `M/Box`.
+        for (remote, local) in import.bindings(&exports.names) {
+            let Some(exported) = exports.get(&remote) else {
                 continue;
             };
-            if let Found::Class(class) = hit {
-                if class.name == remote {
-                    found.push((local, class));
-                }
+            if let Some(class) = &exported.class {
+                found.push((local, class.clone()));
             }
         }
     }
@@ -223,53 +297,51 @@ pub(super) fn type_names(
     module: Option<&Module>,
     vars: &[String],
     replace: Span,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
 ) -> Vec<Completion> {
-    let mut items = Vec::new();
+    let mut list = CompletionList::new();
     for var in vars {
-        push(
-            &mut items,
-            entry(var, var, CompletionKind::TypeVar, "", "", "1", replace),
-        );
+        list.push(entry(
+            var,
+            var,
+            CompletionKind::TypeVar,
+            "",
+            "",
+            "1",
+            replace,
+        ));
     }
     if let Some(module) = module {
         for item in &module.items {
             match item {
-                Item::Data(data) => push(
-                    &mut items,
-                    entry(
-                        &data.name,
-                        &data.name,
-                        CompletionKind::Type,
-                        &type_detail(data),
-                        &data.doc,
-                        "1",
-                        replace,
-                    ),
-                ),
-                Item::Synonym(synonym) => push(
-                    &mut items,
-                    entry(
-                        &synonym.name,
-                        &synonym.name,
-                        CompletionKind::Type,
-                        &synonym_detail(synonym),
-                        &synonym.doc,
-                        "1",
-                        replace,
-                    ),
-                ),
-                Item::Class(class) => push(
-                    &mut items,
-                    entry(
-                        &class.name,
-                        &class.name,
-                        CompletionKind::Class,
-                        &class_detail(class),
-                        &class.doc,
-                        "1",
-                        replace,
-                    ),
-                ),
+                Item::Data(data) => list.push(entry(
+                    &data.name,
+                    &data.name,
+                    CompletionKind::Type,
+                    &type_detail(data),
+                    &data.doc,
+                    "1",
+                    replace,
+                )),
+                Item::Synonym(synonym) => list.push(entry(
+                    &synonym.name,
+                    &synonym.name,
+                    CompletionKind::Type,
+                    &synonym_detail(synonym),
+                    &synonym.doc,
+                    "1",
+                    replace,
+                )),
+                Item::Class(class) => list.push(entry(
+                    &class.name,
+                    &class.name,
+                    CompletionKind::Class,
+                    &class_detail(class),
+                    &class.doc,
+                    "1",
+                    replace,
+                )),
                 Item::Def(_)
                 | Item::Instance(_)
                 | Item::Var(_)
@@ -277,17 +349,22 @@ pub(super) fn type_names(
                 | Item::Probe(_) => {}
             }
         }
-        for name in imported_types(from, module) {
-            push(&mut items, name.with_replace(replace));
+        for name in imported_types(from, module, cache, open) {
+            list.push(name.with_replace(replace));
         }
     }
     for ty in builtin::TYPES {
-        push(
-            &mut items,
-            entry(ty.name, ty.name, CompletionKind::Type, "", "", "3", replace),
-        );
+        list.push(entry(
+            ty.name,
+            ty.name,
+            CompletionKind::Type,
+            "",
+            "",
+            "3",
+            replace,
+        ));
     }
-    items
+    list.into_vec()
 }
 
 pub(super) fn word_names(
@@ -295,58 +372,54 @@ pub(super) fn word_names(
     module: Option<&Module>,
     offset: u32,
     replace: Span,
-) -> Vec<Completion> {
-    let mut items = Vec::new();
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> CompletionList {
+    let mut list = CompletionList::new();
     if let Some(module) = module {
-        collect_local_completions(module, offset, replace, &mut items);
+        collect_local_completions(module, offset, replace, &mut list);
         for item in &module.items {
             match item {
-                Item::Def(def) => push(&mut items, def_entry(def, "1", replace)),
+                Item::Def(def) => list.push(def_entry(def, "1", replace)),
                 Item::Data(data) => {
                     for ctor in &data.ctors {
-                        push(&mut items, ctor_entry(data, ctor, "1", replace));
+                        list.push(ctor_entry(data, ctor, "1", replace));
                     }
                 }
                 Item::Class(class) => {
                     for method in &class.methods {
-                        push(&mut items, method_entry(class, method, "1", replace));
+                        list.push(method_entry(class, method, "1", replace));
                     }
                 }
-                Item::Var(var) => push(
-                    &mut items,
-                    entry(
-                        &var.name,
-                        &var.name,
-                        CompletionKind::Word,
-                        &format!("-- {}", type_string(&var.ty)),
-                        &var.doc,
-                        "1",
-                        replace,
-                    ),
-                ),
+                Item::Var(var) => list.push(entry(
+                    &var.name,
+                    &var.name,
+                    CompletionKind::Word,
+                    &format!("-- {}", type_string(&var.ty)),
+                    &var.doc,
+                    "1",
+                    replace,
+                )),
                 Item::Exec(terms) => {
                     for term in terms {
                         match &term.node {
                             TermNode::LocalDef(def) => {
-                                push(&mut items, def_entry(def, "1", replace));
+                                list.push(def_entry(def, "1", replace));
                             }
                             TermNode::VarDecl { name, ty, doc, .. } => {
                                 let detail = ty
                                     .as_ref()
                                     .map(|t| format!("-- {}", type_string(t)))
                                     .unwrap_or_default();
-                                push(
-                                    &mut items,
-                                    entry(
-                                        name,
-                                        name,
-                                        CompletionKind::Word,
-                                        &detail,
-                                        doc,
-                                        "1",
-                                        replace,
-                                    ),
-                                );
+                                list.push(entry(
+                                    name,
+                                    name,
+                                    CompletionKind::Word,
+                                    &detail,
+                                    doc,
+                                    "1",
+                                    replace,
+                                ));
                             }
                             _ => {}
                         }
@@ -355,24 +428,21 @@ pub(super) fn word_names(
                 Item::Synonym(_) | Item::Instance(_) | Item::Probe(_) => {}
             }
         }
-        for name in imported_words(from, module) {
-            push(&mut items, name.with_replace(replace));
+        for name in imported_words(from, module, cache, open) {
+            list.push(name.with_replace(replace));
         }
     }
     for (name, kind, detail, doc) in builtin_words() {
-        push(
-            &mut items,
-            entry(name, name, kind, detail, doc, "3", replace),
-        );
+        list.push(entry(name, name, kind, detail, doc, "3", replace));
     }
-    items
+    list
 }
 
 fn collect_local_completions(
     module: &Module,
     offset: u32,
     replace: Span,
-    items: &mut Vec<Completion>,
+    items: &mut CompletionList,
 ) {
     for item in &module.items {
         match item {
@@ -410,7 +480,7 @@ fn collect_local_completions(
     }
 }
 
-fn collect_param_completions(def: &Def, replace: Span, items: &mut Vec<Completion>) {
+fn collect_param_completions(def: &Def, replace: Span, items: &mut CompletionList) {
     for (index, slot) in def.param_names.iter().enumerate() {
         if let Some((name, _)) = slot {
             let detail = def
@@ -421,10 +491,15 @@ fn collect_param_completions(def: &Def, replace: Span, items: &mut Vec<Completio
                 .get(index)
                 .map(|t| format!("-- {}", type_string(t)))
                 .unwrap_or_else(|| "parameter".to_string());
-            push(
-                items,
-                entry(name, name, CompletionKind::Word, &detail, "", "0", replace),
-            );
+            items.push(entry(
+                name,
+                name,
+                CompletionKind::Word,
+                &detail,
+                "",
+                "0",
+                replace,
+            ));
         }
     }
 }
@@ -433,7 +508,7 @@ fn collect_locals_in_terms(
     terms: &[Term],
     offset: u32,
     replace: Span,
-    items: &mut Vec<Completion>,
+    items: &mut CompletionList,
 ) {
     for term in terms {
         if term.span.start > offset {
@@ -445,13 +520,18 @@ fn collect_locals_in_terms(
                     .as_ref()
                     .map(|t| format!("-- {}", type_string(t)))
                     .unwrap_or_else(|| "local variable".to_string());
-                push(
-                    items,
-                    entry(name, name, CompletionKind::Word, &detail, doc, "0", replace),
-                );
+                items.push(entry(
+                    name,
+                    name,
+                    CompletionKind::Word,
+                    &detail,
+                    doc,
+                    "0",
+                    replace,
+                ));
             }
             TermNode::LocalDef(def) => {
-                push(items, def_entry(def, "0", replace));
+                items.push(def_entry(def, "0", replace));
                 if def.span.start <= offset && offset <= def.span.end {
                     collect_param_completions(def, replace, items);
                     collect_locals_in_terms(&def.body, offset, replace, items);
@@ -508,7 +588,7 @@ struct Named {
 
 impl Named {
     fn with_replace(self, replace: Span) -> Completion {
-        entry(
+        entry_preformatted(
             &self.label,
             &self.label,
             self.kind,
@@ -522,36 +602,41 @@ impl Named {
 
 /// `Alias/` and `Alias/partial`. The insert is the published name, so `F/co`
 /// becomes `F/compose`.
-pub(super) fn complete_alias(path: &Path, offset: usize, tokens: &[Token]) -> Option<Vec<Completion>> {
+pub(super) fn complete_alias(
+    path: &Path,
+    offset: usize,
+    tokens: &[Token],
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> Option<Vec<Completion>> {
     let cursor = alias_cursor(tokens, offset)?;
     let Some(import_path) = alias_import_path(tokens, offset, &cursor.alias) else {
         return None;
     };
-    let Some(file) = provider_file(path, &import_path) else {
+    let Some(file) = cache.resolve_provider(path, &import_path) else {
         return Some(Vec::new());
     };
-    let Some(provider) = read_module(&file) else {
+    let Some(exports) = cache.exports_of(&file, open) else {
         return Some(Vec::new());
     };
-    let mut load_names = |start: &Path, path: &str| load_surface(start, path);
-    let surface = surface::public_names_deep(&provider, &file, &mut load_names);
-    let mut items = Vec::new();
-    for remote in &surface {
-        let mut load = |start: &Path, path: &str| load_surface(start, path);
-        let Some((_, found)) = surface::lookup(&provider, &file, remote, &mut load) else {
-            continue;
-        };
-        for (kind, detail, doc) in found_exports(&found, remote) {
-            if !kind_in(kind, cursor.space) {
+    let mut list = CompletionList::new();
+    for exported in &exports.entries {
+        for variant in &exported.variants {
+            if !kind_in(variant.kind, cursor.space) {
                 continue;
             }
-            push(
-                &mut items,
-                entry(&remote, &remote, kind, &detail, &doc, "2", cursor.replace),
-            );
+            list.push(entry_preformatted(
+                &exported.name,
+                &exported.name,
+                variant.kind,
+                &variant.detail,
+                &variant.doc,
+                "2",
+                cursor.replace,
+            ));
         }
     }
-    Some(items)
+    Some(list.into_vec())
 }
 
 /// `.use "Path" .Alias ;` (or `..use "Path" .Alias ;`) above the cursor.
@@ -645,183 +730,104 @@ struct AliasCursor {
     space: NameSpace,
 }
 
-fn imported_words(from: &Path, module: &Module) -> Vec<Named> {
+fn imported_words(
+    from: &Path,
+    module: &Module,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> Vec<Named> {
     let mut names = Vec::new();
     for import in &module.imports {
-        let Some(file) = provider_file(from, &import.path) else {
+        let Some(file) = cache.resolve_provider(from, &import.path) else {
             continue;
         };
-        let Some(provider) = read_module(&file) else {
+        let Some(exports) = cache.exports_of(&file, open) else {
             continue;
         };
-        for (remote, local) in selected_names(from, import) {
-            let mut load = |start: &Path, path: &str| load_surface(start, path);
-            let Some((_, found)) = surface::lookup(&provider, &file, &remote, &mut load) else {
+        for (remote, local) in selected_bindings(import, &exports.names) {
+            let Some(exported) = exports.get(&remote) else {
                 continue;
             };
-            match found {
-                Found::Def(def) if def.name == remote => names.push(Named {
-                    label: local,
-                    kind: CompletionKind::Word,
-                    detail: scheme_string(&def.scheme),
-                    documentation: doc_text(&def.doc),
-                    group: "2",
-                }),
-                Found::Var(var) if var.name == remote => names.push(Named {
-                    label: local,
-                    kind: CompletionKind::Word,
-                    detail: format!("-- {}", type_string(&var.ty)),
-                    documentation: doc_text(&var.doc),
-                    group: "2",
-                }),
-                Found::Data(data) => {
-                    if let Some(ctor) = data.ctors.iter().find(|ctor| ctor.name == remote) {
-                        names.push(Named {
-                            label: local,
-                            kind: CompletionKind::Constructor,
-                            detail: ctor_detail(&data, ctor),
-                            documentation: doc_text(&data.doc),
-                            group: "2",
-                        });
-                    }
+            for variant in &exported.variants {
+                if matches!(variant.kind, CompletionKind::Word | CompletionKind::Constructor) {
+                    names.push(Named {
+                        label: local.clone(),
+                        kind: variant.kind,
+                        detail: variant.detail.clone(),
+                        documentation: variant.doc.clone(),
+                        group: "2",
+                    });
                 }
-                Found::Class(class) => {
-                    if let Some(method) = class.methods.iter().find(|method| method.name == remote)
-                    {
-                        names.push(Named {
-                            label: local,
-                            kind: CompletionKind::Word,
-                            detail: method_line(&class, method),
-                            documentation: doc_text(method_doc(&class, method)),
-                            group: "2",
-                        });
-                    }
-                }
-                _ => {}
             }
         }
     }
     names
 }
 
-fn imported_types(from: &Path, module: &Module) -> Vec<Named> {
+fn imported_types(
+    from: &Path,
+    module: &Module,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> Vec<Named> {
     let mut names = Vec::new();
     for import in &module.imports {
-        let Some(file) = provider_file(from, &import.path) else {
+        let Some(file) = cache.resolve_provider(from, &import.path) else {
             continue;
         };
-        let Some(provider) = read_module(&file) else {
+        let Some(exports) = cache.exports_of(&file, open) else {
             continue;
         };
-        for (remote, local) in selected_names(from, import) {
-            let mut load = |start: &Path, path: &str| load_surface(start, path);
-            let Some((_, found)) = surface::lookup(&provider, &file, &remote, &mut load) else {
+        for (remote, local) in selected_bindings(import, &exports.names) {
+            let Some(exported) = exports.get(&remote) else {
                 continue;
             };
-            match found {
-                Found::Data(data) if data.name == remote => names.push(Named {
-                    label: local,
-                    kind: CompletionKind::Type,
-                    detail: type_detail(&data),
-                    documentation: doc_text(&data.doc),
-                    group: "2",
-                }),
-                Found::Synonym(synonym) if synonym.name == remote => names.push(Named {
-                    label: local,
-                    kind: CompletionKind::Type,
-                    detail: synonym_detail(&synonym),
-                    documentation: doc_text(&synonym.doc),
-                    group: "2",
-                }),
-                Found::Class(class) if class.name == remote => names.push(Named {
-                    label: local,
-                    kind: CompletionKind::Class,
-                    detail: class_detail(&class),
-                    documentation: doc_text(&class.doc),
-                    group: "2",
-                }),
-                _ => {}
+            for variant in &exported.variants {
+                if matches!(variant.kind, CompletionKind::Type | CompletionKind::Class) {
+                    names.push(Named {
+                        label: local.clone(),
+                        kind: variant.kind,
+                        detail: variant.detail.clone(),
+                        documentation: variant.doc.clone(),
+                        group: "2",
+                    });
+                }
             }
         }
     }
     names
 }
 
-fn selected_names(from: &Path, import: &Import) -> Vec<(String, String)> {
-    let surface = if import.alias().is_some() || import.is_all() {
-        let Some(file) = provider_file(from, &import.path) else {
-            return Vec::new();
-        };
-        let Some(module) = read_module(&file) else {
-            return Vec::new();
-        };
-        let mut load = |start: &Path, path: &str| load_surface(start, path);
-        surface::public_names_deep(&module, &file, &mut load)
+fn selected_bindings(import: &Import, surface_names: &[String]) -> Vec<(String, String)> {
+    if import.alias().is_some() || import.is_all() {
+        import.bindings(surface_names)
     } else {
         import
             .names()
             .iter()
-            .map(|imported| imported.remote.clone())
+            .map(|imported| (imported.remote.clone(), imported.local.clone()))
             .collect()
-    };
-    import.bindings(&surface)
+    }
 }
 
-fn found_exports(found: &Found, name: &str) -> Vec<(CompletionKind, String, String)> {
-    let mut entries = Vec::new();
-    match found {
-        Found::Data(data) => {
-            if data.name == name {
-                entries.push((CompletionKind::Type, type_detail(data), doc_text(&data.doc)));
-            }
-            if let Some(ctor) = data.ctors.iter().find(|ctor| ctor.name == name) {
-                entries.push((
-                    CompletionKind::Constructor,
-                    ctor_detail(data, ctor),
-                    doc_text(&data.doc),
-                ));
-            }
-        }
-        Found::Synonym(synonym) if synonym.name == name => {
-            entries.push((
-                CompletionKind::Type,
-                synonym_detail(synonym),
-                doc_text(&synonym.doc),
-            ));
-        }
-        Found::Class(class) if class.name == name => {
-            entries.push((
-                CompletionKind::Class,
-                class_detail(class),
-                doc_text(&class.doc),
-            ));
-        }
-        Found::Class(class) => {
-            if let Some(method) = class.methods.iter().find(|method| method.name == name) {
-                entries.push((
-                    CompletionKind::Word,
-                    method_line(class, method),
-                    doc_text(method_doc(class, method)),
-                ));
-            }
-        }
-        Found::Def(def) if def.name == name => {
-            entries.push((
-                CompletionKind::Word,
-                scheme_string(&def.scheme),
-                doc_text(&def.doc),
-            ));
-        }
-        Found::Var(var) if var.name == name => {
-            entries.push((
-                CompletionKind::Word,
-                format!("-- {}", type_string(&var.ty)),
-                doc_text(&var.doc),
-            ));
-        }
-        _ => {}
+fn entry_preformatted(
+    label: &str,
+    insert: &str,
+    kind: CompletionKind,
+    detail: &str,
+    doc: &str,
+    group: &str,
+    replace: Span,
+) -> Completion {
+    Completion {
+        label: label.to_string(),
+        insert: insert.to_string(),
+        kind,
+        detail: detail.to_string(),
+        documentation: doc.to_string(),
+        replace,
+        sort: format!("{group}{label}"),
     }
-    entries
 }
 
 fn method_entry(class: &Class, method: &MethodSig, group: &str, replace: Span) -> Completion {
@@ -947,13 +953,6 @@ pub(super) fn entry(
         replace,
         sort: format!("{group}{label}"),
     }
-}
-
-pub(super) fn push(items: &mut Vec<Completion>, item: Completion) {
-    if items.iter().any(|have| have.label == item.label) {
-        return;
-    }
-    items.push(item);
 }
 
 fn doc_text(doc: &str) -> String {

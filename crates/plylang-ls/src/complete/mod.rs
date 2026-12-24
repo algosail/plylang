@@ -14,13 +14,16 @@ use std::path::Path;
 use plylang::lexer::tokenize;
 use plylang::span::{byte_offset, Span};
 use plylang::token::{Token, TokenKind};
+use plylang::StackAt;
+
+use crate::cache::{OpenBuffers, WorkspaceCache};
 
 pub(crate) use walk::{is_import_path, name_space_at, NameSpace};
 
 use fields::{complete_fields, reader_fields, record_fields, record_targets};
 use items::{
     complete_alias, entry, import_names, import_paths, instance_classes, instance_methods,
-    parsed_module, pub_directives, push, top_directives, type_names, word_names,
+    parsed_module, pub_directives, top_directives, type_names, word_names, CompletionList,
 };
 use walk::{
     in_comment, is_import_path_completion, is_partial, replace_span, tokens_before, walk_full,
@@ -50,25 +53,66 @@ pub struct Completion {
     pub sort: String,
 }
 
+#[derive(Debug)]
+pub struct CompletionReply {
+    pub items: Vec<Completion>,
+    pub is_incomplete: bool,
+}
+
 /// `line` and `character` are the 0-based UTF-16 position LSP sends.
+#[cfg(test)]
 pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Completion> {
+    let mut cache = WorkspaceCache::new();
+    let open = OpenBuffers::new();
+    complete_with(source, path, line, character, None, &mut cache, &open).items
+}
+
+/// `line` and `character` are the 0-based UTF-16 position LSP sends.
+/// Reuses `sites` (when available) and `cache` to avoid repeated disk I/O and typechecking.
+pub fn complete_with(
+    source: &str,
+    path: &Path,
+    line: u32,
+    character: u32,
+    sites: Option<&[StackAt]>,
+    cache: &mut WorkspaceCache,
+    open: &OpenBuffers<'_>,
+) -> CompletionReply {
     let offset = byte_offset(source, line, character) as usize;
     let offset = offset.min(source.len());
     if in_comment(source, offset) {
-        return Vec::new();
+        return CompletionReply {
+            items: Vec::new(),
+            is_incomplete: false,
+        };
     }
-    if let Some(mut items) = complete_fields(source, path, offset) {
+    if let Some(mut items) = complete_fields(source, path, offset, sites, cache, open) {
         items.sort_by(|left, right| left.sort.cmp(&right.sort));
-        return items;
+        return CompletionReply {
+            items,
+            is_incomplete: false,
+        };
     }
     let Ok(tokens) = tokenize(source) else {
-        return unclosed_import(source, offset)
-            .map(|replace| import_paths(path, replace, true))
-            .unwrap_or_default();
+        if let Some(replace) = unclosed_import(source, offset) {
+            let mut items = import_paths(path, source, offset, replace, true);
+            items.sort_by(|left, right| left.sort.cmp(&right.sort));
+            return CompletionReply {
+                items,
+                is_incomplete: true,
+            };
+        }
+        return CompletionReply {
+            items: Vec::new(),
+            is_incomplete: false,
+        };
     };
-    if let Some(mut items) = complete_alias(path, offset, &tokens) {
+    if let Some(mut items) = complete_alias(path, offset, &tokens, cache, open) {
         items.sort_by(|left, right| left.sort.cmp(&right.sort));
-        return items;
+        return CompletionReply {
+            items,
+            is_incomplete: false,
+        };
     }
     let partial = tokens.iter().find(|token| is_partial(token, offset));
     let cursor_idx = partial
@@ -76,38 +120,42 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
         .unwrap_or_else(|| tokens_before(&tokens, offset, None).len());
     let walked = walk_full(&tokens, cursor_idx, Some((source, offset)));
     if is_silent_trigger(source, &tokens, offset, cursor_idx, &walked, partial) {
-        return Vec::new();
+        return CompletionReply {
+            items: Vec::new(),
+            is_incomplete: false,
+        };
     }
     let replace = replace_span(source, offset, partial);
     let context = context_of(&tokens, cursor_idx, &walked, partial);
+    let is_incomplete = matches!(context, Context::ImportPath { .. });
     let mut items = match context {
         Context::None => Vec::new(),
         Context::TopDirectives => top_directives(replace),
         Context::PubDirectives => pub_directives(replace),
-        Context::ImportPath { quoted } => import_paths(path, replace, quoted),
+        Context::ImportPath { quoted } => import_paths(path, source, offset, replace, quoted),
         Context::ImportName {
             path: import,
             seen,
             closed,
-        } => import_names(path, &import, &seen, closed, replace),
+        } => import_names(path, &import, &seen, closed, replace, cache, open),
         Context::Type { vars } => {
             let module = parsed_module(source, path, offset);
-            type_names(path, module.as_ref(), &vars, replace)
+            type_names(path, module.as_ref(), &vars, replace, cache, open)
         }
         Context::InstanceClass { seen } => {
             let module = parsed_module(source, path, offset);
-            instance_classes(path, module.as_ref(), &seen, replace)
+            instance_classes(path, module.as_ref(), &seen, replace, cache, open)
         }
         Context::InstanceHead { vars } => {
             let module = parsed_module(source, path, offset);
-            type_names(path, module.as_ref(), &vars, replace)
+            type_names(path, module.as_ref(), &vars, replace, cache, open)
                 .into_iter()
                 .filter(|item| item.kind != CompletionKind::Class)
                 .collect()
         }
         Context::InstanceMethod { classes, seen } => {
             let module = parsed_module(source, path, offset);
-            instance_methods(path, module.as_ref(), &classes, &seen, replace)
+            instance_methods(path, module.as_ref(), &classes, &seen, replace, cache, open)
                 .into_iter()
                 .map(|mut item| {
                     item.insert = format!(".{}", item.label);
@@ -120,77 +168,85 @@ pub fn complete(source: &str, path: &Path, line: u32, character: u32) -> Vec<Com
             ctor,
             seen,
         } => {
-            let mut items = Vec::new();
-            for (name, detail) in record_fields(path, source, brace_open, ctor.as_deref(), &seen) {
+            let mut list = CompletionList::new();
+            for (name, detail) in record_fields(
+                path,
+                source,
+                brace_open,
+                ctor.as_deref(),
+                &seen,
+                sites,
+                cache,
+                open,
+            ) {
                 let insert = format!(".{name}");
-                push(
-                    &mut items,
-                    entry(
-                        &name,
-                        &insert,
-                        CompletionKind::Field,
-                        &detail,
-                        "",
-                        "0",
-                        replace,
-                    ),
-                );
+                list.push(entry(
+                    &name,
+                    &insert,
+                    CompletionKind::Field,
+                    &detail,
+                    "",
+                    "0",
+                    replace,
+                ));
             }
-            items
+            list.into_vec()
         }
         Context::RecordTarget { brace_open, seen } => {
-            let mut items = Vec::new();
-            for (ctor, detail) in record_targets(path, source, brace_open, &seen) {
-                push(
-                    &mut items,
-                    entry(
-                        &ctor,
-                        &ctor,
-                        CompletionKind::Constructor,
-                        &detail,
-                        "",
-                        "0",
-                        replace,
-                    ),
-                );
-            }
-            push(
-                &mut items,
-                entry(
-                    ">>",
-                    ">>",
-                    CompletionKind::Keyword,
-                    "update record fields",
+            let mut list = CompletionList::new();
+            for (ctor, detail) in record_targets(path, source, brace_open, &seen, cache, open) {
+                list.push(entry(
+                    &ctor,
+                    &ctor,
+                    CompletionKind::Constructor,
+                    &detail,
                     "",
-                    "1",
+                    "0",
                     replace,
-                ),
-            );
-            items
+                ));
+            }
+            list.push(entry(
+                ">>",
+                ">>",
+                CompletionKind::Keyword,
+                "update record fields",
+                "",
+                "1",
+                replace,
+            ));
+            list.into_vec()
         }
         Context::Word => {
             let module = parsed_module(source, path, offset);
-            let mut items = word_names(path, module.as_ref(), offset as u32, replace);
-            for (name, detail) in reader_fields(path, source, offset) {
+            let mut list = word_names(path, module.as_ref(), offset as u32, replace, cache, open);
+            for (name, detail) in reader_fields(
+                path,
+                source,
+                offset,
+                module.as_ref(),
+                sites,
+                cache,
+                open,
+            ) {
                 let label = format!("{name}>>");
-                push(
-                    &mut items,
-                    entry(
-                        &label,
-                        &label,
-                        CompletionKind::Field,
-                        &detail,
-                        "",
-                        "1",
-                        replace,
-                    ),
-                );
+                list.push(entry(
+                    &label,
+                    &label,
+                    CompletionKind::Field,
+                    &detail,
+                    "",
+                    "1",
+                    replace,
+                ));
             }
-            items
+            list.into_vec()
         }
     };
     items.sort_by(|left, right| left.sort.cmp(&right.sort));
-    items
+    CompletionReply {
+        items,
+        is_incomplete,
+    }
 }
 
 enum Context {

@@ -2664,7 +2664,7 @@ fn compile_roots_a_place_when_the_module_has_no_main() {
     // Module variable with inferred type + additional top-level statement both run in `ply$init`.
     temp.write(
         "src/Isle.ply",
-        ".use \"Face\" ping ;\n\n.def helper ( -- Unit ) ping ;\n\n.val offered ping ;\n.run helper drop ;\n",
+        ".use \"Face\" ping ;\n\n.def helper ( -- Unit ) ping ;\n\n.val offered ( Unit ) ping ;\n.run helper drop ;\n",
     );
     fs::remove_file(&mark).unwrap();
     compile(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
@@ -3086,7 +3086,7 @@ fn a_place_keeps_one_frame_stack_in_its_defining_module() {
         "src/Lib.ply",
         "\
 ..var base ( Num ) 10 ;
-..var count 0 ;
+..var count ( Num ) 0 ;
 ",
     );
     temp.write(

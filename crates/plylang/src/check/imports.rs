@@ -445,11 +445,17 @@ impl Checker {
             .first()
             .map(|known_module| known_module.origin.as_str())
             .unwrap_or("");
-        let surface = surface_names(origin, known);
+        let by_origin: HashMap<&str, &KnownModule> = known
+            .iter()
+            .map(|km| (km.origin.as_str(), km))
+            .collect();
+        let mut surfaces: HashMap<&str, (Vec<String>, HashSet<String>)> = HashMap::new();
+        let surface = cached_surface(origin, &by_origin, &mut surfaces).0.clone();
+        let surface_set = cached_surface(origin, &by_origin, &mut surfaces).1.clone();
         let mut noted = Vec::new();
         if let ImportKind::List(names) = &import.kind {
             for imported in names {
-                if surface.iter().any(|have| have == &imported.remote) {
+                if surface_set.contains(&imported.remote) {
                     continue;
                 }
                 let error = if noting {
@@ -489,7 +495,8 @@ impl Checker {
                 &local,
                 &remote,
                 import,
-                known,
+                &by_origin,
+                &mut surfaces,
                 &mut HashSet::new(),
             ) {
                 let error = if noting {
@@ -580,20 +587,21 @@ impl Checker {
     /// `local` is the spelling in the module being checked. A provider that
     /// renamed the name on its own import or re-export is followed by that remote.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn export_surface_name(
+    pub(super) fn export_surface_name<'k>(
         &mut self,
-        origin: &str,
+        origin: &'k str,
         name: &str,
         local: &str,
         asked: &str,
         import: &Import,
-        known: &[KnownModule],
+        by_origin: &HashMap<&'k str, &'k KnownModule>,
+        surfaces: &mut HashMap<&'k str, (Vec<String>, HashSet<String>)>,
         seen: &mut HashSet<(String, String)>,
     ) -> Result<(), Diagnostic> {
         if !seen.insert((origin.to_string(), name.to_string())) {
             return Err(self.import_missing(import, asked));
         }
-        let Some(known_module) = known_at(known, origin) else {
+        let Some(known_module) = by_origin.get(origin).copied() else {
             return Err(self.import_missing(import, asked));
         };
         let module = &known_module.module;
@@ -610,10 +618,22 @@ impl Checker {
             let Some(remote) = child.remote_of(name) else {
                 continue;
             };
-            if !surface_names(dep, known).iter().any(|have| have == remote) {
+            if !cached_surface(dep.as_str(), by_origin, surfaces)
+                .1
+                .contains(remote)
+            {
                 continue;
             }
-            return self.export_surface_name(dep, remote, local, asked, import, known, seen);
+            return self.export_surface_name(
+                dep.as_str(),
+                remote,
+                local,
+                asked,
+                import,
+                by_origin,
+                surfaces,
+                seen,
+            );
         }
         if name_on_surface(module, name) {
             for (index, child) in module.imports.iter().enumerate() {
@@ -626,10 +646,22 @@ impl Checker {
                 let Some(remote) = child.remote_of(name) else {
                     continue;
                 };
-                if !surface_names(dep, known).iter().any(|have| have == remote) {
+                if !cached_surface(dep.as_str(), by_origin, surfaces)
+                    .1
+                    .contains(remote)
+                {
                     continue;
                 }
-                return self.export_surface_name(dep, remote, local, asked, import, known, seen);
+                return self.export_surface_name(
+                    dep.as_str(),
+                    remote,
+                    local,
+                    asked,
+                    import,
+                    by_origin,
+                    surfaces,
+                    seen,
+                );
             }
         }
         Err(self.import_missing(import, asked))
@@ -1298,9 +1330,7 @@ pub(super) fn instance_key(known_module: &KnownModule) -> String {
 }
 
 pub(super) fn module_has_public(module: &Module, name: &str) -> bool {
-    crate::surface::own_public_names(module)
-        .iter()
-        .any(|have| have == name)
+    name_on_surface(module, name) && crate::surface::defines(module, name)
 }
 
 /// `name` is on the surface an importer can ask for. A list that omits it is closed.
@@ -1326,26 +1356,42 @@ pub(super) fn type_is_public(module: &Module, name: &str) -> bool {
     }
 }
 
-/// Names of `origin` an importer can ask for. That is the `@` list.
-pub(super) fn surface_names(origin: &str, known: &[KnownModule]) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stack = HashSet::new();
-    collect_surface(origin, known, &mut names, &mut seen, &mut stack);
-    names
+/// Cached names of `origin` an importer can ask for, computed once per origin.
+pub(super) fn cached_surface<'k, 'm>(
+    origin: &'k str,
+    by_origin: &HashMap<&'k str, &'k KnownModule>,
+    cache: &'m mut HashMap<&'k str, (Vec<String>, HashSet<String>)>,
+) -> &'m (Vec<String>, HashSet<String>) {
+    if !cache.contains_key(origin) {
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = HashSet::new();
+        collect_surface_cached(origin, by_origin, cache, &mut names, &mut seen, &mut stack);
+        cache.insert(origin, (names, seen));
+    }
+    cache.get(origin).expect("inserted above")
 }
 
-pub(super) fn collect_surface(
-    origin: &str,
-    known: &[KnownModule],
+fn collect_surface_cached<'k>(
+    origin: &'k str,
+    by_origin: &HashMap<&'k str, &'k KnownModule>,
+    cache: &mut HashMap<&'k str, (Vec<String>, HashSet<String>)>,
     names: &mut Vec<String>,
     seen: &mut HashSet<String>,
-    stack: &mut HashSet<String>,
+    stack: &mut HashSet<&'k str>,
 ) {
-    if !stack.insert(origin.to_string()) {
+    if let Some((cached_names, _)) = cache.get(origin) {
+        for name in cached_names {
+            if seen.insert(name.clone()) {
+                names.push(name.clone());
+            }
+        }
         return;
     }
-    let Some(known_module) = known_at(known, origin) else {
+    if !stack.insert(origin) {
+        return;
+    }
+    let Some(known_module) = by_origin.get(origin).copied() else {
         stack.remove(origin);
         return;
     };
@@ -1368,7 +1414,19 @@ pub(super) fn collect_surface(
         };
         let mut dep_names = Vec::new();
         let mut dep_seen = HashSet::new();
-        collect_surface(dep, known, &mut dep_names, &mut dep_seen, stack);
+        collect_surface_cached(
+            dep.as_str(),
+            by_origin,
+            cache,
+            &mut dep_names,
+            &mut dep_seen,
+            stack,
+        );
+        if stack.is_empty() || !stack.contains(dep.as_str()) {
+            cache
+                .entry(dep.as_str())
+                .or_insert_with(|| (dep_names.clone(), dep_seen));
+        }
         for (_, exported) in child.bindings(&dep_names) {
             if seen.insert(exported.clone()) {
                 names.push(exported);

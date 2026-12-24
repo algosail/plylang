@@ -6,8 +6,9 @@
 //! A word bound by `#` stays in the file that defines it unless that name is
 //! also in the list. A file with no list publishes no names.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::ast::{
     scheme_string, type_string, Class, Data, Def, Exports, Instance, Item, MethodImpl, Module,
@@ -55,12 +56,23 @@ pub(crate) fn inline_method_word(instance: &Instance, method: &str) -> String {
     out
 }
 
+#[derive(Clone)]
 pub enum Found {
     Data(Data),
     Synonym(Synonym),
     Def(Def),
     Class(Class),
     Var(Var),
+}
+
+/// One exported symbol resolved in a single pass over the re-export graph.
+/// `name` is the published spelling in the queried module (after any re-export rename/alias);
+/// `origin_name` is the declaration's own name in its defining module.
+#[derive(Clone)]
+pub struct ExportedItem {
+    pub name: String,
+    pub origin_name: String,
+    pub found: Option<Found>,
 }
 
 /// `true` when this file declares `name` as a type, constructor, synonym,
@@ -232,6 +244,7 @@ fn push(names: &mut Vec<String>, seen: &mut HashSet<String>, name: String) {
 }
 
 type Load<'a> = dyn FnMut(&Path, &str) -> Option<(PathBuf, Module)> + 'a;
+type LoadArc<'a> = dyn FnMut(&Path, &str) -> Option<(PathBuf, Arc<Module>)> + 'a;
 
 /// Names on this module's `@` list.
 pub fn public_names(module: &Module) -> Vec<String> {
@@ -246,6 +259,207 @@ pub fn public_names(module: &Module) -> Vec<String> {
         }
         Exports::Closed => Vec::new(),
     }
+}
+
+/// All published items of `module`, including re-exports, collected in a single
+/// traversal of the re-export graph (visiting each module at most once).
+pub fn public_exports_deep(
+    module: &Module,
+    from: &Path,
+    load: &mut LoadArc<'_>,
+) -> Vec<ExportedItem> {
+    let mut memo: HashMap<PathBuf, Vec<ExportedItem>> = HashMap::new();
+    let mut stack: HashSet<PathBuf> = HashSet::new();
+    collect_public_exports(module, from, load, &mut memo, &mut stack)
+}
+
+fn collect_public_exports(
+    module: &Module,
+    from: &Path,
+    load: &mut LoadArc<'_>,
+    memo: &mut HashMap<PathBuf, Vec<ExportedItem>>,
+    stack: &mut HashSet<PathBuf>,
+) -> Vec<ExportedItem> {
+    let key = from.to_path_buf();
+    if let Some(cached) = memo.get(&key) {
+        return cached.clone();
+    }
+    if !stack.insert(key.clone()) {
+        return Vec::new();
+    }
+    let own = own_found_map(module);
+    let mut exports: Vec<ExportedItem> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    if let Exports::List(list) = &module.exports {
+        for item in &list.names {
+            if by_name.contains_key(&item.name) {
+                continue;
+            }
+            let found = own.get(&item.name).cloned();
+            if found.is_none() {
+                unresolved.push(item.name.clone());
+            }
+            let idx = exports.len();
+            by_name.insert(item.name.clone(), idx);
+            exports.push(ExportedItem {
+                name: item.name.clone(),
+                origin_name: item.name.clone(),
+                found,
+            });
+        }
+    }
+    for import in &module.imports {
+        if import.reexport {
+            let Some((file, provider)) = load(from, &import.path) else {
+                continue;
+            };
+            let dep_exports = collect_public_exports(&provider, &file, load, memo, stack);
+            let dep_names: Vec<String> = dep_exports.iter().map(|item| item.name.clone()).collect();
+            let dep_by_name: HashMap<&str, &ExportedItem> = dep_exports
+                .iter()
+                .map(|item| (item.name.as_str(), item))
+                .collect();
+            for (remote, exported) in import.bindings(&dep_names) {
+                let Some(dep_item) = dep_by_name.get(remote.as_str()) else {
+                    continue;
+                };
+                if let Some(&idx) = by_name.get(&exported) {
+                    if exports[idx].found.is_none() && dep_item.found.is_some() {
+                        exports[idx].origin_name = dep_item.origin_name.clone();
+                        exports[idx].found = dep_item.found.clone();
+                    }
+                } else {
+                    let idx = exports.len();
+                    by_name.insert(exported.clone(), idx);
+                    exports.push(ExportedItem {
+                        name: exported,
+                        origin_name: dep_item.origin_name.clone(),
+                        found: dep_item.found.clone(),
+                    });
+                }
+            }
+        } else if !unresolved.is_empty() {
+            let matching: Vec<(String, String)> = unresolved
+                .iter()
+                .filter_map(|name| {
+                    let idx = *by_name.get(name)?;
+                    if exports[idx].found.is_some() {
+                        return None;
+                    }
+                    let remote = import.remote_of(name)?;
+                    Some((name.clone(), remote.to_string()))
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            let Some((file, provider)) = load(from, &import.path) else {
+                continue;
+            };
+            let dep_exports = collect_public_exports(&provider, &file, load, memo, stack);
+            let dep_by_name: HashMap<&str, &ExportedItem> = dep_exports
+                .iter()
+                .map(|item| (item.name.as_str(), item))
+                .collect();
+            for (name, remote) in matching {
+                if let Some(dep_item) = dep_by_name.get(remote.as_str()) {
+                    if let Some(&idx) = by_name.get(&name) {
+                        if exports[idx].found.is_none() && dep_item.found.is_some() {
+                            exports[idx].origin_name = dep_item.origin_name.clone();
+                            exports[idx].found = dep_item.found.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stack.remove(&key);
+    memo.insert(key, exports.clone());
+    exports
+}
+
+fn own_found_map(module: &Module) -> HashMap<String, Found> {
+    let mut map = HashMap::new();
+    let Exports::List(list) = &module.exports else {
+        return map;
+    };
+    let listed: HashSet<&str> = list.names.iter().map(|n| n.name.as_str()).collect();
+    for item in &module.items {
+        match item {
+            Item::Data(data) if listed.contains(data.name.as_str()) => {
+                map.entry(data.name.clone())
+                    .or_insert_with(|| Found::Data(data.clone()));
+            }
+            Item::Synonym(synonym) if listed.contains(synonym.name.as_str()) => {
+                map.entry(synonym.name.clone())
+                    .or_insert_with(|| Found::Synonym(synonym.clone()));
+            }
+            Item::Def(def) if listed.contains(def.name.as_str()) => {
+                map.entry(def.name.clone())
+                    .or_insert_with(|| Found::Def(def.clone()));
+            }
+            Item::Var(var) if listed.contains(var.name.as_str()) => {
+                map.entry(var.name.clone())
+                    .or_insert_with(|| Found::Var(var.clone()));
+            }
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &term.node {
+                        TermNode::LocalDef(def) if listed.contains(def.name.as_str()) => {
+                            map.entry(def.name.clone())
+                                .or_insert_with(|| Found::Def((**def).clone()));
+                        }
+                        TermNode::VarDecl {
+                            name: vname,
+                            name_span,
+                            ty: Some(ty),
+                            mutable,
+                            doc,
+                        } if listed.contains(vname.as_str()) => {
+                            map.entry(vname.clone()).or_insert_with(|| {
+                                Found::Var(Var {
+                                    doc: doc.clone(),
+                                    name: vname.clone(),
+                                    name_span: *name_span,
+                                    ty: ty.clone(),
+                                    mutable: *mutable,
+                                    span: term.span,
+                                })
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Item::Class(class) if listed.contains(class.name.as_str()) => {
+                map.entry(class.name.clone())
+                    .or_insert_with(|| Found::Class(class.clone()));
+            }
+            _ => {}
+        }
+    }
+    for item in &module.items {
+        if let Item::Data(data) = item {
+            if !data.opaque {
+                for ctor in &data.ctors {
+                    if listed.contains(ctor.name.as_str()) {
+                        map.entry(ctor.name.clone())
+                            .or_insert_with(|| Found::Data(data.clone()));
+                    }
+                }
+            }
+        }
+        if let Item::Class(class) = item {
+            for method in &class.methods {
+                if listed.contains(method.name.as_str()) {
+                    map.entry(method.name.clone())
+                        .or_insert_with(|| Found::Class(class.clone()));
+                }
+            }
+        }
+    }
+    map
 }
 
 /// All names published by this module, including names from `"Mod" @` and `"Mod" ( ... ) @` re-exports.

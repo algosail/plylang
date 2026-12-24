@@ -2865,7 +2865,7 @@ fn top_level_exec_and_module_variable_readiness() {
     // Top-level exec initializes annotated & inferred vars, calls words, mutates vars, ends empty.
     let source = "\
 .foreign nadd ( Num Num -- Num ) ;
-.var counter 10 ;
+.var counter ( Num ) 10 ;
 .var limit ( Num ) 20 ;
 
 .def bump ( Num -- ) counter nadd .counter = ;
@@ -2874,15 +2874,7 @@ fn top_level_exec_and_module_variable_readiness() {
 .run counter limit nadd .counter = ;
 ";
     let module = parse(source, ParseMode::Source).unwrap();
-    let checked = super::check_with_imports(&module, &[]).unwrap();
-    assert!(
-        checked
-            .var_types
-            .iter()
-            .any(|(name, ty)| name == "counter" && ty == "Num"),
-        "{:?}",
-        checked.var_types
-    );
+    let _checked = super::check_with_imports(&module, &[]).unwrap();
 
     // Top-level exec leaving a value on the stack fails.
     err(".run 1 2 ;", "type mismatch: expected ., found . Num Num");
@@ -2897,22 +2889,22 @@ fn top_level_exec_and_module_variable_readiness() {
         "variable base is not ready",
     );
     err_code(
-        ".var early later ;\n.var later 1 ;",
+        ".var early ( Num ) later ;\n.var later ( Num ) 1 ;",
         "PL0134",
         "variable later is not ready",
     );
     err_code(
-        ".def getLater ( -- Num ) later ;\n.var early getLater ;\n.var later 1 ;",
+        ".def getLater ( -- Num ) later ;\n.var early ( Num ) getLater ;\n.var later ( Num ) 1 ;",
         "PL0134",
         "variable later is not ready",
     );
     err_code(
-        ".foreign nadd ( Num Num -- Num ) ;\n.run 1 later nadd drop ;\n.var later 1 ;",
+        ".foreign nadd ( Num Num -- Num ) ;\n.run 1 later nadd drop ;\n.var later ( Num ) 1 ;",
         "PL0134",
         "variable later is not ready",
     );
     err_code(
-        ".run 1 .x = ;\n.var x 0 ;",
+        ".run 1 .x = ;\n.var x ( Num ) 0 ;",
         "PL0134",
         "variable x is not ready",
     );
@@ -3201,12 +3193,12 @@ fn val_immutability_and_var_mutability() {
     // Module-level `.val` is readable in words and `.run`, while `.var` is also mutable.
     ok("\
 .val limit ( Num ) 10 ;
-.val inferred 20 ;
+.val extra ( Num ) 20 ;
 .var count ( Num ) 0 ;
-.var inferredVar 1 ;
+.var other ( Num ) 1 ;
 
-.def readAll ( -- Num Num Num Num ) limit inferred count inferredVar ;
-.def writeVars ( Num -- ) dup .count = .inferredVar = ;
+.def readAll ( -- Num Num Num Num ) limit extra count other ;
+.def writeVars ( Num -- ) dup .count = .other = ;
 
 .run 5 writeVars ;
 .run limit .count = ;
@@ -3222,14 +3214,14 @@ fn val_immutability_and_var_mutability() {
   x ;
 ");
 
-    // Assigning to a module-level `.val` (annotated or inferred) fails with PL0155.
+    // Assigning to a module-level `.val` fails with PL0155.
     err_code(
         ".val theme ( Str ) \"dark\" ;\n.def setTheme ( Str -- ) .theme = ;\n",
         "PL0155",
         "cannot assign to immutable .val theme",
     );
     err_code(
-        ".val answer 42 ;\n.def setAnswer ( Num -- ) .answer = ;\n",
+        ".val answer ( Num ) 42 ;\n.def setAnswer ( Num -- ) .answer = ;\n",
         "PL0155",
         "cannot assign to immutable .val answer",
     );

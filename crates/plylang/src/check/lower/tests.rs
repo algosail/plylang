@@ -2052,7 +2052,7 @@ fn javascript_runs_a_place() {
 
 .def seed ( -- Num ) base ;
 
-.val scale seed ;
+.val scale ( Num ) seed ;
 
 .def bumped ( -- Num )
   base 1 nadd dup .base =
@@ -2495,7 +2495,7 @@ fn javascript_runs_module_mutable_variables() {
 .foreign nadd ( Num Num -- Num ) ;
 .foreign nmul ( Num Num -- Num ) ;
 
-.var counter 0 ;
+.var counter ( Num ) 0 ;
 .var step ( Num ) 10 ;
 
 .def inc ( -- Num )
@@ -2940,7 +2940,7 @@ fn javascript_runs_top_level_code_in_source_order() {
 
 .run "step-1" record ;
 
-.var x 10 ;
+.var x ( Num ) 10 ;
 .run x recordNum ;
 
 .def bumpX ( Num -- ) x nadd .x = ;

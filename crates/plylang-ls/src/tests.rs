@@ -1695,3 +1695,109 @@ fn completes_local_variables_and_instance_method_dot_without_double_dot() {
 
     stop_server(client, handle);
 }
+
+#[test]
+fn completion_cache_tracks_open_buffer_edits_and_disk_reverts() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("plylang-ls-cache-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        "{\n  \"ply\": { \"language\": 3, \"source\": \"src\", \"out\": \"dist\" }\n}\n",
+    )
+    .unwrap();
+    let lib_v1 = "..def alpha ( Int -- Int ) dup drop ;\n";
+    let lib_v2 = "..def alpha ( Int -- Int ) dup drop ;\n..def beta ( Int -- Int ) dup drop ;\n";
+    let app = ".use \"Lib\" .L ;\n\n.def go ( Int -- Int )\n  L/\n;\n";
+    std::fs::write(root.join("src/Lib.ply"), lib_v1).unwrap();
+    std::fs::write(root.join("src/App.ply"), app).unwrap();
+    let lib_uri = url::Url::from_file_path(root.join("src/Lib.ply"))
+        .unwrap()
+        .to_string();
+    let app_uri = url::Url::from_file_path(root.join("src/App.ply"))
+        .unwrap()
+        .to_string();
+
+    let (client, handle, _) = start_server();
+    for (uri, text) in [(&lib_uri, lib_v1), (&app_uri, app)] {
+        client
+            .sender
+            .send(Message::Notification(Notification {
+                method: "textDocument/didOpen".to_string(),
+                params: json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "ply",
+                        "version": 1,
+                        "text": text,
+                    }
+                }),
+            }))
+            .unwrap();
+        let _ = drain_diagnostics(&client);
+    }
+
+    let ask_completion = |id: i32| -> Vec<String> {
+        client
+            .sender
+            .send(Message::Request(Request {
+                id: RequestId::from(id),
+                method: "textDocument/completion".to_string(),
+                params: json!({
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": 3, "character": 4 },
+                }),
+            }))
+            .unwrap();
+        loop {
+            let msg = client
+                .receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("completion response");
+            if let Message::Response(res) = msg {
+                if res.id == RequestId::from(id) {
+                    return res.result.unwrap()["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|i| i["label"].as_str().unwrap().to_string())
+                        .collect();
+                }
+            }
+        }
+    };
+
+    assert_eq!(ask_completion(2), vec!["alpha"]);
+
+    // Edit Lib.ply in memory and immediately request completion in App.ply.
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "textDocument/didChange".to_string(),
+            params: json!({
+                "textDocument": { "uri": lib_uri, "version": 2 },
+                "contentChanges": [{ "text": lib_v2 }],
+            }),
+        }))
+        .unwrap();
+    assert_eq!(ask_completion(3), vec!["alpha", "beta"]);
+    let _ = drain_diagnostics(&client);
+
+    // Closing Lib.ply reverts completions to disk contents (`lib_v1`).
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "textDocument/didClose".to_string(),
+            params: json!({ "textDocument": { "uri": lib_uri } }),
+        }))
+        .unwrap();
+    let _ = drain_diagnostics(&client);
+    assert_eq!(ask_completion(4), vec!["alpha"]);
+
+    stop_server(client, handle);
+    let _ = std::fs::remove_dir_all(&root);
+}

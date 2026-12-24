@@ -130,9 +130,9 @@ fn parses_classes_and_instances_with_inline_quotes_and_newtype_forward() {
 #[test]
 fn parses_words_local_defs_local_types_vars_and_first_class_match() {
     let source = "\
-.var counter 0 ;
+.var counter ( Num ) 0 ;
 .var opt ( Maybe Num ) Nothing ;
-.val answer 42 ;
+.val answer ( Num ) 42 ;
 .run 1 Just .opt = ;
 .run 10 .Mod/counter = ;
 .def incA ( Num -- Num ) 1 add ;
@@ -153,6 +153,9 @@ fn parses_words_local_defs_local_types_vars_and_first_class_match() {
     assert!(module.items.iter().any(|i| matches!(i, Item::Def(d) if d.name == "nop" && d.has_body && d.body.is_empty())));
     // Stack-computed `incC` sits inside `Item::Exec` as `TermNode::LocalDef`.
     assert!(module.top_defs().iter().any(|d| d.name == "incC" && d.from_stack));
+    assert_eq!(err(".val answer 42 ;", ParseMode::Source), "expected '('");
+    assert_eq!(err(".var counter 0 ;", ParseMode::Source), "expected '('");
+    assert_eq!(err("..val answer 42 ;", ParseMode::Source), "expected '('");
     assert_eq!(module.top_var_decls().len(), 3);
 
     // Check local declarations inside `intercalate`.
