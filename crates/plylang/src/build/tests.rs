@@ -3919,10 +3919,32 @@ fn diagnostics_include_stack_dump_fields_hint_duplicate_package_and_stable_insta
     let err = build(&priv_pkg.0).unwrap_err();
     assert_eq!(err.code, "PL0132", "{}", err.render());
     assert!(
-        err.render().contains("hint: import User (or its constructor MkUser)"),
+        err.render().contains("hint: User is declared ..opaque"),
         "{}",
         err.render()
     );
+
+    // 2b. Public ..data fields work through a type alias without importing the underlying record,
+    // and qualified `.use "..." .C ;` works for both field access and `{ ... } C/Context` construction.
+    let alias_pkg = Temp::new("alias-and-qualified-fields");
+    alias_pkg.write("package.json", &package_json(""));
+    alias_pkg.write(
+        "src/Context.ply",
+        "..data Context a .env Str .state a ;\n",
+    );
+    alias_pkg.write(
+        "src/Session.ply",
+        ".use \"Context\" Context ;\n..alias AppCtx = (Context Num) ;\n..def makeCtx ( -- AppCtx ) \"prod\" 7 Context ;\n",
+    );
+    alias_pkg.write(
+        "src/Page.ply",
+        ".use \"Session\" AppCtx makeCtx ;\n..def readEnv ( AppCtx -- Str ) env>> ;\n..def bump ( -- AppCtx ) makeCtx { \"stage\" .env 9 .state } >> ;\n",
+    );
+    alias_pkg.write(
+        "src/Qual.ply",
+        ".use \"Context\" .C ;\n..def buildAndRead ( -- Str ) { \"dev\" .env 1 .state } C/Context env>> ;\n",
+    );
+    build(&alias_pkg.0).expect("alias and qualified field access should build cleanly");
 
     // 3. Duplicate npm package detection (PL0151).
     let dup = Temp::new("duplicate-npm-pkg");

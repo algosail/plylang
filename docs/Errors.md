@@ -1037,9 +1037,9 @@ Fix: list `NAME`, or stop mentioning it in what this module publishes. A type im
 
 `fields of NAME are private`
 
-`name>>` or `>>name` read a field of `NAME`, and the constructor of `NAME` is not in scope. Listing the type name does not list a constructor whose name differs.
+`name>>` or `>>name` accessed a field of `NAME`, whose constructors and fields are not exported (for example, `NAME` is declared `..opaque`).
 
-Fix: import the constructor, or use a word this module published for that value. In the file that declares `NAME`, the constructor is in scope.
+Fix: use a word published by the module that defines `NAME`, or declare `NAME` as `..data` if its fields are meant to be public. In the file that declares `NAME`, its fields are always accessible.
 
 ## PL0133
 

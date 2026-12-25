@@ -101,7 +101,7 @@ impl Checker {
 
 
     pub(super) fn install_data(&mut self, data: &crate::ast::Data) -> Result<(), Diagnostic> {
-        self.add_data(data, None, "", data.name_span)
+        self.add_data(data, None, "", None, data.name_span)
     }
 
     /// `only` selects constructor words. `None` exports every constructor and
@@ -114,6 +114,7 @@ impl Checker {
         data: &crate::ast::Data,
         only: Option<&HashSet<String>>,
         origin: &str,
+        provider: Option<&Module>,
         span: Span,
     ) -> Result<(), Diagnostic> {
         if self.builtin_types.contains(&data.name) {
@@ -191,11 +192,16 @@ impl Checker {
                 self.export_word(&ctor.name, scheme.clone(), word_span)?;
                 self.note_ctor(&data.name, &ctor.name, fields.len());
             }
+            let public = match provider {
+                Some(module) => ctor_is_public(module, data, &ctor.name),
+                None => !data.opaque,
+            };
             ctors.push(CtorInfo {
                 name: ctor.name.clone(),
                 names: ctor.fields.iter().map(|field| field.name.clone()).collect(),
                 fields,
                 word: Some(scheme),
+                public,
             });
         }
         self.datas.insert(
@@ -204,6 +210,7 @@ impl Checker {
                 params,
                 ctors,
                 newtype: data.newtype,
+                opaque: data.opaque,
                 origin: origin.to_string(),
             },
         );
@@ -307,6 +314,14 @@ impl Checker {
         }
     }
 
+    /// True when any visible constructor spelling (unqualified, qualified, or renamed)
+    /// builds `type_name` with canonical constructor name `ctor`.
+    pub(super) fn has_open_ctor(&self, type_name: &str, ctor: &str) -> bool {
+        self.ctor_words
+            .iter()
+            .any(|(local, word)| word.type_name == type_name && self.canonical(local) == ctor)
+    }
+
     pub(super) fn export_ctors_named(
         &mut self,
         provider: &Module,
@@ -322,7 +337,7 @@ impl Checker {
             }
         } else {
             let none = HashSet::new();
-            self.add_data(data, Some(&none), origin, span)?;
+            self.add_data(data, Some(&none), origin, Some(provider), span)?;
         }
         let stored = self
             .datas
@@ -427,7 +442,13 @@ impl Checker {
                     if !type_is_public(&known_module.module, &data.name) {
                         continue;
                     }
-                    self.add_data(data, Some(&none), &known_module.origin, import.span)?;
+                    self.add_data(
+                        data,
+                        Some(&none),
+                        &known_module.origin,
+                        Some(&known_module.module),
+                        import.span,
+                    )?;
                 }
             }
         }
@@ -1354,6 +1375,10 @@ pub(super) fn type_is_public(module: &Module, name: &str) -> bool {
         Exports::List(list) => list.has(name),
         Exports::Closed => false,
     }
+}
+
+pub(super) fn ctor_is_public(module: &Module, data: &crate::ast::Data, ctor_name: &str) -> bool {
+    !data.opaque && type_is_public(module, ctor_name)
 }
 
 /// Cached names of `origin` an importer can ask for, computed once per origin.

@@ -77,6 +77,7 @@ pub struct ProductDecl {
     /// names that every constructor has, with the same type.
     pub fields: Vec<(String, Type)>,
     pub ctors: Vec<(String, Vec<(String, Type)>)>,
+    pub opaque: bool,
 }
 
 #[derive(Clone)]
@@ -90,6 +91,7 @@ pub struct SynonymDecl {
 pub struct ModuleFields {
     pub products: Vec<ProductDecl>,
     pub synonyms: Vec<SynonymDecl>,
+    pub imports: Vec<String>,
     stamp: FileStamp,
 }
 
@@ -283,9 +285,15 @@ impl WorkspaceCache {
         }
         let module = parse_file(&canon, open)?;
         let (products, synonyms) = extract_module_fields(&module);
+        let imports = module
+            .imports
+            .iter()
+            .map(|imp| imp.path.clone())
+            .collect();
         let entry = Arc::new(ModuleFields {
             products,
             synonyms,
+            imports,
             stamp,
         });
         self.fields.insert(canon, Arc::clone(&entry));
@@ -333,6 +341,7 @@ pub fn extract_module_fields(module: &Module) -> (Vec<ProductDecl>, Vec<SynonymD
                     params: data.params.clone(),
                     fields,
                     ctors,
+                    opaque: data.opaque,
                 });
             }
             Item::Synonym(synonym) => {

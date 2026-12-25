@@ -300,6 +300,8 @@ pub(super) struct CtorInfo {
     pub(super) names: Vec<Option<String>>,
     /// Constructor word.
     pub(super) word: Option<SemScheme>,
+    /// True when this constructor and its fields are exported by the declaring module.
+    pub(super) public: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +309,8 @@ pub(super) struct DataType {
     pub(super) params: Vec<TyId>,
     pub(super) ctors: Vec<CtorInfo>,
     pub(super) newtype: bool,
+    /// True when declared `..opaque` (constructors and fields stay private to the declaring module).
+    pub(super) opaque: bool,
     /// File that declared the type. Empty for a type in the module being checked.
     pub(super) origin: String,
 }

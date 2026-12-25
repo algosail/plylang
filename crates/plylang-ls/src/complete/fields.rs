@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 use plylang::ast::{Item, Module, Scheme, Stack, StackEffect, StackTail, Type};
 use plylang::lexer::tokenize;
@@ -604,20 +604,40 @@ fn field_env_from(
         };
     };
     let (mut products, mut synonyms) = extract_module_fields(module);
-    for import in &module.imports {
-        if let Some(file) = cache.resolve_provider(path, &import.path) {
-            if let Some(dep_fields) = cache.fields_of(&file, open) {
-                for product in &dep_fields.products {
-                    if !products.iter().any(|have| have.name == product.name) {
-                        products.push(product.clone());
-                    }
-                }
-                for synonym in &dep_fields.synonyms {
-                    if !synonyms.iter().any(|have| have.name == synonym.name) {
-                        synonyms.push(synonym.clone());
-                    }
-                }
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<(PathBuf, String)> = module
+        .imports
+        .iter()
+        .map(|imp| (path.to_path_buf(), imp.path.clone()))
+        .collect();
+    while let Some((from, import_path)) = queue.pop_front() {
+        if visited.len() >= 64 {
+            break;
+        }
+        let Some(file) = cache.resolve_provider(&from, &import_path) else {
+            continue;
+        };
+        if !visited.insert(file.clone()) {
+            continue;
+        }
+        let Some(dep_fields) = cache.fields_of(&file, open) else {
+            continue;
+        };
+        for product in &dep_fields.products {
+            if product.opaque {
+                continue;
             }
+            if !products.iter().any(|have| have.name == product.name) {
+                products.push(product.clone());
+            }
+        }
+        for synonym in &dep_fields.synonyms {
+            if !synonyms.iter().any(|have| have.name == synonym.name) {
+                synonyms.push(synonym.clone());
+            }
+        }
+        for child_import in &dep_fields.imports {
+            queue.push_back((file.clone(), child_import.clone()));
         }
     }
     FieldEnv { products, synonyms }

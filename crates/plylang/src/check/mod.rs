@@ -1681,6 +1681,7 @@ impl Checker {
                 names: ctor.fields.iter().map(|f| f.name.clone()).collect(),
                 fields,
                 word: Some(scheme),
+                public: !data.opaque,
             });
         }
         self.datas.insert(
@@ -1689,6 +1690,7 @@ impl Checker {
                 params,
                 ctors,
                 newtype: data.newtype,
+                opaque: data.opaque,
                 origin: String::new(),
             },
         );

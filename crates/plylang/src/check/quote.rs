@@ -961,6 +961,32 @@ impl Checker {
         Ok(())
     }
 
+    fn ctor_fields_open(&self, data: &super::DataType, ctor: &super::CtorInfo) -> bool {
+        data.origin.is_empty() || ctor.public
+    }
+
+    fn fields_private_error(
+        &self,
+        span: Span,
+        data_name: &str,
+        data: &super::DataType,
+        ctor: &super::CtorInfo,
+    ) -> Diagnostic {
+        let hint = if data.opaque {
+            format!(
+                "hint: {} is declared ..opaque; its fields are only accessible inside its defining module",
+                data_name
+            )
+        } else {
+            format!(
+                "hint: export {} from its declaring module to access its fields",
+                ctor.name
+            )
+        };
+        self.error(span, Error::FieldsPrivate(data_name.to_string()))
+            .with_note(hint)
+    }
+
     /// Field `name`, or `None` when `ty` is not a data type.
     /// `ctor` reads that constructor only. Without it, the field must be on
     /// every constructor with one type.
@@ -983,12 +1009,8 @@ impl Checker {
         }
         if let Some(ctor_name) = ctor {
             if let Some(ctor) = data.ctors.iter().find(|item| item.name == ctor_name) {
-                if self.constructor_open(&data_name, &ctor.name).is_err() {
-                    let hint = format!(
-                        "hint: import {} (or its constructor {}) to access its fields",
-                        data_name, ctor.name
-                    );
-                    return Err(self.error(span, Error::FieldsPrivate(data_name)).with_note(hint));
+                if !self.ctor_fields_open(&data, ctor) {
+                    return Err(self.fields_private_error(span, &data_name, &data, ctor));
                 }
                 let Some(index) = ctor
                     .names
@@ -1009,12 +1031,8 @@ impl Checker {
         }
         if data.ctors.len() == 1 {
             let ctor = &data.ctors[0];
-            if self.constructor_open(&data_name, &ctor.name).is_err() {
-                let hint = format!(
-                    "hint: import {} (or its constructor {}) to access its fields",
-                    data_name, ctor.name
-                );
-                return Err(self.error(span, Error::FieldsPrivate(data_name)).with_note(hint));
+            if !self.ctor_fields_open(&data, ctor) {
+                return Err(self.fields_private_error(span, &data_name, &data, ctor));
             }
             let Some(index) = ctor
                 .names
@@ -1037,12 +1055,8 @@ impl Checker {
         }
         let mut shared = None;
         for ctor in &data.ctors {
-            if self.constructor_open(&data_name, &ctor.name).is_err() {
-                let hint = format!(
-                    "hint: import {} (or its constructor {}) to access its fields",
-                    data_name, ctor.name
-                );
-                return Err(self.error(span, Error::FieldsPrivate(data_name)).with_note(hint));
+            if !self.ctor_fields_open(&data, ctor) {
+                return Err(self.fields_private_error(span, &data_name, &data, ctor));
             }
             let Some(index) = ctor
                 .names
@@ -1130,14 +1144,8 @@ impl Checker {
         let Some(ctor) = data.ctors.iter().find(|item| item.name == canon).cloned() else {
             return Err(self.error(ctor_span, Error::UndefinedWord(name.to_string())));
         };
-        if self.constructor_open(&data_name, &ctor.name).is_err() {
-            let hint = format!(
-                "hint: import {} (or its constructor {}) to access its fields",
-                data_name, ctor.name
-            );
-            return Err(self
-                .error(ctor_span, Error::FieldsPrivate(data_name))
-                .with_note(hint));
+        if self.constructor_open(&data_name, name).is_err() {
+            return Err(self.fields_private_error(ctor_span, &data_name, &data, &ctor));
         }
         Ok((data_name, data, ctor))
     }

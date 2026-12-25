@@ -807,7 +807,7 @@ impl Checker {
                 }
                 let ctor = &data.ctors[0];
                 if local {
-                    if self.constructor_open(&data_name, &ctor.name).is_err() {
+                    if !self.has_open_ctor(&data_name, &ctor.name) {
                         return Err(self.error(
                             instance.span,
                             Error::NewtypeInstancePrivateCtor {

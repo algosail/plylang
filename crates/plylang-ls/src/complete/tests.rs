@@ -1421,3 +1421,59 @@ fn narrows_import_paths_after_slash_without_resetting_filter() {
     assert_eq!(lower_view.replace.start, 6);
     assert_eq!(lower_view.replace.end, 12);
 }
+
+#[test]
+fn completes_fields_through_transitive_alias_and_hides_opaque() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("plylang-transitive-alias-fields-{nanos}"));
+    let _cleanup = Cleanup(root.clone());
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{ "ply": { "source": "src", "out": "dist", "language": 3 } }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Context.ply"),
+        "..data Context a .env Str .state a ;\n..opaque Secret .token Str ;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Session.ply"),
+        ".use \"Context\" Context Secret ;\n..alias AppCtx = (Context Num) ;\n..alias AppSecret = Secret ;\n",
+    )
+    .unwrap();
+    let page = root.join("src/Page.ply");
+    let src = "\
+.use \"Session\" AppCtx AppSecret ;
+
+.def readCtx ( AppCtx -- AppCtx )
+  \"prod\" >>
+;
+
+.def readSecret ( AppSecret -- AppSecret )
+  \"x\" >>
+;
+";
+    fs::write(&page, src).unwrap();
+
+    // Public Context fields complete through AppCtx without importing Context.
+    let (line, character) = at(src, "\"prod\" >>");
+    let ctx_items = complete(src, &page, line, character);
+    let ctx_labels: Vec<&str> = ctx_items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(ctx_labels, vec!["env", "state"]);
+    let state = ctx_items.iter().find(|i| i.label == "state").unwrap();
+    assert_eq!(state.detail, "Num");
+
+    // Opaque Secret fields are NOT offered outside Context.ply.
+    let (sline, schar) = at(src, "\"x\" >>");
+    let secret_items = complete(src, &page, sline, schar);
+    assert!(
+        secret_items.is_empty(),
+        "opaque fields must not complete outside declaring module: {:?}",
+        secret_items.iter().map(|i| &i.label).collect::<Vec<_>>()
+    );
+}

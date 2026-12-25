@@ -1327,43 +1327,73 @@ fn a_public_scheme_cannot_mention_a_private_type() {
 }
 
 #[test]
-fn fields_stay_with_the_constructor() {
+fn fields_follow_data_opacity_not_constructor_import() {
+    // Defining module can always read fields of its own `..opaque` type.
     ok("..opaque Box a | Mk .one a .two a ;\n\n.def read ( a. (Box a) -- a ) one>> ;\n");
-    let provider = parse(
-        "..data Box a | Mk .one a .two a ;\n",
+
+    // External module CANNOT read fields of an `..opaque` type (PL0132).
+    let opaque_provider = parse(
+        "..opaque Box a | Mk .one a .two a ;\n",
         ParseMode::Source,
     )
     .unwrap();
-    let known = vec![super::KnownModule::new(
-        "Data/Box".to_string(),
-        provider.clone(),
+    let opaque_known = vec![super::KnownModule::new(
+        "Data/OpaqueBox".to_string(),
+        opaque_provider.clone(),
     )];
-    let hidden = parse(
-        ".use \"Data/Box\" Box ;\n\n.def read ( a. (Box a) -- a ) one>> ;\n",
+    let opaque_reader = parse(
+        ".use \"Data/OpaqueBox\" Box ;\n\n.def read ( a. (Box a) -- a ) one>> ;\n",
         ParseMode::Source,
     )
     .unwrap();
     let error = super::check_with_imports(
-        &hidden,
+        &opaque_reader,
         &[super::ResolvedImport {
-            provider: &provider,
-            import: &hidden.imports[0],
-            known: &known,
+            provider: &opaque_provider,
+            import: &opaque_reader.imports[0],
+            known: &opaque_known,
         }],
     )
     .unwrap_err();
     assert_eq!(error.message, "fields of Box are private");
-    let open = parse(
-        ".use \"Data/Box\" Box Mk ;\n\n.def read ( a. (Box a) -- a ) one>> ;\n",
+
+    // External module CAN read fields of a public `..data` type without importing its constructor.
+    let public_provider = parse(
+        "..data Box a | Mk .one a .two a ;\n",
+        ParseMode::Source,
+    )
+    .unwrap();
+    let public_known = vec![super::KnownModule::new(
+        "Data/Box".to_string(),
+        public_provider.clone(),
+    )];
+    let type_only = parse(
+        ".use \"Data/Box\" Box ;\n\n.def read ( a. (Box a) -- a ) one>> ;\n",
         ParseMode::Source,
     )
     .unwrap();
     super::check_with_imports(
-        &open,
+        &type_only,
         &[super::ResolvedImport {
-            provider: &provider,
-            import: &open.imports[0],
-            known: &known,
+            provider: &public_provider,
+            import: &type_only.imports[0],
+            known: &public_known,
+        }],
+    )
+    .unwrap();
+
+    // Qualified import `.use "Data/Box" .B ;` opens both field access and `{ ... } B/Mk` construction.
+    let qualified = parse(
+        ".use \"Data/Box\" .B ;\n\n.def makeAndRead ( -- Num ) { 1 .one 2 .two } B/Mk one>> ;\n",
+        ParseMode::Source,
+    )
+    .unwrap();
+    super::check_with_imports(
+        &qualified,
+        &[super::ResolvedImport {
+            provider: &public_provider,
+            import: &qualified.imports[0],
+            known: &public_known,
         }],
     )
     .unwrap();
