@@ -4058,6 +4058,67 @@ fn editor_local_imports_require_exact_case() {
     assert!(provider_file(&layout_path, "Ui/onlyiface").is_none());
 }
 
+#[test]
+fn qualified_regular_word_sharing_name_with_class_method_uses_its_own_constraint() {
+    let temp = Temp::new("qualified-word-vs-method");
+    temp.write(
+        "package.json",
+        r#"{"name":"app","version":"0.1.0","type":"module","ply":{"language":3}}"#,
+    );
+    temp.write(
+        "src/Alt.ply",
+        r#"
+..class Alt f
+  .alt ( a. (f a) (f a) -- (f a) )
+;
+"#,
+    );
+    temp.write(
+        "src/Attr.ply",
+        r#"
+..class HasAttr a
+  .attr ( a Str Str -- a )
+;
+
+..def alt ( a. HasAttr a => a Str -- a )
+  "alt" swap attr
+;
+"#,
+    );
+    temp.write(
+        "src/Main.ply",
+        r#"
+.use "Alt" Alt ;
+.use "Attr" HasAttr attr ;
+.use "Attr" .A ;
+
+..data Tag .name Str .value Str ;
+
+.def setTag ( Tag Str Str -- Tag )
+  [ drop ] dip2 Tag
+;
+
+.impl HasAttr Tag
+  .attr setTag
+;
+
+..def makeAlt ( Tag Str -- Tag )
+  [ A/alt ] call
+;
+"#,
+    );
+
+    build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
+    node(
+        &temp.0,
+        r#"
+import { Tag, makeAlt } from "./dist/Main.js";
+const t = makeAlt(Tag("src", "x.png"), "Hero");
+if (t.name !== "alt" || t.value !== "Hero") throw new Error(JSON.stringify(t));
+"#,
+    );
+}
+
 fn node(dir: &std::path::Path, script: &str) {
     let path = dir.join("_check.mjs");
     fs::write(&path, script).unwrap();

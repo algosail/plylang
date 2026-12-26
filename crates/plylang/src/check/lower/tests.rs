@@ -223,7 +223,7 @@ fn stack_algebra_cancels() {
     let added = canonical(&format!("{foreign}.def restored ( Int Int -- Int ) iadd ;"));
     assert_eq!(
         added,
-        "export function restored(v0, v1) {\n  const v2 = iadd(v0, v1);\n  return v2;\n}\n"
+        "export function restored(v0, v1) {\n  return iadd(v0, v1);\n}\n"
     );
 
     same(
@@ -262,11 +262,11 @@ fn stack_algebra_cancels() {
 
     assert_eq!(
         canonical(".def restored ( -- ( Int Int -- Int Int ) ) [ swap swap ] ;"),
-        "export function restored() {\n  const v0 = (v1, v2) => [v1, v2];\n  return v0;\n}\n"
+        "export function restored() {\n  return (v0, v1) => [v0, v1];\n}\n"
     );
     assert_eq!(
         canonical(".def restored ( Int Int -- ( -- Int Int ) ) [ swap swap ] cons cons ;"),
-        "export function restored(v0, v1) {\n  const v2 = () => [v0, v1];\n  return v2;\n}\n"
+        "export function restored(v0, v1) {\n  return () => [v0, v1];\n}\n"
     );
 
     let defined = canonical(
@@ -294,7 +294,7 @@ fn stack_algebra_cancels() {
     let branch = canonical(".def restored ( Int Int Bool -- Int ) [ drop ] [ nip ] if ;");
     assert_eq!(
         branch,
-        "export function restored(v0, v1, v2) {\n  let v3;\n  if (v2) {\n    v3 = v0;\n  } else {\n    v3 = v1;\n  }\n  return v3;\n}\n"
+        "export function restored(v0, v1, v2) {\n  if (v2) {\n    return v0;\n  } else {\n    return v1;\n  }\n}\n"
     );
 }
 
@@ -1239,7 +1239,7 @@ if (chainInc(Nothing).$$tag !== "Nothing") throw new Error("chain nothing");
 fn a_product_field_is_property_access() {
     assert_eq!(
         js(".data Person .name Str .age Num ;\n\n.def nameOf ( Person -- Str ) name>> ;"),
-        "export const Person = (v0, v1) => ({ $$tag: \"Person\", name: v0, age: v1 });\n\nexport function nameOf(v0) {\n  const v1 = v0.name;\n  return v1;\n}\n"
+        "export const Person = (v0, v1) => ({ $$tag: \"Person\", name: v0, age: v1 });\n\nexport function nameOf(v0) {\n  return v0.name;\n}\n"
     );
 }
 
@@ -1247,7 +1247,7 @@ fn a_product_field_is_property_access() {
 fn named_constructor_field_is_a_property() {
     assert_eq!(
         js(".data Entry .id Num .at Num ;\n\n.def get ( Entry -- Num ) at>> ;\n"),
-        "export const Entry = (v0, v1) => ({ $$tag: \"Entry\", id: v0, at: v1 });\n\nexport function get(v0) {\n  const v1 = v0.at;\n  return v1;\n}\n"
+        "export const Entry = (v0, v1) => ({ $$tag: \"Entry\", id: v0, at: v1 });\n\nexport function get(v0) {\n  return v0.at;\n}\n"
     );
     run(
         r#"
@@ -1560,10 +1560,9 @@ fn call_runs_a_quotation_returned_by_a_word() {
         js(".foreign print ( Str -- ) ;\n\n.def printer ( -- (Str --) ) [ print ] ;\n\n.def say ( Str -- ) printer call ;\n"),
         "\
 export function printer() {
-  const v1 = (v0) => {
+  return (v0) => {
     print(v0);
   };
-  return v1;
 }
 
 export function say(v2) {
@@ -1578,7 +1577,7 @@ export function say(v2) {
 fn io_foreign_stays_a_plain_call() {
     assert_eq!(
         js(".foreign read ( -- Str ) ;\n\n.def line ( -- Str ) read ;\n"),
-        "export function line() {\n  const v0 = read();\n  return v0;\n}\n"
+        "export function line() {\n  return read();\n}\n"
     );
 }
 
@@ -1749,7 +1748,7 @@ fn named_signature_parameters_lower_with_zero_overhead_and_run_under_node() {
 ";
     let code = js(src);
     assert!(
-        code.contains("export function mkPerson(v0, v1) {\n  const v2 = Person(v0, v1);\n  return v2;\n}"),
+        code.contains("export function mkPerson(v0, v1) {\n  return Person(v0, v1);\n}"),
         "expected zero-overhead parameter passing in JS:\n{code}"
     );
     run(
@@ -1781,7 +1780,7 @@ fn a_foreign_type_emits_nothing() {
         js(".foreign Hub a ;\n.data Box | Box ;\n\n.def pass ( (Hub a) -- (Hub a) ) _ -> ;\n");
     assert_eq!(
         code,
-        "export const Box = { $$tag: \"Box\" };\n\nexport function pass(v0) {\n  let v1;\n  v1 = v0;\n  return v1;\n}\n"
+        "export const Box = { $$tag: \"Box\" };\n\nexport function pass(v0) {\n  return v0;\n}\n"
     );
     run(
         r#"
@@ -3221,5 +3220,70 @@ if (bumpField([1, 2, 3]) !== 30) throw new Error("bumpField");
 const [c1, c2] = closedOverLocalData();
 if (c1 !== 42 || c2 !== 7) throw new Error("closedOverLocalData: " + [c1, c2]);
 "#,
+    );
+}
+
+#[test]
+fn js_emitter_deduplicates_immutable_props_and_inlines_single_use_reads() {
+    let src = r#"
+.foreign derive ( Core -- Str ) ;
+
+.data Core .a Str .b Str .c Str ;
+.data Wrap .core Core .extra Str ;
+.data Out .derived Str .a Str .b Str .c Str .extra Str ;
+
+.def build ( Wrap -- Out )
+  { dup core>> derive .derived
+    dup core>> a>> .a
+    dup core>> b>> .b
+    dup core>> c>> .c
+    extra>> .extra
+  } Out
+;
+"#;
+    let code = js(src);
+    assert_eq!(
+        code.matches(".core").count(),
+        1,
+        "expected `.core` to be read once via CSE:\n{code}"
+    );
+    assert!(
+        code.contains("return Out("),
+        "expected direct return of constructor:\n{code}"
+    );
+    assert!(
+        code.contains(".a, ") && code.contains(".b, ") && code.contains(".c, "),
+        "expected single-use property reads to inline directly:\n{code}"
+    );
+    run(
+        src,
+        r#"
+function derive(c) { return c.a + ":" + c.b; }
+const out = build(Wrap(Core("x", "y", "z"), "e"));
+if (out.derived !== "x:y" || out.a !== "x" || out.b !== "y" || out.c !== "z" || out.extra !== "e") {
+  throw new Error("build: " + JSON.stringify(out));
+}
+"#,
+    );
+}
+
+#[test]
+fn js_emitter_returns_directly_from_tail_branches() {
+    let src = r#"
+.data Maybe a | Just a | Nothing ;
+
+.def label ( (Maybe Str) -- Str )
+  Just -> Just>>,
+  Nothing -> drop "empty"
+;
+"#;
+    let code = js(src);
+    assert!(
+        !code.contains("let v"),
+        "expected tail choice to return directly without temporary `let`:\n{code}"
+    );
+    assert!(
+        code.contains("return v0.value;") && code.contains("return \"empty\";"),
+        "expected direct branch returns:\n{code}"
     );
 }

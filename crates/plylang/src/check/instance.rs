@@ -144,6 +144,7 @@ impl Checker {
             let arity = self.prefix_len(scheme.input);
             if export_methods {
                 self.export_word(&method.name, scheme.clone(), method.name_span)?;
+                self.class_methods.insert(method.name.clone());
             }
             methods.push(ClassMethod {
                 name: method.name.clone(),
@@ -294,6 +295,7 @@ impl Checker {
             })
             .expect("class method was installed");
         self.export_word(local, scheme, span)?;
+        self.class_methods.insert(local.to_string());
         Ok(true)
     }
 
@@ -1951,10 +1953,7 @@ impl Checker {
     }
 
     pub(super) fn is_class_method(&self, name: &str) -> bool {
-        let name = self.canonical(name);
-        self.classes
-            .values()
-            .any(|class| class.methods.iter().any(|method| method.name == name))
+        self.class_methods.contains(name)
     }
 }
 

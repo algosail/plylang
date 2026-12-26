@@ -3,6 +3,7 @@
 //! A word receives only its own prefix, bottom to top. The tail stays in the caller.
 //! A visible quotation is inlined at `dip`, `keep`, `bi`, `call`, and `if`; a quotation value is a function.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::Lit;
@@ -300,8 +301,9 @@ impl AnfModule {
             if !out.is_empty() {
                 out.push('\n');
             }
+            let mut emitter = JsEmitter::empty();
             for let_ in &self.dicts {
-                write_let(&mut out, let_, 0);
+                emitter.write_let(&mut out, let_, 0);
             }
         }
         if !self.defs.is_empty() && !out.is_empty() {
@@ -467,7 +469,9 @@ fn def_export(def: &AnfDef) -> String {
         "function"
     };
     let mut body = String::new();
-    write_expr(&mut body, &def.body, 1, true);
+    let optimized = optimize_expr(&def.body);
+    let mut emitter = JsEmitter::for_def(&def.params, &optimized);
+    emitter.write_expr(&mut body, &optimized, 1, EmitTarget::Return);
     let mut out = format!("{keyword} {name}({params}) {{\n{body}}}");
     if def.export && name != def.name {
         out.push_str(&format!("\nexport {{ {name} as {} }};", def.name));
@@ -475,214 +479,865 @@ fn def_export(def: &AnfDef) -> String {
     out
 }
 
-fn write_expr(out: &mut String, expr: &Expr, indent: usize, ret: bool) {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CseKey {
+    Prop(LocalId, String),
+    Field(LocalId, usize, usize),
+    Index(LocalId, usize),
+}
+
+/// Deduplicates immutable property/field/index reads and eliminates newtype identity copies.
+fn optimize_expr(expr: &Expr) -> Expr {
+    let mut mutable_vars = HashSet::new();
+    collect_mutable_vars(expr, &mut mutable_vars);
+    let mut cse = HashMap::new();
+    let mut subst = HashMap::new();
+    cse_expr(expr, &mutable_vars, &mut cse, &mut subst)
+}
+
+fn collect_mutable_vars(expr: &Expr, out: &mut HashSet<LocalId>) {
     for let_ in &expr.lets {
-        write_let(out, let_, indent);
-    }
-    if !ret {
-        return;
-    }
-    let pad = "  ".repeat(indent);
-    match expr.result.as_slice() {
-        [] => {}
-        [one] => {
-            out.push_str(&pad);
-            out.push_str("return ");
-            out.push_str(&local_name(*one));
-            out.push_str(";\n");
-        }
-        many => {
-            let names = many
-                .iter()
-                .map(|id| local_name(*id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&pad);
-            out.push_str("return [");
-            out.push_str(&names);
-            out.push_str("];\n");
+        match &let_.value {
+            Value::Var(_) => {
+                if let Some(&id) = let_.binds.first() {
+                    out.insert(id);
+                }
+            }
+            Value::If { yes, no, .. } => {
+                collect_mutable_vars(yes, out);
+                collect_mutable_vars(no, out);
+            }
+            Value::Choose { arms } => {
+                for arm in arms {
+                    collect_mutable_vars(&arm.body, out);
+                }
+            }
+            Value::Quote(quote) => collect_mutable_vars(&quote.body, out),
+            Value::LocalFn { body, .. } => collect_mutable_vars(body, out),
+            _ => {}
         }
     }
 }
 
-fn write_let(out: &mut String, let_: &Let, indent: usize) {
-    let pad = "  ".repeat(indent);
-    match &let_.value {
-        Value::If { cond, yes, no } => {
-            for id in &let_.binds {
-                out.push_str(&pad);
-                out.push_str("let ");
-                out.push_str(&local_name(*id));
-                out.push_str(";\n");
-            }
-            out.push_str(&pad);
-            out.push_str("if (");
-            out.push_str(&local_name(*cond));
-            out.push_str(") {\n");
-            write_branch(out, yes, &let_.binds, indent + 1);
-            out.push_str(&pad);
-            out.push_str("} else {\n");
-            write_branch(out, no, &let_.binds, indent + 1);
-            out.push_str(&pad);
-            out.push_str("}\n");
+fn resolve_subst(id: LocalId, subst: &HashMap<LocalId, LocalId>) -> LocalId {
+    let mut cur = id;
+    while let Some(&next) = subst.get(&cur) {
+        if next == cur {
+            break;
         }
-        Value::Choose { arms } => {
-            for id in &let_.binds {
-                out.push_str(&pad);
-                out.push_str("let ");
-                out.push_str(&local_name(*id));
-                out.push_str(";\n");
-            }
-            write_choice(out, arms, &let_.binds, indent);
-        }
-        Value::Quote(quote) => {
-            out.push_str(&pad);
-            out.push_str("const ");
-            out.push_str(&local_name(let_.binds[0]));
-            out.push_str(" = ");
-            out.push_str(&quote_expr(quote, indent));
-            out.push_str(";\n");
-        }
-        Value::Var(init) => {
-            out.push_str(&pad);
-            out.push_str("let ");
-            out.push_str(&local_name(let_.binds[0]));
-            out.push_str(" = ");
-            out.push_str(&local_name(*init));
-            out.push_str(";\n");
-        }
-        Value::Assign { target, value } => {
-            out.push_str(&pad);
-            out.push_str(&local_name(*target));
-            out.push_str(" = ");
-            out.push_str(&local_name(*value));
-            out.push_str(";\n");
-        }
-        Value::Throw(message) => {
-            out.push_str(&pad);
-            out.push_str("throw new Error(");
-            out.push_str(&local_name(*message));
-            out.push_str(");\n");
-        }
-        Value::LocalFn { params, body } => {
-            let param_list = params
-                .iter()
-                .map(|id| local_name(*id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&pad);
-            out.push_str("function ");
-            out.push_str(&local_name(let_.binds[0]));
-            out.push('(');
-            out.push_str(&param_list);
-            out.push_str(") {\n");
-            write_expr(out, body, indent + 1, true);
-            out.push_str(&pad);
-            out.push_str("}\n");
-        }
-        other => {
-            let rendered = render_value(other);
-            out.push_str(&pad);
-            match let_.binds.as_slice() {
-                [] => {
-                    out.push_str(&rendered);
-                    out.push_str(";\n");
+        cur = next;
+    }
+    cur
+}
+
+fn cse_expr(
+    expr: &Expr,
+    mutable_vars: &HashSet<LocalId>,
+    cse: &mut HashMap<CseKey, LocalId>,
+    subst: &mut HashMap<LocalId, LocalId>,
+) -> Expr {
+    let mut lets = Vec::with_capacity(expr.lets.len());
+    for let_ in &expr.lets {
+        let value = cse_value(&let_.value, mutable_vars, cse, subst);
+        if let [id] = let_.binds.as_slice() {
+            match &value {
+                Value::Prop { base, name } if !mutable_vars.contains(base) => {
+                    let key = CseKey::Prop(*base, name.clone());
+                    if let Some(&existing) = cse.get(&key) {
+                        subst.insert(*id, existing);
+                        continue;
+                    }
+                    cse.insert(key, *id);
                 }
+                Value::Field { base, index, width } if !mutable_vars.contains(base) => {
+                    let key = CseKey::Field(*base, *index, *width);
+                    if let Some(&existing) = cse.get(&key) {
+                        subst.insert(*id, existing);
+                        continue;
+                    }
+                    cse.insert(key, *id);
+                }
+                Value::Index { base, index } if !mutable_vars.contains(base) => {
+                    let key = CseKey::Index(*base, *index);
+                    if let Some(&existing) = cse.get(&key) {
+                        subst.insert(*id, existing);
+                        continue;
+                    }
+                    cse.insert(key, *id);
+                }
+                Value::LocalCtor {
+                    newtype: true,
+                    fields,
+                    ..
+                } if fields.len() == 1 && !mutable_vars.contains(&fields[0]) => {
+                    subst.insert(*id, fields[0]);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        lets.push(Let {
+            binds: let_.binds.clone(),
+            value,
+        });
+    }
+    let result = expr
+        .result
+        .iter()
+        .map(|id| resolve_subst(*id, subst))
+        .collect();
+    Expr { lets, result }
+}
+
+fn cse_value(
+    value: &Value,
+    mutable_vars: &HashSet<LocalId>,
+    cse: &HashMap<CseKey, LocalId>,
+    subst: &HashMap<LocalId, LocalId>,
+) -> Value {
+    let sub = |id: &LocalId| resolve_subst(*id, subst);
+    match value {
+        Value::Lit(lit) => Value::Lit(lit.clone()),
+        Value::Quote(quote) => {
+            let mut child_cse = cse.clone();
+            let mut child_subst = subst.clone();
+            Value::Quote(QuoteForm {
+                params: quote.params.clone(),
+                body: cse_expr(&quote.body, mutable_vars, &mut child_cse, &mut child_subst),
+            })
+        }
+        Value::Ctor { name, fields } => Value::Ctor {
+            name: name.clone(),
+            fields: fields.iter().map(sub).collect(),
+        },
+        Value::Call { word, args } => Value::Call {
+            word: word.clone(),
+            args: args.iter().map(sub).collect(),
+        },
+        Value::Apply { fun, args } => Value::Apply {
+            fun: sub(fun),
+            args: args.iter().map(sub).collect(),
+        },
+        Value::Choose { arms } => Value::Choose {
+            arms: arms
+                .iter()
+                .map(|arm| {
+                    let mut child_cse = cse.clone();
+                    let mut child_subst = subst.clone();
+                    Choice {
+                        conds: arm
+                            .conds
+                            .iter()
+                            .map(|cond| Cond {
+                                root: sub(&cond.root),
+                                steps: cond.steps.clone(),
+                                test: cond.test.clone(),
+                            })
+                            .collect(),
+                        body: cse_expr(&arm.body, mutable_vars, &mut child_cse, &mut child_subst),
+                    }
+                })
+                .collect(),
+        },
+        Value::If { cond, yes, no } => {
+            let mut yes_cse = cse.clone();
+            let mut yes_subst = subst.clone();
+            let mut no_cse = cse.clone();
+            let mut no_subst = subst.clone();
+            Value::If {
+                cond: sub(cond),
+                yes: cse_expr(yes, mutable_vars, &mut yes_cse, &mut yes_subst),
+                no: cse_expr(no, mutable_vars, &mut no_cse, &mut no_subst),
+            }
+        }
+        Value::Field { base, index, width } => Value::Field {
+            base: sub(base),
+            index: *index,
+            width: *width,
+        },
+        Value::Index { base, index } => Value::Index {
+            base: sub(base),
+            index: *index,
+        },
+        Value::Prop { base, name } => Value::Prop {
+            base: sub(base),
+            name: name.clone(),
+        },
+        Value::SetProp { base, name, value } => Value::SetProp {
+            base: sub(base),
+            name: name.clone(),
+            value: sub(value),
+        },
+        Value::SetProps { base, fields } => Value::SetProps {
+            base: sub(base),
+            fields: fields.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+        },
+        Value::Array(items) => Value::Array(items.iter().map(sub).collect()),
+        Value::Dict { fields } => Value::Dict {
+            fields: fields
+                .iter()
+                .map(|field| DictField {
+                    name: field.name.clone(),
+                    value: match &field.value {
+                        DictValue::Word(w) => DictValue::Word(w.clone()),
+                        DictValue::Closure {
+                            params,
+                            dicts,
+                            word,
+                        } => DictValue::Closure {
+                            params: params.clone(),
+                            dicts: dicts.iter().map(sub).collect(),
+                            word: word.clone(),
+                        },
+                        DictValue::Local(id) => DictValue::Local(sub(id)),
+                    },
+                })
+                .collect(),
+        },
+        Value::Var(init) => Value::Var(sub(init)),
+        Value::Read(src) => Value::Read(sub(src)),
+        Value::Assign { target, value } => Value::Assign {
+            target: sub(target),
+            value: sub(value),
+        },
+        Value::LocalFn { params, body } => {
+            let mut child_cse = cse.clone();
+            let mut child_subst = subst.clone();
+            Value::LocalFn {
+                params: params.clone(),
+                body: cse_expr(body, mutable_vars, &mut child_cse, &mut child_subst),
+            }
+        }
+        Value::LocalCtor {
+            tag,
+            fields,
+            names,
+            newtype,
+        } => Value::LocalCtor {
+            tag: tag.clone(),
+            fields: fields.iter().map(sub).collect(),
+            names: names.clone(),
+            newtype: *newtype,
+        },
+        Value::Throw(msg) => Value::Throw(sub(msg)),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EmitTarget<'a> {
+    Return,
+    Assign(&'a [LocalId]),
+}
+
+struct JsEmitter {
+    uses: HashMap<LocalId, usize>,
+    captured: HashSet<LocalId>,
+    mutable_vars: HashSet<LocalId>,
+    inlined: HashMap<LocalId, String>,
+}
+
+impl JsEmitter {
+    fn empty() -> Self {
+        Self {
+            uses: HashMap::new(),
+            captured: HashSet::new(),
+            mutable_vars: HashSet::new(),
+            inlined: HashMap::new(),
+        }
+    }
+
+    fn for_def(params: &[LocalId], expr: &Expr) -> Self {
+        let mut uses = HashMap::new();
+        let mut captured = HashSet::new();
+        let mut mutable_vars = HashSet::new();
+        collect_mutable_vars(expr, &mut mutable_vars);
+        let mut bound: HashSet<LocalId> = params.iter().copied().collect();
+        let outer = HashSet::new();
+        analyze_expr(expr, &outer, &mut bound, &mut uses, &mut captured);
+        Self {
+            uses,
+            captured,
+            mutable_vars,
+            inlined: HashMap::new(),
+        }
+    }
+
+    fn forked(&self) -> Self {
+        Self {
+            uses: self.uses.clone(),
+            captured: self.captured.clone(),
+            mutable_vars: self.mutable_vars.clone(),
+            inlined: self.inlined.clone(),
+        }
+    }
+
+    fn resolve(&self, id: LocalId) -> String {
+        self.inlined
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| local_name(id))
+    }
+
+    fn can_inline(&self, id: LocalId, value: &Value) -> bool {
+        let count = self.uses.get(&id).copied().unwrap_or(0);
+        if count > 1 {
+            return false;
+        }
+        match value {
+            Value::Lit(_) => true,
+            Value::Ctor { fields, .. } => fields.is_empty(),
+            Value::Array(items) => items.is_empty() && !self.captured.contains(&id),
+            Value::Prop { base, .. }
+            | Value::Field { base, .. }
+            | Value::Index { base, .. } => {
+                !self.captured.contains(&id) && !self.mutable_vars.contains(base)
+            }
+            _ => false,
+        }
+    }
+
+    fn write_expr(&mut self, out: &mut String, expr: &Expr, indent: usize, target: EmitTarget<'_>) {
+        let mut pending: Vec<&Let> = Vec::with_capacity(expr.lets.len());
+        for let_ in &expr.lets {
+            if let [id] = let_.binds.as_slice() {
+                if self.can_inline(*id, &let_.value) {
+                    if self.uses.get(id).copied().unwrap_or(0) > 0 {
+                        let rendered = self.render_value(&let_.value);
+                        self.inlined.insert(*id, rendered);
+                    }
+                    continue;
+                }
+            }
+            pending.push(let_);
+        }
+
+        if let Some(last) = pending.last() {
+            let tail_matches = !expr.result.is_empty() && last.binds == expr.result;
+            if tail_matches && matches!(last.value, Value::If { .. } | Value::Choose { .. }) {
+                for let_ in &pending[..pending.len() - 1] {
+                    self.write_let(out, let_, indent);
+                }
+                self.write_control(out, &last.value, indent, target);
+                return;
+            }
+            if tail_matches && expr.result.len() == 1 && !is_statement_only(&last.value) {
+                for let_ in &pending[..pending.len() - 1] {
+                    self.write_let(out, let_, indent);
+                }
+                let rendered = match &last.value {
+                    Value::Quote(quote) => self.quote_expr(quote, indent),
+                    other => self.render_value(other),
+                };
+                let pad = "  ".repeat(indent);
+                match target {
+                    EmitTarget::Return => {
+                        out.push_str(&pad);
+                        out.push_str("return ");
+                        out.push_str(&rendered);
+                        out.push_str(";\n");
+                    }
+                    EmitTarget::Assign([dest]) => {
+                        out.push_str(&pad);
+                        out.push_str(&local_name(*dest));
+                        out.push_str(" = ");
+                        out.push_str(&rendered);
+                        out.push_str(";\n");
+                    }
+                    _ => unreachable!(),
+                }
+                return;
+            }
+        }
+
+        for let_ in pending {
+            self.write_let(out, let_, indent);
+        }
+
+        let pad = "  ".repeat(indent);
+        match target {
+            EmitTarget::Return => match expr.result.as_slice() {
+                [] => {}
                 [one] => {
-                    out.push_str("const ");
-                    out.push_str(&local_name(*one));
-                    out.push_str(" = ");
-                    out.push_str(&rendered);
+                    out.push_str(&pad);
+                    out.push_str("return ");
+                    out.push_str(&self.resolve(*one));
                     out.push_str(";\n");
                 }
                 many => {
                     let names = many
                         .iter()
-                        .map(|id| local_name(*id))
+                        .map(|id| self.resolve(*id))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    out.push_str("const [");
+                    out.push_str(&pad);
+                    out.push_str("return [");
                     out.push_str(&names);
-                    out.push_str("] = ");
-                    out.push_str(&rendered);
+                    out.push_str("];\n");
+                }
+            },
+            EmitTarget::Assign(binds) => {
+                for (bind, result) in binds.iter().zip(&expr.result) {
+                    out.push_str(&pad);
+                    out.push_str(&local_name(*bind));
+                    out.push_str(" = ");
+                    out.push_str(&self.resolve(*result));
                     out.push_str(";\n");
                 }
             }
         }
     }
+
+    fn write_control(
+        &mut self,
+        out: &mut String,
+        value: &Value,
+        indent: usize,
+        target: EmitTarget<'_>,
+    ) {
+        let pad = "  ".repeat(indent);
+        match value {
+            Value::If { cond, yes, no } => {
+                out.push_str(&pad);
+                out.push_str("if (");
+                out.push_str(&self.resolve(*cond));
+                out.push_str(") {\n");
+                self.forked().write_expr(out, yes, indent + 1, target);
+                out.push_str(&pad);
+                out.push_str("} else {\n");
+                self.forked().write_expr(out, no, indent + 1, target);
+                out.push_str(&pad);
+                out.push_str("}\n");
+            }
+            Value::Choose { arms } => {
+                if arms.len() == 1 {
+                    self.forked()
+                        .write_expr(out, &arms[0].body, indent, target);
+                    return;
+                }
+                for (index, arm) in arms.iter().enumerate() {
+                    let last = index + 1 == arms.len();
+                    out.push_str(&pad);
+                    if last {
+                        out.push_str("} else {\n");
+                        self.forked()
+                            .write_expr(out, &arm.body, indent + 1, target);
+                        out.push_str(&pad);
+                        out.push_str("}\n");
+                        break;
+                    }
+                    if index == 0 {
+                        out.push_str("if (");
+                    } else {
+                        out.push_str("} else if (");
+                    }
+                    out.push_str(&self.render_conds(&arm.conds));
+                    out.push_str(") {\n");
+                    self.forked()
+                        .write_expr(out, &arm.body, indent + 1, target);
+                }
+            }
+            _ => unreachable!("expected If or Choose"),
+        }
+    }
+
+    fn write_let(&mut self, out: &mut String, let_: &Let, indent: usize) {
+        let pad = "  ".repeat(indent);
+        match &let_.value {
+            Value::If { .. } | Value::Choose { .. } => {
+                for id in &let_.binds {
+                    out.push_str(&pad);
+                    out.push_str("let ");
+                    out.push_str(&local_name(*id));
+                    out.push_str(";\n");
+                }
+                self.write_control(out, &let_.value, indent, EmitTarget::Assign(&let_.binds));
+            }
+            Value::Quote(quote) => {
+                out.push_str(&pad);
+                out.push_str("const ");
+                out.push_str(&local_name(let_.binds[0]));
+                out.push_str(" = ");
+                out.push_str(&self.quote_expr(quote, indent));
+                out.push_str(";\n");
+            }
+            Value::Var(init) => {
+                out.push_str(&pad);
+                out.push_str("let ");
+                out.push_str(&local_name(let_.binds[0]));
+                out.push_str(" = ");
+                out.push_str(&self.resolve(*init));
+                out.push_str(";\n");
+            }
+            Value::Assign { target, value } => {
+                out.push_str(&pad);
+                out.push_str(&local_name(*target));
+                out.push_str(" = ");
+                out.push_str(&self.resolve(*value));
+                out.push_str(";\n");
+            }
+            Value::Throw(message) => {
+                out.push_str(&pad);
+                out.push_str("throw new Error(");
+                out.push_str(&self.resolve(*message));
+                out.push_str(");\n");
+            }
+            Value::LocalFn { params, body } => {
+                let param_list = params
+                    .iter()
+                    .map(|id| local_name(*id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&pad);
+                out.push_str("function ");
+                out.push_str(&local_name(let_.binds[0]));
+                out.push('(');
+                out.push_str(&param_list);
+                out.push_str(") {\n");
+                self.forked()
+                    .write_expr(out, body, indent + 1, EmitTarget::Return);
+                out.push_str(&pad);
+                out.push_str("}\n");
+            }
+            other => {
+                let rendered = self.render_value(other);
+                out.push_str(&pad);
+                match let_.binds.as_slice() {
+                    [] => {
+                        out.push_str(&rendered);
+                        out.push_str(";\n");
+                    }
+                    [one] => {
+                        out.push_str("const ");
+                        out.push_str(&local_name(*one));
+                        out.push_str(" = ");
+                        out.push_str(&rendered);
+                        out.push_str(";\n");
+                    }
+                    many => {
+                        let names = many
+                            .iter()
+                            .map(|id| local_name(*id))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        out.push_str("const [");
+                        out.push_str(&names);
+                        out.push_str("] = ");
+                        out.push_str(&rendered);
+                        out.push_str(";\n");
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_conds(&self, conds: &[Cond]) -> String {
+        if conds.is_empty() {
+            return "true".to_string();
+        }
+        conds
+            .iter()
+            .map(|cond| self.render_cond(cond))
+            .collect::<Vec<_>>()
+            .join(" && ")
+    }
+
+    fn render_cond(&self, cond: &Cond) -> String {
+        let mut path = self.resolve(cond.root);
+        for step in &cond.steps {
+            match step {
+                Access::Field { width: 1, .. } => path.push_str(".value"),
+                Access::Field { index, .. } => path.push_str(&format!(".value{index}")),
+                Access::Index(index) => path.push_str(&format!("[{index}]")),
+                Access::Prop(name) => path.push_str(&format!(".{name}")),
+            }
+        }
+        match &cond.test {
+            PatTest::Bool(value) => format!("{path} === {value}"),
+            PatTest::Int(lexeme) => format!("{path} === {lexeme}n"),
+            PatTest::Number(lexeme) => format!("{path} === {lexeme}"),
+            PatTest::String(value) => format!("{path} === {}", js_string(value)),
+            PatTest::Tag(tag) => format!("{path}.{TAG} === \"{tag}\""),
+            PatTest::Length(len) => format!("{path}.length === {len}"),
+            PatTest::Shape(shape) => render_shape(&path, shape, 0),
+            PatTest::Undefined => format!("{path} === undefined"),
+        }
+    }
+
+    fn quote_expr(&self, quote: &QuoteForm, indent: usize) -> String {
+        let params = quote
+            .params
+            .iter()
+            .map(|id| local_name(*id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if quote.body.lets.is_empty() {
+            return match quote.body.result.as_slice() {
+                [] => format!("({params}) => {{}}"),
+                [one] => format!("({params}) => {}", self.resolve(*one)),
+                many => {
+                    let names = many
+                        .iter()
+                        .map(|id| self.resolve(*id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("({params}) => [{names}]")
+                }
+            };
+        }
+        let mut body = String::new();
+        self.forked()
+            .write_expr(&mut body, &quote.body, indent + 1, EmitTarget::Return);
+        let pad = "  ".repeat(indent);
+        format!("({params}) => {{\n{body}{pad}}}")
+    }
+
+    fn render_value(&self, value: &Value) -> String {
+        match value {
+            Value::Lit(lit) => js_lit(lit),
+            Value::Ctor { name, fields } if fields.is_empty() => js_ident(name),
+            Value::Ctor { name, fields } => {
+                let args = fields
+                    .iter()
+                    .map(|id| self.resolve(*id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}({args})", js_ident(name))
+            }
+            Value::Call { word, args } => {
+                let list = args
+                    .iter()
+                    .map(|id| self.resolve(*id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}({list})", js_ident(word))
+            }
+            Value::Apply { fun, args } => {
+                let list = args
+                    .iter()
+                    .map(|id| self.resolve(*id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}({list})", self.resolve(*fun))
+            }
+            Value::Field { base, index, width } => {
+                let base = self.resolve(*base);
+                if *width == 1 {
+                    format!("{base}.value")
+                } else {
+                    format!("{base}.value{index}")
+                }
+            }
+            Value::Index { base, index } => format!("{}[{index}]", self.resolve(*base)),
+            Value::Prop { base, name } => format!("{}.{}", self.resolve(*base), name),
+            Value::SetProp { base, name, value } => format!(
+                "({{ ...{}, {name}: {} }})",
+                self.resolve(*base),
+                self.resolve(*value)
+            ),
+            Value::SetProps { base, fields } => {
+                let mut parts = vec![format!("...{}", self.resolve(*base))];
+                for (name, id) in fields {
+                    parts.push(format!("{name}: {}", self.resolve(*id)));
+                }
+                format!("({{ {} }})", parts.join(", "))
+            }
+            Value::Array(items) => {
+                let list = items
+                    .iter()
+                    .map(|id| self.resolve(*id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("[{list}]")
+            }
+            Value::Dict { fields } => render_dict(fields),
+            Value::Read(src) => local_name(*src),
+            Value::LocalCtor {
+                tag,
+                fields,
+                names,
+                newtype,
+            } => {
+                if *newtype {
+                    self.resolve(fields[0])
+                } else if fields.is_empty() {
+                    format!("({{ {TAG}: \"{tag}\" }})")
+                } else if fields.len() == 1 {
+                    let val = self.resolve(fields[0]);
+                    if let Some(Some(label)) = names.first() {
+                        format!("({{ {TAG}: \"{tag}\", {label}: {val} }})")
+                    } else {
+                        format!("({{ {TAG}: \"{tag}\", value: {val} }})")
+                    }
+                } else {
+                    let named = names.len() == fields.len() && names.iter().all(|n| n.is_some());
+                    let body = if named {
+                        names
+                            .iter()
+                            .zip(fields)
+                            .map(|(n, id)| {
+                                format!("{}: {}", n.as_deref().unwrap(), self.resolve(*id))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    } else {
+                        fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, id)| format!("value{i}: {}", self.resolve(*id)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    format!("({{ {TAG}: \"{tag}\", {body} }})")
+                }
+            }
+            Value::Quote(_)
+            | Value::If { .. }
+            | Value::Choose { .. }
+            | Value::Var(_)
+            | Value::Assign { .. }
+            | Value::LocalFn { .. }
+            | Value::Throw(_) => {
+                unreachable!("compound value")
+            }
+        }
+    }
 }
 
-fn write_branch(out: &mut String, expr: &Expr, binds: &[LocalId], indent: usize) {
+fn is_statement_only(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::If { .. }
+            | Value::Choose { .. }
+            | Value::Var(_)
+            | Value::Assign { .. }
+            | Value::Throw(_)
+            | Value::LocalFn { .. }
+    )
+}
+
+fn note_use(
+    id: LocalId,
+    outer: &HashSet<LocalId>,
+    uses: &mut HashMap<LocalId, usize>,
+    captured: &mut HashSet<LocalId>,
+) {
+    *uses.entry(id).or_insert(0) += 1;
+    if outer.contains(&id) {
+        captured.insert(id);
+    }
+}
+
+fn analyze_expr(
+    expr: &Expr,
+    outer: &HashSet<LocalId>,
+    bound: &mut HashSet<LocalId>,
+    uses: &mut HashMap<LocalId, usize>,
+    captured: &mut HashSet<LocalId>,
+) {
     for let_ in &expr.lets {
-        write_let(out, let_, indent);
+        analyze_value(&let_.value, outer, bound, uses, captured);
+        for &id in &let_.binds {
+            bound.insert(id);
+        }
     }
-    let pad = "  ".repeat(indent);
-    for (bind, result) in binds.iter().zip(&expr.result) {
-        out.push_str(&pad);
-        out.push_str(&local_name(*bind));
-        out.push_str(" = ");
-        out.push_str(&local_name(*result));
-        out.push_str(";\n");
+    for &id in &expr.result {
+        note_use(id, outer, uses, captured);
     }
 }
 
-fn write_choice(out: &mut String, arms: &[Choice], binds: &[LocalId], indent: usize) {
-    let pad = "  ".repeat(indent);
-    if arms.len() == 1 {
-        write_branch(out, &arms[0].body, binds, indent);
-        return;
-    }
-    for (index, arm) in arms.iter().enumerate() {
-        let last = index + 1 == arms.len();
-        out.push_str(&pad);
-        if last {
-            out.push_str("} else {\n");
-            write_branch(out, &arm.body, binds, indent + 1);
-            out.push_str(&pad);
-            out.push_str("}\n");
-            break;
+fn analyze_value(
+    value: &Value,
+    outer: &HashSet<LocalId>,
+    bound: &HashSet<LocalId>,
+    uses: &mut HashMap<LocalId, usize>,
+    captured: &mut HashSet<LocalId>,
+) {
+    match value {
+        Value::Lit(_) => {}
+        Value::Quote(quote) => {
+            let mut closure_outer = outer.clone();
+            closure_outer.extend(bound.iter().copied());
+            let mut closure_bound: HashSet<LocalId> = quote.params.iter().copied().collect();
+            analyze_expr(
+                &quote.body,
+                &closure_outer,
+                &mut closure_bound,
+                uses,
+                captured,
+            );
         }
-        if index == 0 {
-            out.push_str("if (");
-        } else {
-            out.push_str("} else if (");
+        Value::Ctor { fields, .. } | Value::LocalCtor { fields, .. } => {
+            for &id in fields {
+                note_use(id, outer, uses, captured);
+            }
         }
-        out.push_str(&render_conds(&arm.conds));
-        out.push_str(") {\n");
-        write_branch(out, &arm.body, binds, indent + 1);
-    }
-}
-
-fn render_conds(conds: &[Cond]) -> String {
-    if conds.is_empty() {
-        return "true".to_string();
-    }
-    conds
-        .iter()
-        .map(render_cond)
-        .collect::<Vec<_>>()
-        .join(" && ")
-}
-
-fn render_cond(cond: &Cond) -> String {
-    let mut path = local_name(cond.root);
-    for step in &cond.steps {
-        match step {
-            Access::Field { width: 1, .. } => path.push_str(".value"),
-            Access::Field { index, .. } => path.push_str(&format!(".value{index}")),
-            Access::Index(index) => path.push_str(&format!("[{index}]")),
-            Access::Prop(name) => path.push_str(&format!(".{name}")),
+        Value::Call { args, .. } | Value::Array(args) => {
+            for &id in args {
+                note_use(id, outer, uses, captured);
+            }
         }
-    }
-    match &cond.test {
-        PatTest::Bool(value) => format!("{path} === {value}"),
-        PatTest::Int(lexeme) => format!("{path} === {lexeme}n"),
-        PatTest::Number(lexeme) => format!("{path} === {lexeme}"),
-        PatTest::String(value) => format!("{path} === {}", js_string(value)),
-        PatTest::Tag(tag) => format!("{path}.{TAG} === \"{tag}\""),
-        PatTest::Length(len) => format!("{path}.length === {len}"),
-        PatTest::Shape(shape) => render_shape(&path, shape, 0),
-        PatTest::Undefined => format!("{path} === undefined"),
+        Value::Apply { fun, args } => {
+            note_use(*fun, outer, uses, captured);
+            for &id in args {
+                note_use(id, outer, uses, captured);
+            }
+        }
+        Value::Choose { arms } => {
+            for arm in arms {
+                for cond in &arm.conds {
+                    note_use(cond.root, outer, uses, captured);
+                }
+                let mut branch_bound = bound.clone();
+                analyze_expr(&arm.body, outer, &mut branch_bound, uses, captured);
+            }
+        }
+        Value::If { cond, yes, no } => {
+            note_use(*cond, outer, uses, captured);
+            let mut yes_bound = bound.clone();
+            analyze_expr(yes, outer, &mut yes_bound, uses, captured);
+            let mut no_bound = bound.clone();
+            analyze_expr(no, outer, &mut no_bound, uses, captured);
+        }
+        Value::Field { base, .. }
+        | Value::Index { base, .. }
+        | Value::Prop { base, .. } => note_use(*base, outer, uses, captured),
+        Value::SetProp { base, value, .. } => {
+            note_use(*base, outer, uses, captured);
+            note_use(*value, outer, uses, captured);
+        }
+        Value::SetProps { base, fields } => {
+            note_use(*base, outer, uses, captured);
+            for (_, id) in fields {
+                note_use(*id, outer, uses, captured);
+            }
+        }
+        Value::Dict { fields } => {
+            for field in fields {
+                match &field.value {
+                    DictValue::Word(_) => {}
+                    DictValue::Local(id) => note_use(*id, outer, uses, captured),
+                    DictValue::Closure { dicts, .. } => {
+                        for &id in dicts {
+                            *uses.entry(id).or_insert(0) += 1;
+                            captured.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        Value::Var(init) | Value::Read(init) | Value::Throw(init) => {
+            note_use(*init, outer, uses, captured);
+        }
+        Value::Assign { target, value } => {
+            note_use(*target, outer, uses, captured);
+            note_use(*value, outer, uses, captured);
+        }
+        Value::LocalFn { params, body } => {
+            let mut closure_outer = outer.clone();
+            closure_outer.extend(bound.iter().copied());
+            let mut closure_bound: HashSet<LocalId> = params.iter().copied().collect();
+            analyze_expr(body, &closure_outer, &mut closure_bound, uses, captured);
+        }
     }
 }
 
@@ -710,142 +1365,6 @@ fn render_pred(shape: &ShapeTest, depth: usize) -> String {
     }
     let name = format!("e{depth}");
     format!("({name}) => {}", render_shape(&name, shape, depth + 1))
-}
-
-fn quote_expr(quote: &QuoteForm, indent: usize) -> String {
-    let params = quote
-        .params
-        .iter()
-        .map(|id| local_name(*id))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if quote.body.lets.is_empty() {
-        return match quote.body.result.as_slice() {
-            [] => format!("({params}) => {{}}"),
-            [one] => format!("({params}) => {}", local_name(*one)),
-            many => {
-                let names = many
-                    .iter()
-                    .map(|id| local_name(*id))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("({params}) => [{names}]")
-            }
-        };
-    }
-    let mut body = String::new();
-    write_expr(&mut body, &quote.body, indent + 1, true);
-    let pad = "  ".repeat(indent);
-    format!("({params}) => {{\n{body}{pad}}}")
-}
-
-fn render_value(value: &Value) -> String {
-    match value {
-        Value::Lit(lit) => js_lit(lit),
-        Value::Ctor { name, fields } if fields.is_empty() => js_ident(name),
-        Value::Ctor { name, fields } => {
-            let args = fields
-                .iter()
-                .map(|id| local_name(*id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{}({args})", js_ident(name))
-        }
-        Value::Call { word, args } => {
-            let list = args
-                .iter()
-                .map(|id| local_name(*id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{}({list})", js_ident(word))
-        }
-        Value::Apply { fun, args } => {
-            let list = args
-                .iter()
-                .map(|id| local_name(*id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{}({list})", local_name(*fun))
-        }
-        Value::Field { base, index, width } => {
-            let base = local_name(*base);
-            if *width == 1 {
-                format!("{base}.value")
-            } else {
-                format!("{base}.value{index}")
-            }
-        }
-        Value::Index { base, index } => format!("{}[{index}]", local_name(*base)),
-        Value::Prop { base, name } => format!("{}.{}", local_name(*base), name),
-        Value::SetProp { base, name, value } => format!(
-            "({{ ...{}, {name}: {} }})",
-            local_name(*base),
-            local_name(*value)
-        ),
-        Value::SetProps { base, fields } => {
-            let mut parts = vec![format!("...{}", local_name(*base))];
-            for (name, id) in fields {
-                parts.push(format!("{name}: {}", local_name(*id)));
-            }
-            format!("({{ {} }})", parts.join(", "))
-        }
-        Value::Array(items) => {
-            let list = items
-                .iter()
-                .map(|id| local_name(*id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("[{list}]")
-        }
-        Value::Dict { fields } => render_dict(fields),
-        Value::Read(src) => local_name(*src),
-        Value::LocalCtor {
-            tag,
-            fields,
-            names,
-            newtype,
-        } => {
-            if *newtype {
-                local_name(fields[0])
-            } else if fields.is_empty() {
-                format!("({{ {TAG}: \"{tag}\" }})")
-            } else if fields.len() == 1 {
-                let val = local_name(fields[0]);
-                if let Some(Some(label)) = names.first() {
-                    format!("({{ {TAG}: \"{tag}\", {label}: {val} }})")
-                } else {
-                    format!("({{ {TAG}: \"{tag}\", value: {val} }})")
-                }
-            } else {
-                let named = names.len() == fields.len() && names.iter().all(|n| n.is_some());
-                let body = if named {
-                    names
-                        .iter()
-                        .zip(fields)
-                        .map(|(n, id)| format!("{}: {}", n.as_deref().unwrap(), local_name(*id)))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                } else {
-                    fields
-                        .iter()
-                        .enumerate()
-                        .map(|(i, id)| format!("value{i}: {}", local_name(*id)))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                format!("({{ {TAG}: \"{tag}\", {body} }})")
-            }
-        }
-        Value::Quote(_)
-        | Value::If { .. }
-        | Value::Choose { .. }
-        | Value::Var(_)
-        | Value::Assign { .. }
-        | Value::LocalFn { .. }
-        | Value::Throw(_) => {
-            unreachable!("compound value")
-        }
-    }
 }
 
 /// Words a generated call or dictionary mentions. Method names on a dictionary
@@ -1261,7 +1780,7 @@ fn write_anf_value(
                     formatter,
                     "{}when {} =>",
                     "  ".repeat(indent + 1),
-                    render_conds(&arm.conds)
+                    JsEmitter::empty().render_conds(&arm.conds)
                 )?;
                 write_anf_expr(formatter, &arm.body, indent + 2)?;
             }

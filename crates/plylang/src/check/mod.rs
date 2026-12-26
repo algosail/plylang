@@ -326,6 +326,8 @@ struct Checker {
     /// Class names that constraints in this module may mention.
     visible_classes: HashSet<String>,
     defined_classes: HashSet<String>,
+    /// Word spellings in scope that actually resolve to a typeclass method.
+    class_methods: HashSet<String>,
     defined_data: HashSet<String>,
     instances: Vec<InstanceInfo>,
     assumptions: Vec<SemConstraint>,
@@ -453,6 +455,7 @@ impl Checker {
             classes: HashMap::new(),
             visible_classes: HashSet::new(),
             defined_classes: HashSet::new(),
+            class_methods: HashSet::new(),
             defined_data: HashSet::new(),
             instances: Vec::new(),
             assumptions: Vec::new(),
@@ -532,6 +535,7 @@ impl Checker {
         self.classes.clear();
         self.visible_classes.clear();
         self.defined_classes.clear();
+        self.class_methods.clear();
         self.defined_data.clear();
         self.instances.clear();
         self.assumptions.clear();
