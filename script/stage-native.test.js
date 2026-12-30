@@ -10,8 +10,9 @@ import { stageNative } from './stage-native.js'
 const root = join(import.meta.dirname, '..')
 
 test('the release manifest matches the compiler version', () => {
+  const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
   assert.deepEqual(checkRelease(root), [])
-  assert.deepEqual(checkRelease(root, 'v3.0.3'), [])
+  assert.deepEqual(checkRelease(root, `v${version}`), [])
   assert.match(checkRelease(root, 'v0.0.0').join('\n'), /release tag v0.0.0/)
 })
 
