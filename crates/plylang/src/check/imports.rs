@@ -6,6 +6,7 @@ use crate::ast::{
 };
 use crate::codes::Error;
 use crate::diagnostic::{Diagnostic, Related};
+use crate::is_upper;
 use crate::span::Span;
 
 use super::{
@@ -397,6 +398,8 @@ impl Checker {
         known: &[KnownModule],
         noting: bool,
     ) -> Result<Vec<Diagnostic>, Diagnostic> {
+        let canonical = canonicalize_known(known);
+        let known = canonical.as_ref();
         let saved = std::mem::take(&mut self.extra_arity);
         for known_module in known {
             for item in &known_module.module.items {
@@ -537,6 +540,9 @@ impl Checker {
     /// Instances of `known`, after this module's classes exist.
     /// A `#` in an imported file can implement a class declared here.
     pub(crate) fn import_instances(&mut self, known: &[KnownModule]) -> Result<(), Diagnostic> {
+        let raw_known = known;
+        let canonical = canonicalize_known(known);
+        let known = canonical.as_ref();
         let saved = std::mem::take(&mut self.extra_arity);
         for known_module in known {
             for item in &known_module.module.items {
@@ -564,7 +570,7 @@ impl Checker {
             .first()
             .map(|known_module| known_module.origin.as_str())
             .unwrap_or("");
-        let result = self.import_instance_surface(origin, known);
+        let result = self.import_instance_surface(origin, known, raw_known);
         self.extra_arity = saved;
         result
     }
@@ -1573,5 +1579,314 @@ pub(super) fn find_var<'a>(module: &'a Module, name: &str) -> Option<&'a Var> {
         Item::Var(var) if var.name == name => Some(var),
         _ => None,
     })
+}
+
+fn module_defines_type_or_class(module: &Module, name: &str) -> bool {
+    module.items.iter().any(|item| match item {
+        Item::Data(data) => data.name == name,
+        Item::Synonym(synonym) => synonym.name == name,
+        Item::Class(class) => class.name == name,
+        _ => false,
+    })
+}
+
+fn resolve_defining_name<'k>(
+    origin: &'k str,
+    name: &str,
+    by_origin: &HashMap<&'k str, &'k KnownModule>,
+    surfaces: &mut HashMap<&'k str, (Vec<String>, HashSet<String>)>,
+    seen: &mut HashSet<(String, String)>,
+) -> String {
+    if !seen.insert((origin.to_string(), name.to_string())) {
+        return name.to_string();
+    }
+    let Some(km) = by_origin.get(origin).copied() else {
+        return name.to_string();
+    };
+    let module = &km.module;
+    if module_defines_type_or_class(module, name) {
+        return name.to_string();
+    }
+    for (idx, import) in module.imports.iter().enumerate() {
+        if !import.reexport {
+            continue;
+        }
+        let Some(dep) = km.deps.get(idx) else {
+            continue;
+        };
+        let dep_surface = cached_surface(dep.as_str(), by_origin, surfaces).0.clone();
+        for (remote, exported) in import.bindings(&dep_surface) {
+            if exported == name {
+                return resolve_defining_name(dep.as_str(), &remote, by_origin, surfaces, seen);
+            }
+        }
+    }
+    if name_on_surface(module, name) {
+        for (idx, import) in module.imports.iter().enumerate() {
+            if import.reexport {
+                continue;
+            }
+            let Some(dep) = km.deps.get(idx) else {
+                continue;
+            };
+            let dep_surface = cached_surface(dep.as_str(), by_origin, surfaces).0.clone();
+            for (remote, exported) in import.bindings(&dep_surface) {
+                if exported == name {
+                    return resolve_defining_name(dep.as_str(), &remote, by_origin, surfaces, seen);
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
+fn build_module_type_renames<'k>(
+    km: &'k KnownModule,
+    by_origin: &HashMap<&'k str, &'k KnownModule>,
+    surfaces: &mut HashMap<&'k str, (Vec<String>, HashSet<String>)>,
+) -> (HashMap<String, String>, HashSet<String>) {
+    let mut local_decls = HashSet::new();
+    for item in &km.module.items {
+        match item {
+            Item::Data(data) => {
+                local_decls.insert(data.name.as_str());
+            }
+            Item::Synonym(synonym) => {
+                local_decls.insert(synonym.name.as_str());
+            }
+            Item::Class(class) => {
+                local_decls.insert(class.name.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    let mut renames = HashMap::new();
+    let mut alias_prefixes = HashSet::new();
+    for (idx, import) in km.module.imports.iter().enumerate() {
+        match &import.kind {
+            ImportKind::Alias { name: alias, .. } => {
+                alias_prefixes.insert(alias.clone());
+                if let Some(dep) = km.deps.get(idx) {
+                    if by_origin.contains_key(dep.as_str()) {
+                        let dep_surface =
+                            cached_surface(dep.as_str(), by_origin, surfaces).0.clone();
+                        for remote in dep_surface {
+                            if !is_upper(&remote) {
+                                continue;
+                            }
+                            let canon = resolve_defining_name(
+                                dep.as_str(),
+                                &remote,
+                                by_origin,
+                                surfaces,
+                                &mut HashSet::new(),
+                            );
+                            renames.insert(format!("{alias}/{remote}"), canon);
+                        }
+                    }
+                }
+            }
+            ImportKind::List(items) => {
+                for item in items {
+                    if !is_upper(&item.local) || local_decls.contains(item.local.as_str()) {
+                        continue;
+                    }
+                    let canon = match km.deps.get(idx) {
+                        Some(dep) => resolve_defining_name(
+                            dep.as_str(),
+                            &item.remote,
+                            by_origin,
+                            surfaces,
+                            &mut HashSet::new(),
+                        ),
+                        None => item.remote.clone(),
+                    };
+                    if canon != item.local {
+                        renames.insert(item.local.clone(), canon);
+                    }
+                }
+            }
+            ImportKind::All => {
+                if let Some(dep) = km.deps.get(idx) {
+                    if by_origin.contains_key(dep.as_str()) {
+                        let dep_surface =
+                            cached_surface(dep.as_str(), by_origin, surfaces).0.clone();
+                        for remote in dep_surface {
+                            if !is_upper(&remote) || local_decls.contains(remote.as_str()) {
+                                continue;
+                            }
+                            let canon = resolve_defining_name(
+                                dep.as_str(),
+                                &remote,
+                                by_origin,
+                                surfaces,
+                                &mut HashSet::new(),
+                            );
+                            if canon != remote {
+                                renames.insert(remote, canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (renames, alias_prefixes)
+}
+
+fn rewrite_type_name(
+    name: &mut String,
+    renames: &HashMap<String, String>,
+    alias_prefixes: &HashSet<String>,
+) {
+    if let Some(canon) = renames.get(name.as_str()) {
+        *name = canon.clone();
+    } else if let Some((prefix, member)) = name.split_once('/') {
+        if alias_prefixes.contains(prefix) {
+            *name = member.to_string();
+        }
+    }
+}
+
+fn rewrite_type(
+    ty: &mut Type,
+    renames: &HashMap<String, String>,
+    alias_prefixes: &HashSet<String>,
+) {
+    match ty {
+        Type::Var(_) => {}
+        Type::Ctor(name) => rewrite_type_name(name, renames, alias_prefixes),
+        Type::App(head, args) => {
+            rewrite_type(head, renames, alias_prefixes);
+            for arg in args {
+                rewrite_type(arg, renames, alias_prefixes);
+            }
+        }
+        Type::Fun(effect) => {
+            for item in &mut effect.input.items {
+                rewrite_type(item, renames, alias_prefixes);
+            }
+            for item in &mut effect.output.items {
+                rewrite_type(item, renames, alias_prefixes);
+            }
+        }
+    }
+}
+
+fn rewrite_constraint(
+    constraint: &mut crate::ast::Constraint,
+    renames: &HashMap<String, String>,
+    alias_prefixes: &HashSet<String>,
+) {
+    rewrite_type_name(&mut constraint.class_name, renames, alias_prefixes);
+    for arg in &mut constraint.args {
+        rewrite_type(arg, renames, alias_prefixes);
+    }
+}
+
+fn rewrite_scheme(
+    scheme: &mut crate::ast::Scheme,
+    renames: &HashMap<String, String>,
+    alias_prefixes: &HashSet<String>,
+) {
+    for constraint in &mut scheme.constraints {
+        rewrite_constraint(constraint, renames, alias_prefixes);
+    }
+    for item in &mut scheme.effect.input.items {
+        rewrite_type(item, renames, alias_prefixes);
+    }
+    for item in &mut scheme.effect.output.items {
+        rewrite_type(item, renames, alias_prefixes);
+    }
+}
+
+fn rewrite_module_types(
+    module: &mut Module,
+    renames: &HashMap<String, String>,
+    alias_prefixes: &HashSet<String>,
+) {
+    for item in &mut module.items {
+        match item {
+            Item::Def(def) => rewrite_scheme(&mut def.scheme, renames, alias_prefixes),
+            Item::Var(var) => rewrite_type(&mut var.ty, renames, alias_prefixes),
+            Item::Exec(terms) => {
+                for term in terms {
+                    match &mut term.node {
+                        TermNode::LocalDef(def) => {
+                            rewrite_scheme(&mut def.scheme, renames, alias_prefixes);
+                        }
+                        TermNode::VarDecl { ty: Some(ty), .. } => {
+                            rewrite_type(ty, renames, alias_prefixes);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Item::Data(data) => {
+                for ctor in &mut data.ctors {
+                    for field in &mut ctor.fields {
+                        rewrite_type(&mut field.ty, renames, alias_prefixes);
+                    }
+                }
+            }
+            Item::Synonym(synonym) => {
+                rewrite_type(&mut synonym.rhs, renames, alias_prefixes);
+            }
+            Item::Class(class) => {
+                for super_c in &mut class.supers {
+                    rewrite_constraint(super_c, renames, alias_prefixes);
+                }
+                for method in &mut class.methods {
+                    rewrite_scheme(&mut method.scheme, renames, alias_prefixes);
+                }
+            }
+            Item::Instance(inst) => {
+                for constraint in &mut inst.constraints {
+                    rewrite_constraint(constraint, renames, alias_prefixes);
+                }
+                for class_name in &mut inst.class_names {
+                    rewrite_type_name(class_name, renames, alias_prefixes);
+                }
+                for arg in &mut inst.args {
+                    rewrite_type(arg, renames, alias_prefixes);
+                }
+            }
+            Item::Probe(_) => {}
+        }
+    }
+}
+
+/// Canonicalizes module-local type/class aliases (e.g. `R/Stream`) and renamed
+/// imports inside each `KnownModule`'s signatures so importers do not need to
+/// re-declare the provider's local aliases.
+fn canonicalize_known(known: &[KnownModule]) -> std::borrow::Cow<'_, [KnownModule]> {
+    let by_origin: HashMap<&str, &KnownModule> = known
+        .iter()
+        .map(|km| (km.origin.as_str(), km))
+        .collect();
+    let mut surfaces: HashMap<&str, (Vec<String>, HashSet<String>)> = HashMap::new();
+    let maps: Vec<(HashMap<String, String>, HashSet<String>)> = known
+        .iter()
+        .map(|km| build_module_type_renames(km, &by_origin, &mut surfaces))
+        .collect();
+    if maps
+        .iter()
+        .all(|(renames, prefixes)| renames.is_empty() && prefixes.is_empty())
+    {
+        return std::borrow::Cow::Borrowed(known);
+    }
+    let rewritten = known
+        .iter()
+        .zip(maps)
+        .map(|(km, (renames, prefixes))| {
+            let mut copy = km.clone();
+            if !renames.is_empty() || !prefixes.is_empty() {
+                rewrite_module_types(&mut copy.module, &renames, &prefixes);
+            }
+            copy
+        })
+        .collect();
+    std::borrow::Cow::Owned(rewritten)
 }
 

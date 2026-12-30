@@ -4119,6 +4119,69 @@ if (t.name !== "alt" || t.value !== "Hero") throw new Error(JSON.stringify(t));
     );
 }
 
+#[test]
+fn qualified_provider_aliases_do_not_require_consumer_reimport_and_run_under_node() {
+    let temp = Temp::new("qualified-provider-aliases");
+    temp.write(
+        "package.json",
+        r#"{"name":"app","version":"0.1.0","type":"module","ply":{"language":3}}"#,
+    );
+    temp.write(
+        "src/Reactive.ply",
+        r#"
+..data Stream a | MkStream a ;
+
+..class Showable a
+  .render ( a -- Str ) ;
+
+..class Mappable f
+  .fmap ( (f a) ( a -- b ) -- (f b) ) ;
+
+.impl Mappable Stream
+  .fmap [ swap MkStream>> swap call MkStream ] ;
+"#,
+    );
+    temp.write(
+        "src/Model.ply",
+        r#"
+.use "Reactive" .R ;
+
+..alias StrStream = ( R/Stream Str ) ;
+
+..data Label | MkLabel Str ;
+
+.impl R/Showable Label
+  .render [ MkLabel>> ] ;
+
+..def mkStream ( Str -- ( R/Stream Str ) ) R/MkStream ;
+..def readStream ( StrStream -- Str ) R/MkStream>> ;
+..def mkLabel ( Str -- Label ) MkLabel ;
+"#,
+    );
+    // Consumer imports ONLY from Model and Reactive's methods — never declares `.R` or imports `Stream` / `Showable`.
+    temp.write(
+        "src/Main.ply",
+        r#"
+.use "Reactive" fmap render ;
+.use "Model" StrStream mkStream readStream mkLabel ;
+
+..def bumpAndShow ( Str -- Str )
+  mkStream [ drop "ok" ] fmap readStream
+  mkLabel render ;
+"#,
+    );
+
+    build(&temp.0).unwrap_or_else(|error| panic!("{}", error.render()));
+    node(
+        &temp.0,
+        r#"
+import { bumpAndShow } from "./dist/Main.js";
+const got = bumpAndShow("hello");
+if (got !== "ok") throw new Error("expected ok, got " + JSON.stringify(got));
+"#,
+    );
+}
+
 fn node(dir: &std::path::Path, script: &str) {
     let path = dir.join("_check.mjs");
     fs::write(&path, script).unwrap();

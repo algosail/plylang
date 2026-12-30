@@ -307,6 +307,7 @@ impl Checker {
         &mut self,
         origin: &str,
         known: &[KnownModule],
+        raw_known: &[KnownModule],
     ) -> Result<(), Diagnostic> {
         if self.seen_instances.contains(origin) {
             return Ok(());
@@ -314,6 +315,7 @@ impl Checker {
         let Some(known_module) = known_at(known, origin) else {
             return Ok(());
         };
+        let raw_module = known_at(raw_known, origin);
         self.seen_instances.insert(origin.to_string());
         let key = instance_key(known_module);
         // A superclass instance often lives in an imported module. Declare those
@@ -322,9 +324,9 @@ impl Checker {
             let Some(dep) = known_module.deps.get(index) else {
                 continue;
             };
-            self.import_instance_surface(dep, known)?;
+            self.import_instance_surface(dep, known, raw_known)?;
         }
-        for item in &known_module.module.items {
+        for (item_idx, item) in known_module.module.items.iter().enumerate() {
             if let Item::Instance(instance) = item {
                 // A head this file kept off `@` is not a type the importer can
                 // name. The interface omits that instance. Importing it would
@@ -332,8 +334,15 @@ impl Checker {
                 if crate::surface::instance_head_is_hidden(&known_module.module, instance) {
                     continue;
                 }
+                let raw_instance = raw_module
+                    .and_then(|rm| match rm.module.items.get(item_idx) {
+                        Some(Item::Instance(inst)) => Some(inst),
+                        _ => None,
+                    })
+                    .unwrap_or(instance);
                 self.declare_instance(
                     instance,
+                    raw_instance,
                     &known_module.module,
                     false,
                     &key,
@@ -345,9 +354,11 @@ impl Checker {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn declare_instance(
         &mut self,
         instance: &Instance,
+        raw_instance: &Instance,
         module: &Module,
         local: bool,
         origin: &str,
@@ -355,15 +366,22 @@ impl Checker {
         file: &str,
     ) -> Result<(), Diagnostic> {
         let mut seen_classes = HashSet::new();
+        let mut canonical_names = Vec::with_capacity(instance.class_names.len());
         for name in &instance.class_names {
-            if !seen_classes.insert(name.clone()) {
+            let canon = if local {
+                self.canonical(name).to_string()
+            } else {
+                name.clone()
+            };
+            if !seen_classes.insert(canon.clone()) {
                 return Err(self.error(instance.span, Error::DuplicateDefinition(name.to_string())));
             }
+            canonical_names.push(canon);
         }
         let mut classes = Vec::new();
-        for name in &instance.class_names {
-            let class = self.classes.get(name).cloned().ok_or_else(|| {
-                self.error(instance.span, Error::UndefinedClass(name.to_string()))
+        for (written, canon) in instance.class_names.iter().zip(&canonical_names) {
+            let class = self.classes.get(canon).cloned().ok_or_else(|| {
+                self.error(instance.span, Error::UndefinedClass(written.to_string()))
             })?;
             classes.push(class);
         }
@@ -402,9 +420,17 @@ impl Checker {
                 return Err(self.error(binding.name_span, error));
             }
         }
-        for (name, class) in instance.class_names.iter().zip(&classes) {
+        for (name, class) in canonical_names.iter().zip(&classes) {
             self.declare_class_instance(
-                instance, module, local, name, class, origin, known, file,
+                instance,
+                raw_instance,
+                module,
+                local,
+                name,
+                class,
+                origin,
+                known,
+                file,
             )?;
         }
         Ok(())
@@ -416,6 +442,7 @@ impl Checker {
     fn declare_class_instance(
         &mut self,
         instance: &Instance,
+        raw_instance: &Instance,
         module: &Module,
         local: bool,
         class_name: &str,
@@ -591,7 +618,7 @@ impl Checker {
                     }
                     MethodImpl::Quote(quote_term) => {
                         let synth_name =
-                            crate::surface::inline_method_word(instance, &method.name);
+                            crate::surface::inline_method_word(raw_instance, &method.name);
                         let (synth_scheme, extra) = self.synthesize_inline_method_scheme(
                             class,
                             method,

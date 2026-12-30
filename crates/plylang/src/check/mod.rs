@@ -46,6 +46,7 @@ pub fn check(module: &Module) -> Result<(), Diagnostic> {
 
 /// One module in an import closure, with the file that declared it.
 /// The same `origin` is the same nominal types.
+#[derive(Clone)]
 pub struct KnownModule {
     pub origin: String,
     pub module: Module,
@@ -660,7 +661,7 @@ impl Checker {
         let origin = self.module_key.clone();
         for item in &module.items {
             if let Item::Instance(instance) = item {
-                self.declare_instance(instance, module, true, &origin, &[], "")?;
+                self.declare_instance(instance, instance, module, true, &origin, &[], "")?;
             }
         }
         self.check_closed_surface(module)
@@ -772,7 +773,7 @@ impl Checker {
         for item in &module.items {
             if let Item::Instance(instance) = item {
                 if let Err(error) =
-                    self.declare_instance(instance, module, true, &origin, &[], "")
+                    self.declare_instance(instance, instance, module, true, &origin, &[], "")
                 {
                     errors.push(error);
                 }

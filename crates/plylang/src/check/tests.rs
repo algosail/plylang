@@ -3580,3 +3580,191 @@ fn pub_use_binds_locally_and_reexports() {
     .unwrap_err();
     assert_eq!(dup_err.message, "duplicate definition wrap");
 }
+
+#[test]
+fn qualified_and_renamed_types_in_exported_signatures_do_not_leak_provider_aliases() {
+    let reactive = parse(
+        "\
+..data Stream a | MkStream a ;
+..data Behavior a | MkBehavior a ;
+..class Mappable f
+  .fmap ( (f a) ( a -- b ) -- (f b) ) ;
+.impl Mappable Stream
+  .fmap [ swap MkStream>> swap call MkStream ] ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    // Provider uses qualified module alias `.R` in ..alias, ..data, ..def, ..val, and renamed `.MyBehavior`.
+    let model = parse(
+        "\
+.use \"Reactive\" .R ;
+.use \"Reactive\" Behavior .MyBehavior ;
+
+..alias NumStream = ( R/Stream Num ) ;
+..alias NumBehavior = ( MyBehavior Num ) ;
+
+..data Holder
+  .stream ( R/Stream Num )
+  .behavior ( MyBehavior Num ) ;
+
+..val defaultStream ( R/Stream Num ) 1 R/MkStream ;
+
+..def makeStream ( Num -- ( R/Stream Num ) ) R/MkStream ;
+..def toBehavior ( ( R/Stream Num ) -- ( MyBehavior Num ) ) R/MkStream>> R/MkBehavior ;
+..def readBehavior ( NumBehavior -- Num ) R/MkBehavior>> ;
+..def mapAny ( R/Mappable f => (f a) ( a -- b ) -- (f b) ) R/fmap ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    let reactive_known = super::KnownModule::new("Reactive.ply".to_string(), reactive.clone());
+    super::check_with_imports(
+        &model,
+        &[
+            super::ResolvedImport {
+                provider: &reactive,
+                import: &model.imports[0],
+                known: std::slice::from_ref(&reactive_known),
+            },
+            super::ResolvedImport {
+                provider: &reactive,
+                import: &model.imports[1],
+                known: std::slice::from_ref(&reactive_known),
+            },
+        ],
+    )
+    .unwrap();
+
+    let mut model_known = super::KnownModule::new("Model.ply".to_string(), model.clone());
+    model_known.deps = vec!["Reactive.ply".to_string(), "Reactive.ply".to_string()];
+    let known_for_consumer = vec![
+        model_known,
+        super::KnownModule::new("Reactive.ply".to_string(), reactive.clone()),
+    ];
+
+    // Consumer imports ONLY from Model — does NOT import Reactive or define `.R` or `MyBehavior`.
+    let consumer = parse(
+        "\
+.use \"Model\" NumStream NumBehavior Holder defaultStream makeStream toBehavior readBehavior mapAny ;
+
+.def bumpStream ( NumStream -- NumStream )
+  [ drop 1 ] mapAny ;
+
+.def run ( Num -- Num )
+  makeStream bumpStream toBehavior readBehavior drop
+  defaultStream dup toBehavior Holder stream>> toBehavior readBehavior ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    super::check_with_imports(
+        &consumer,
+        &[super::ResolvedImport {
+            provider: &model,
+            import: &consumer.imports[0],
+            known: &known_for_consumer,
+        }],
+    )
+    .unwrap();
+
+    // Consumer importing Model via its own qualified alias `.M` also works without importing Reactive.
+    let qualified_consumer = parse(
+        "\
+.use \"Model\" .M ;
+
+.def pipe ( M/NumStream -- M/NumBehavior )
+  [ drop 2 ] M/mapAny M/toBehavior ;
+
+.def run2 ( Num -- Num )
+  M/makeStream pipe M/readBehavior ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    super::check_with_imports(
+        &qualified_consumer,
+        &[super::ResolvedImport {
+            provider: &model,
+            import: &qualified_consumer.imports[0],
+            known: &known_for_consumer,
+        }],
+    )
+    .unwrap();
+}
+
+#[test]
+fn qualified_class_and_type_in_instance_propagate_without_provider_alias() {
+    let classes = parse(
+        "\
+..class Showable a
+  .render ( a -- Str ) ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    let inst_mod = parse(
+        "\
+.use \"Classes\" .C ;
+
+..data Tag | MkTag Str ;
+
+.impl C/Showable Tag
+  .render [ MkTag>> ] ;
+
+..def mkTag ( Str -- Tag ) MkTag ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    let classes_known = super::KnownModule::new("Classes.ply".to_string(), classes.clone());
+    super::check_with_imports(
+        &inst_mod,
+        &[super::ResolvedImport {
+            provider: &classes,
+            import: &inst_mod.imports[0],
+            known: std::slice::from_ref(&classes_known),
+        }],
+    )
+    .unwrap();
+
+    let mut inst_known = super::KnownModule::new("Inst.ply".to_string(), inst_mod.clone());
+    inst_known.deps = vec!["Classes.ply".to_string()];
+    let known_for_app = vec![inst_known, classes_known.clone()];
+
+    // App imports `render` from Classes and `mkTag` from Inst, without importing `.C`.
+    let app = parse(
+        "\
+.use \"Classes\" render ;
+.use \"Inst\" mkTag ;
+
+.def showTag ( Str -- Str )
+  mkTag render ;
+",
+        ParseMode::Source,
+    )
+    .unwrap();
+
+    super::check_with_imports(
+        &app,
+        &[
+            super::ResolvedImport {
+                provider: &classes,
+                import: &app.imports[0],
+                known: std::slice::from_ref(&classes_known),
+            },
+            super::ResolvedImport {
+                provider: &inst_mod,
+                import: &app.imports[1],
+                known: &known_for_app,
+            },
+        ],
+    )
+    .unwrap();
+}
