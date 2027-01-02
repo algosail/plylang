@@ -20,11 +20,11 @@ pub const LANGUAGE_VERSION: u32 = 3;
 
 pub use ast::Module;
 pub use build::{
-    available_import_paths, buffer_notes, buffer_notes_editor, buffer_notes_editor_with,
-    buffer_notes_open, build, build_exports, build_watch, build_with, check_buffer, check_package,
-    compile, compile_with, javascript_file, load_provider, load_surface, provider_file,
-    read_module, stack_sites, BufferNotes, BuildError, BuildFlags, CompileFlags, OpenFault,
-    OpenText,
+    available_import_paths, buffer_notes, buffer_notes_editor, buffer_notes_editor_cached,
+    buffer_notes_editor_with, buffer_notes_open, build, build_exports, build_watch, build_with,
+    check_buffer, check_package, compile, compile_with, javascript_file, load_provider,
+    load_surface, provider_file, read_module, stack_sites, BufferNotes, BuildError, BuildFlags,
+    CompileFlags, EditorCache, OpenFault, OpenText,
 };
 pub use check::{check, javascript, KnownModule, ResolvedImport, StackAt};
 pub use codes::Error;

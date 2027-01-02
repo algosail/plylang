@@ -11,6 +11,7 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::{
@@ -19,8 +20,10 @@ use lsp_types::{
 };
 use plylang::span::Span;
 use plylang::{
-    buffer_notes_editor_with, utf16_position, OpenFault, OpenText, Related, StackAt,
+    buffer_notes_editor_cached, utf16_position, EditorCache, OpenFault, OpenText, Related, StackAt,
 };
+
+const CHANGE_DEBOUNCE: Duration = Duration::from_millis(80);
 
 use cache::{OpenBuffer, OpenBuffers, WorkspaceCache};
 use complete::{complete_with, Completion, CompletionKind};
@@ -71,23 +74,34 @@ fn serve(connection: Connection) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let mut docs: HashMap<String, Opened> = HashMap::new();
     let mut cache = WorkspaceCache::new();
+    let mut editor_cache = EditorCache::new();
     let mut pending: VecDeque<Message> = VecDeque::new();
-    let mut dirty: VecDeque<String> = VecDeque::new();
+    let mut dirty: Vec<(String, Instant)> = Vec::new();
     loop {
         if pending.is_empty() {
-            if let Some(uri) = dirty.pop_front() {
+            if let Some(idx) = next_ready_dirty(&dirty, Instant::now()) {
+                let (uri, _) = dirty.remove(idx);
                 drain_into(&connection, &mut pending);
                 if !pending.is_empty() {
-                    dirty.push_front(uri);
+                    dirty.insert(0, (uri, Instant::now()));
                     continue;
                 }
                 if docs.contains_key(&uri) {
-                    refresh_and_propagate(&connection, &mut docs, &uri)?;
+                    refresh_and_propagate(&connection, &mut docs, &mut editor_cache, &uri)?;
                 }
                 continue;
             }
-            let Ok(msg) = connection.receiver.recv() else {
-                break;
+            let msg = if let Some(wait) = next_dirty_wait(&dirty, Instant::now()) {
+                match connection.receiver.recv_timeout(wait) {
+                    Ok(msg) => msg,
+                    Err(error) if error.is_timeout() => continue,
+                    Err(_) => break,
+                }
+            } else {
+                let Ok(msg) = connection.receiver.recv() else {
+                    break;
+                };
+                msg
             };
             let is_shutdown = matches!(&msg, Message::Request(r) if r.method == "shutdown");
             pending.push_back(msg);
@@ -123,10 +137,15 @@ fn serve(connection: Connection) -> Result<(), String> {
                 }
                 if request.method == "textDocument/hover" {
                     if let Some(uri) = request_document_uri(&request) {
-                        if let Some(pos) = dirty.iter().position(|u| u == &uri) {
+                        if let Some(pos) = dirty.iter().position(|(u, _)| u == &uri) {
                             dirty.remove(pos);
                             if docs.contains_key(&uri) {
-                                refresh_and_propagate(&connection, &mut docs, &uri)?;
+                                refresh_and_propagate(
+                                    &connection,
+                                    &mut docs,
+                                    &mut editor_cache,
+                                    &uri,
+                                )?;
                             }
                         }
                     }
@@ -181,7 +200,7 @@ fn serve(connection: Connection) -> Result<(), String> {
             }
             Message::Notification(notification) => {
                 if let Some(uri) = closed_uri(&notification) {
-                    dirty.retain(|u| u != &uri);
+                    dirty.retain(|(u, _)| u != &uri);
                     let path = docs
                         .get(&uri)
                         .map(|opened| opened.canonical.clone())
@@ -189,11 +208,17 @@ fn serve(connection: Connection) -> Result<(), String> {
                     docs.remove(&uri);
                     let stale = importers_of(&docs, &path, &uri);
                     for other in stale {
-                        refresh(&connection, &mut docs, &other)?;
+                        refresh(&connection, &mut docs, &mut editor_cache, &other)?;
                     }
                     continue;
                 }
-                if let Some((uri, text, version)) = document_text(&notification) {
+                if let Some(uri) = saved_uri(&notification) {
+                    if let Some((_, due)) = dirty.iter_mut().find(|(u, _)| u == &uri) {
+                        *due = Instant::now();
+                    }
+                    continue;
+                }
+                if let Some((uri, text, version, immediate)) = document_text(&notification) {
                     match docs.get_mut(&uri) {
                         Some(opened) => {
                             opened.text = text;
@@ -204,8 +229,15 @@ fn serve(connection: Connection) -> Result<(), String> {
                             docs.insert(uri.clone(), Opened::new(canonical, text, version));
                         }
                     }
-                    if !dirty.iter().any(|u| u == &uri) {
-                        dirty.push_back(uri);
+                    let due = if immediate {
+                        Instant::now()
+                    } else {
+                        Instant::now() + CHANGE_DEBOUNCE
+                    };
+                    if let Some((_, existing)) = dirty.iter_mut().find(|(u, _)| u == &uri) {
+                        *existing = due;
+                    } else {
+                        dirty.push((uri, due));
                     }
                 }
             }
@@ -213,6 +245,25 @@ fn serve(connection: Connection) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn next_ready_dirty(dirty: &[(String, Instant)], now: Instant) -> Option<usize> {
+    dirty.iter().position(|(_, due)| *due <= now)
+}
+
+fn next_dirty_wait(dirty: &[(String, Instant)], now: Instant) -> Option<Duration> {
+    dirty
+        .iter()
+        .map(|(_, due)| due.saturating_duration_since(now))
+        .min()
+}
+
+fn saved_uri(notification: &Notification) -> Option<String> {
+    if notification.method != "textDocument/didSave" {
+        return None;
+    }
+    let params: DidClose = serde_json::from_value(notification.params.clone()).ok()?;
+    Some(params.text_document.uri)
 }
 
 fn drain_into(connection: &Connection, pending: &mut VecDeque<Message>) {
@@ -237,10 +288,11 @@ fn request_document_uri(request: &Request) -> Option<String> {
 fn refresh_and_propagate(
     connection: &Connection,
     docs: &mut HashMap<String, Opened>,
+    editor_cache: &mut EditorCache,
     uri: &str,
 ) -> Result<(), String> {
     let before = docs.get(uri).and_then(|opened| opened.surface.clone());
-    refresh(connection, docs, uri)?;
+    refresh(connection, docs, editor_cache, uri)?;
     let after = docs.get(uri).and_then(|opened| opened.surface.clone());
     if before != after {
         let path = docs
@@ -249,13 +301,13 @@ fn refresh_and_propagate(
             .unwrap_or_else(|| canonical_path(uri));
         let stale = importers_of(docs, &path, uri);
         for other in stale {
-            refresh(connection, docs, &other)?;
+            refresh(connection, docs, editor_cache, &other)?;
         }
     }
     Ok(())
 }
 
-fn document_text(notification: &Notification) -> Option<(String, String, Option<i32>)> {
+fn document_text(notification: &Notification) -> Option<(String, String, Option<i32>, bool)> {
     match notification.method.as_str() {
         "textDocument/didOpen" => {
             let params: DidOpen = serde_json::from_value(notification.params.clone()).ok()?;
@@ -263,12 +315,18 @@ fn document_text(notification: &Notification) -> Option<(String, String, Option<
                 params.text_document.uri,
                 params.text_document.text,
                 params.text_document.version,
+                true,
             ))
         }
         "textDocument/didChange" => {
             let params: DidChange = serde_json::from_value(notification.params.clone()).ok()?;
             let text = params.content_changes.last()?.text.clone();
-            Some((params.text_document.uri, text, params.text_document.version))
+            Some((
+                params.text_document.uri,
+                text,
+                params.text_document.version,
+                false,
+            ))
         }
         _ => None,
     }
@@ -685,9 +743,10 @@ fn related_information(docs: &HashMap<String, Opened>, related: &Related) -> ser
 fn refresh(
     connection: &Connection,
     docs: &mut HashMap<String, Opened>,
+    editor_cache: &mut EditorCache,
     uri: &str,
 ) -> Result<(), String> {
-    let notes = notes_of(docs, uri);
+    let notes = notes_of(docs, editor_cache, uri);
     let notification = {
         let text = &docs[uri].text;
         publish(uri, text, &notes, docs)
@@ -715,7 +774,11 @@ fn refresh(
         .map_err(|error| error.to_string())
 }
 
-fn notes_of(docs: &HashMap<String, Opened>, uri: &str) -> plylang::BufferNotes {
+fn notes_of(
+    docs: &HashMap<String, Opened>,
+    editor_cache: &mut EditorCache,
+    uri: &str,
+) -> plylang::BufferNotes {
     let path = uri_path(uri);
     let mut held = Vec::new();
     for (other, opened) in docs {
@@ -740,7 +803,13 @@ fn notes_of(docs: &HashMap<String, Opened>, uri: &str) -> plylang::BufferNotes {
             fault: *fault,
         })
         .collect();
-    buffer_notes_editor_with(Path::new(&path), &docs[uri].text, &open, unused::unused_imports)
+    buffer_notes_editor_cached(
+        editor_cache,
+        Path::new(&path),
+        &docs[uri].text,
+        &open,
+        unused::unused_imports,
+    )
 }
 
 fn importers_of(docs: &HashMap<String, Opened>, path: &Path, skip: &str) -> Vec<String> {

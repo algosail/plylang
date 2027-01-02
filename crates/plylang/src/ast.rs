@@ -22,6 +22,128 @@ impl Module {
     pub fn has_exports(&self) -> bool {
         matches!(self.exports, Exports::List(_)) || self.has_reexports()
     }
+
+    /// Lightweight copy of this module keeping only interface declarations
+    /// (imports, exports, types, synonyms, classes, instance heads, and word/var
+    /// headers) while stripping all function bodies, match clauses, tests, docs,
+    /// and non-declaration top-level expressions.
+    pub fn interface_only(&self) -> Module {
+        let mut items = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            match item {
+                Item::Data(data) => {
+                    let mut copy = data.clone();
+                    copy.doc.clear();
+                    items.push(Item::Data(copy));
+                }
+                Item::Synonym(syn) => {
+                    let mut copy = syn.clone();
+                    copy.doc.clear();
+                    items.push(Item::Synonym(copy));
+                }
+                Item::Var(var) => {
+                    let mut copy = var.clone();
+                    copy.doc.clear();
+                    items.push(Item::Var(copy));
+                }
+                Item::Class(class) => {
+                    let mut copy = class.clone();
+                    copy.doc.clear();
+                    for method in &mut copy.methods {
+                        method.doc.clear();
+                    }
+                    items.push(Item::Class(copy));
+                }
+                Item::Def(def) => {
+                    items.push(Item::Def(strip_def(def)));
+                }
+                Item::Instance(inst) => {
+                    let methods = inst
+                        .methods
+                        .iter()
+                        .map(|m| MethodBind {
+                            name: m.name.clone(),
+                            name_span: m.name_span,
+                            body: match &m.body {
+                                MethodImpl::Word(w) => MethodImpl::Word(w.clone()),
+                                MethodImpl::Quote(t) => MethodImpl::Quote(Term {
+                                    span: t.span,
+                                    node: TermNode::Quote(Vec::new()),
+                                }),
+                            },
+                        })
+                        .collect();
+                    items.push(Item::Instance(Instance {
+                        span: inst.span,
+                        constraints: inst.constraints.clone(),
+                        class_names: inst.class_names.clone(),
+                        args: inst.args.clone(),
+                        newtype: inst.newtype,
+                        methods,
+                    }));
+                }
+                Item::Exec(terms) => {
+                    let mut kept = Vec::new();
+                    for term in terms {
+                        match &term.node {
+                            TermNode::LocalDef(def) => {
+                                kept.push(Term {
+                                    span: term.span,
+                                    node: TermNode::LocalDef(Box::new(strip_def(def))),
+                                });
+                            }
+                            TermNode::VarDecl {
+                                name,
+                                name_span,
+                                ty: Some(ty),
+                                mutable,
+                                ..
+                            } => {
+                                kept.push(Term {
+                                    span: term.span,
+                                    node: TermNode::VarDecl {
+                                        name: name.clone(),
+                                        name_span: *name_span,
+                                        ty: Some(ty.clone()),
+                                        mutable: *mutable,
+                                        doc: String::new(),
+                                    },
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !kept.is_empty() {
+                        items.push(Item::Exec(kept));
+                    }
+                }
+                Item::Probe(_) => {}
+            }
+        }
+        Module {
+            span: self.span,
+            language: self.language,
+            exports: self.exports.clone(),
+            imports: self.imports.clone(),
+            items,
+        }
+    }
+}
+
+fn strip_def(def: &Def) -> Def {
+    Def {
+        span: def.span,
+        name_span: def.name_span,
+        vis: def.vis,
+        name: def.name.clone(),
+        scheme: def.scheme.clone(),
+        param_names: Vec::new(),
+        body: Vec::new(),
+        clauses: Vec::new(),
+        from_stack: def.from_stack,
+        has_body: def.has_body,
+        doc: String::new(),
+    }
 }
 
 /// The names another module can import.

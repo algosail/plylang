@@ -32,6 +32,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Import, Item, Lit, Module, Scheme, Term, TermNode};
 
+use std::sync::Arc;
+
 use crate::builtin;
 use crate::codes::Error;
 use crate::diagnostic::Diagnostic;
@@ -49,7 +51,7 @@ pub fn check(module: &Module) -> Result<(), Diagnostic> {
 #[derive(Clone)]
 pub struct KnownModule {
     pub origin: String,
-    pub module: Module,
+    pub module: Arc<Module>,
     /// File origins of `module.imports`, in order.
     pub deps: Vec<String>,
     /// Package root and module path. Empty uses `origin` as the instance identity.
@@ -61,7 +63,7 @@ impl KnownModule {
     pub(crate) fn new(origin: impl Into<String>, module: Module) -> Self {
         Self {
             origin: origin.into(),
-            module,
+            module: Arc::new(module),
             deps: Vec::new(),
             module_key: String::new(),
         }
@@ -424,6 +426,15 @@ struct Checker {
     refinements: HashMap<u32, Refinement>,
     /// Names published directly by `"Mod" @` / `"Mod" ( ... ) @` re-exports in this module.
     reexported_names: HashMap<String, Span>,
+    /// Per-check cache of canonicalized `KnownModule`s keyed by non-empty `origin`.
+    canonical_cache: HashMap<String, KnownModule>,
+    /// Origins whose nominal data types, synonyms, and classes have already been
+    /// staged into this checker during the current check pass.
+    seen_type_origins: HashSet<String>,
+    /// Accumulated type/synonym arities across all `KnownModule`s seen in this pass.
+    known_extra_arity: HashMap<String, usize>,
+    /// Origins whose arities have been added to `known_extra_arity`.
+    seen_arity_origins: HashSet<String>,
 }
 
 impl Checker {
@@ -503,6 +514,10 @@ impl Checker {
             seen_instances: HashSet::new(),
             refinements: HashMap::new(),
             reexported_names: HashMap::new(),
+            canonical_cache: HashMap::new(),
+            seen_type_origins: HashSet::new(),
+            known_extra_arity: HashMap::new(),
+            seen_arity_origins: HashSet::new(),
         };
         checker.preload();
         checker
@@ -583,6 +598,10 @@ impl Checker {
         self.seen_instances.clear();
         self.refinements.clear();
         self.reexported_names.clear();
+        self.canonical_cache.clear();
+        self.seen_type_origins.clear();
+        self.known_extra_arity.clear();
+        self.seen_arity_origins.clear();
         self.preload();
     }
 

@@ -55,8 +55,8 @@ mod session;
 mod tests;
 
 pub use editor::{
-    buffer_notes, buffer_notes_editor, buffer_notes_editor_with, buffer_notes_open, check_buffer,
-    stack_sites, BufferNotes, OpenFault, OpenText,
+    buffer_notes, buffer_notes_editor, buffer_notes_editor_cached, buffer_notes_editor_with,
+    buffer_notes_open, check_buffer, stack_sites, BufferNotes, EditorCache, OpenFault, OpenText,
 };
 pub use package::{
     available_import_paths, load_provider, load_surface, provider_file, read_module,
@@ -520,7 +520,7 @@ fn snippet_javascript(path: &Path) -> Result<String, BuildError> {
 
 trait LoadedUnit {
     fn file(&self) -> &Path;
-    fn loaded_module(&self) -> &Module;
+    fn loaded_interface(&self) -> std::sync::Arc<Module>;
     fn loaded_root(&self) -> &Path;
     fn loaded_module_path(&self) -> Option<&str>;
     fn dep_ids(&self) -> &[usize];
@@ -537,7 +537,7 @@ fn known_at(units: &[impl LoadedUnit], id: usize) -> KnownModule {
         .collect();
     known_module(
         &origin,
-        unit.loaded_module().clone(),
+        unit.loaded_interface(),
         unit.loaded_root(),
         unit.loaded_module_path(),
         deps,
@@ -546,7 +546,7 @@ fn known_at(units: &[impl LoadedUnit], id: usize) -> KnownModule {
 
 fn known_module(
     origin: &str,
-    module: Module,
+    module: std::sync::Arc<Module>,
     package_root: &Path,
     module_path: Option<&str>,
     deps: Vec<String>,

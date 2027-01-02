@@ -13,6 +13,7 @@ use crate::LANGUAGE_VERSION;
 
 use super::{os_error, pkg_error, BuildError, SessionOver};
 
+#[derive(Clone)]
 pub(crate) struct Package {
     pub(crate) root: PathBuf,
     pub(crate) source: PathBuf,

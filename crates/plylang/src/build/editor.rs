@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde_json::Value;
 
@@ -24,6 +26,208 @@ use super::session::{
     export_name_set, file_label, import_carries_value, import_cycle, runtime_words, Color,
 };
 use super::{known_at, LoadedUnit};
+
+const MAX_CACHED_FILES: usize = 512;
+const MAX_CACHED_PATHS: usize = 1024;
+
+type DiskStamp = (SystemTime, u64);
+
+struct CachedDiskModule {
+    stamp: DiskStamp,
+    interface: Arc<Module>,
+    runtime_words: Arc<HashSet<String>>,
+    export_names: Arc<HashSet<String>>,
+}
+
+/// Bounded, mtime-validated cache of parsed dependency interfaces and package
+/// metadata shared across editor checks in the language server.
+///
+/// Only stripped interface ASTs (no function bodies, match clauses, tests, or
+/// docs) are retained, keeping memory low while avoiding repeated disk reads
+/// and full re-parses of unchanged dependencies on every keystroke.
+#[derive(Default)]
+pub struct EditorCache {
+    files: HashMap<PathBuf, CachedDiskModule>,
+    packages: HashMap<PathBuf, (DiskStamp, Package)>,
+    package_exports: HashMap<PathBuf, (DiskStamp, Arc<HashMap<String, String>>)>,
+    installed: HashMap<(PathBuf, String), PathBuf>,
+    local_files: HashMap<(PathBuf, String), PathBuf>,
+    interface_files: HashMap<(PathBuf, String), PathBuf>,
+    canonical_paths: HashMap<PathBuf, PathBuf>,
+}
+
+impl EditorCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn canonical(&mut self, path: &Path) -> PathBuf {
+        if let Some(hit) = self.canonical_paths.get(path) {
+            return hit.clone();
+        }
+        let resolved = canonical(path);
+        if self.canonical_paths.len() >= MAX_CACHED_PATHS {
+            self.canonical_paths.clear();
+        }
+        self.canonical_paths.insert(path.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    fn read_package_cached(&mut self, root: &Path) -> Result<Package, crate::build::BuildError> {
+        let manifest = root.join("package.json");
+        if let Some(stamp) = disk_stamp(&manifest) {
+            if let Some((cached_stamp, pkg)) = self.packages.get(root) {
+                if *cached_stamp == stamp {
+                    return Ok(pkg.clone());
+                }
+            }
+            let pkg = read_package(root)?;
+            self.packages.insert(root.to_path_buf(), (stamp, pkg.clone()));
+            return Ok(pkg);
+        }
+        self.packages.remove(root);
+        read_package(root)
+    }
+
+    fn package_exports_cached(
+        &mut self,
+        root: &Path,
+        span: Span,
+        import_path: &str,
+    ) -> Result<Arc<HashMap<String, String>>, Diagnostic> {
+        let path = root.join("package.json");
+        let stamp = disk_stamp(&path);
+        if let Some(stamp) = stamp {
+            if let Some((cached_stamp, exports)) = self.package_exports.get(root) {
+                if *cached_stamp == stamp {
+                    return Ok(Arc::clone(exports));
+                }
+            }
+        }
+        let text = fs::read_to_string(&path).map_err(|_| missing(span, import_path))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|_| Diagnostic::new(span, Error::PackageJsonInvalid))?;
+        let exports = Arc::new(export_map(&value));
+        if let Some(stamp) = stamp {
+            self.package_exports
+                .insert(root.to_path_buf(), (stamp, Arc::clone(&exports)));
+        }
+        Ok(exports)
+    }
+
+    fn find_installed_cached(&mut self, start: &Path, name: &str) -> Option<PathBuf> {
+        let dir = start
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| start.to_path_buf());
+        let key = (dir, name.to_string());
+        if let Some(cached) = self.installed.get(&key) {
+            if cached.is_dir() {
+                return Some(cached.clone());
+            }
+            self.installed.remove(&key);
+        }
+        let found = find_installed(start, name)?;
+        if self.installed.len() >= MAX_CACHED_PATHS {
+            self.installed.clear();
+        }
+        self.installed.insert(key, found.clone());
+        Some(found)
+    }
+
+    fn exact_local_file_cached(&mut self, source: &Path, module_path: &str) -> Option<PathBuf> {
+        let key = (source.to_path_buf(), module_path.to_string());
+        if let Some(cached) = self.local_files.get(&key) {
+            if cached.is_file() {
+                return Some(cached.clone());
+            }
+            self.local_files.remove(&key);
+        }
+        let found = exact_local_file(source, module_path)?;
+        if self.local_files.len() >= MAX_CACHED_PATHS {
+            self.local_files.clear();
+        }
+        self.local_files.insert(key, found.clone());
+        Some(found)
+    }
+
+    fn interface_file_cached(&mut self, package_root: &Path, module_path: &str) -> Option<PathBuf> {
+        let key = (package_root.to_path_buf(), module_path.to_string());
+        if let Some(cached) = self.interface_files.get(&key) {
+            if cached.is_file() {
+                return Some(cached.clone());
+            }
+            self.interface_files.remove(&key);
+        }
+        let found = interface_file(package_root, module_path)?;
+        if self.interface_files.len() >= MAX_CACHED_PATHS {
+            self.interface_files.clear();
+        }
+        self.interface_files.insert(key, found.clone());
+        Some(found)
+    }
+
+    fn load_disk_module(
+        &mut self,
+        canonical_file: &Path,
+        file: &Path,
+        mode: ParseMode,
+        span: Span,
+    ) -> Result<(Arc<Module>, Arc<HashSet<String>>, Arc<HashSet<String>>), Diagnostic> {
+        let stamp = disk_stamp(canonical_file);
+        if let Some(stamp) = stamp {
+            if let Some(cached) = self.files.get(canonical_file) {
+                if cached.stamp == stamp {
+                    return Ok((
+                        Arc::clone(&cached.interface),
+                        Arc::clone(&cached.runtime_words),
+                        Arc::clone(&cached.export_names),
+                    ));
+                }
+            }
+        }
+        let source = fs::read_to_string(file).map_err(|error| {
+            let os = Error::Os(error.to_string());
+            Diagnostic::with_code(
+                span,
+                os.code(),
+                format!("{}: {}", file.display(), os.message()),
+            )
+        })?;
+        let parsed = parse(&source, mode).map_err(|error| {
+            let (line, col) = line_col(&source, error.span.start);
+            Diagnostic::with_code(
+                span,
+                error.code,
+                format!("{}:{line}:{col}: {}", file.display(), error.message),
+            )
+        })?;
+        let used = Arc::new(runtime_words(&parsed));
+        let exported = Arc::new(export_name_set(&parsed));
+        let interface = Arc::new(parsed.interface_only());
+        if let Some(stamp) = stamp {
+            if self.files.len() >= MAX_CACHED_FILES && !self.files.contains_key(canonical_file) {
+                self.files.clear();
+            }
+            self.files.insert(
+                canonical_file.to_path_buf(),
+                CachedDiskModule {
+                    stamp,
+                    interface: Arc::clone(&interface),
+                    runtime_words: Arc::clone(&used),
+                    export_names: Arc::clone(&exported),
+                },
+            );
+        }
+        Ok((interface, used, exported))
+    }
+}
+
+fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
 
 /// One editor check: the diagnostics, and the stack notes for the same text.
 /// `error` is the first of `errors`. Hover reads `sites`.
@@ -139,6 +343,20 @@ pub fn buffer_notes_editor_with(
     open: &[OpenText<'_>],
     extra_hints: impl FnOnce(&Module, &[ResolvedImport<'_>]) -> Vec<Hint>,
 ) -> BufferNotes {
+    let mut cache = EditorCache::new();
+    buffer_notes_editor_cached(&mut cache, path, source, open, extra_hints)
+}
+
+/// Cached variant of [`buffer_notes_editor_with`] for long-lived language server
+/// sessions. Reuses parsed dependency interfaces and package manifests validated
+/// by file mtime and size.
+pub fn buffer_notes_editor_cached(
+    cache: &mut EditorCache,
+    path: &Path,
+    source: &str,
+    open: &[OpenText<'_>],
+    extra_hints: impl FnOnce(&Module, &[ResolvedImport<'_>]) -> Vec<Hint>,
+) -> BufferNotes {
     let mode = if path.to_string_lossy().ends_with(".d.ply") {
         ParseMode::Interface
     } else {
@@ -163,7 +381,7 @@ pub fn buffer_notes_editor_with(
         let surface = (!had_parse_errors && ready).then(|| crate::surface::surface_key(&module));
         return assemble_notes(None, all_errors, sites, Vec::new(), Vec::new(), surface);
     };
-    let package = match read_package(&root) {
+    let package = match cache.read_package_cached(&root) {
         Ok(package) => package,
         Err(error) => {
             let mut all_errors = parse_errors;
@@ -185,7 +403,7 @@ pub fn buffer_notes_editor_with(
     let mut overlays = HashMap::new();
     for row in open {
         overlays.insert(
-            canonical(row.path),
+            cache.canonical(row.path),
             OpenCopy {
                 text: row.text,
                 checked: row.checked,
@@ -194,23 +412,26 @@ pub fn buffer_notes_editor_with(
         );
     }
     let mut doc = OpenDoc {
+        cache,
         package,
+        buffer_module: module,
         units: Vec::new(),
         by_file: HashMap::new(),
         by_module: HashMap::new(),
-        exports_cache: HashMap::new(),
+        doc_pkg_exports: HashMap::new(),
+        doc_installed: HashMap::new(),
         open: overlays,
         touched: Vec::new(),
         stale: Vec::new(),
     };
-    doc.push_buffer(path, module.clone());
+    doc.push_buffer(path);
     if let Err(error) = doc.visit(0, None) {
         let mut all_errors = parse_errors;
         all_errors.push(error);
         return assemble_notes(
             None,
             all_errors,
-            collect_sites(&module),
+            collect_sites(&doc.buffer_module),
             doc.dependency_paths(),
             Vec::new(),
             None,
@@ -230,10 +451,11 @@ pub fn buffer_notes_editor_with(
     )
 }
 
-
 struct DocUnit {
     path: PathBuf,
-    module: Module,
+    interface: Arc<Module>,
+    runtime_words: Arc<HashSet<String>>,
+    export_names: Arc<HashSet<String>>,
     package_root: PathBuf,
     module_path: Option<String>,
     /// `Data.Num` from the path, or the file name for a package outside this one.
@@ -249,12 +471,15 @@ struct OpenCopy<'a> {
     fault: Option<&'a OpenFault>,
 }
 
-struct OpenDoc<'a> {
+struct OpenDoc<'a, 'c> {
+    cache: &'c mut EditorCache,
     package: Package,
+    buffer_module: Module,
     units: Vec<DocUnit>,
     by_file: HashMap<PathBuf, usize>,
     by_module: HashMap<String, usize>,
-    exports_cache: HashMap<PathBuf, HashMap<String, String>>,
+    doc_pkg_exports: HashMap<PathBuf, Arc<HashMap<String, String>>>,
+    doc_installed: HashMap<(PathBuf, String), PathBuf>,
     /// Unsaved text keyed by the canonical path. Disk is the fallback.
     open: HashMap<PathBuf, OpenCopy<'a>>,
     /// Every file `load` considered, in visit order. A parse failure still
@@ -264,20 +489,32 @@ struct OpenDoc<'a> {
     stale: Vec<Hint>,
 }
 
-impl<'a> OpenDoc<'a> {
-    fn push_buffer(&mut self, path: &Path, module: Module) {
-        let file = canonical(path);
-        let source_root = canonical(&self.package.source);
+impl<'a, 'c> OpenDoc<'a, 'c> {
+    fn push_buffer(&mut self, path: &Path) {
+        let file = self.cache.canonical(path);
+        let source_root = self.cache.canonical(&self.package.source);
         let module_path = file
             .starts_with(&source_root)
             .then(|| module_path_of(&source_root, &file));
-        self.insert(file, module, self.package.root.clone(), module_path);
+        let used = Arc::new(runtime_words(&self.buffer_module));
+        let exported = Arc::new(export_name_set(&self.buffer_module));
+        let interface = Arc::new(self.buffer_module.interface_only());
+        self.insert(
+            file,
+            interface,
+            used,
+            exported,
+            self.package.root.clone(),
+            module_path,
+        );
     }
 
     fn insert(
         &mut self,
         file: PathBuf,
-        module: Module,
+        interface: Arc<Module>,
+        runtime_words: Arc<HashSet<String>>,
+        export_names: Arc<HashSet<String>>,
         package_root: PathBuf,
         module_path: Option<String>,
     ) -> usize {
@@ -292,7 +529,9 @@ impl<'a> OpenDoc<'a> {
         }
         self.units.push(DocUnit {
             path: file,
-            module,
+            interface,
+            runtime_words,
+            export_names,
             package_root,
             module_path,
             label,
@@ -319,10 +558,10 @@ impl<'a> OpenDoc<'a> {
             return Ok(());
         }
         self.units[id].linked = true;
-        let module = self.units[id].module.clone();
-        let used = runtime_words(&module);
-        let exported = export_name_set(&module);
-        for import in &module.imports {
+        let interface = Arc::clone(&self.units[id].interface);
+        let used = Arc::clone(&self.units[id].runtime_words);
+        let exported = Arc::clone(&self.units[id].export_names);
+        for import in &interface.imports {
             let here = if id == 0 {
                 import.span
             } else {
@@ -332,7 +571,8 @@ impl<'a> OpenDoc<'a> {
             if target == id {
                 return Err(Diagnostic::new(here, doc_cycle(&self.units, &[id], id)));
             }
-            let value = import_carries_value(&used, &exported, import, &self.units[target].module);
+            let value =
+                import_carries_value(&used, &exported, import, &self.units[target].interface);
             self.units[id].deps.push(target);
             self.units[id].value_edge.push(value);
             self.link_doc(target, Some(here))?;
@@ -364,7 +604,7 @@ impl<'a> OpenDoc<'a> {
             }
             if color[dep] == Color::Gray {
                 let here = if id == 0 {
-                    self.units[id].module.imports[index].span
+                    self.buffer_module.imports[index].span
                 } else {
                     self.buffer_import_span(id)
                 };
@@ -382,10 +622,10 @@ impl<'a> OpenDoc<'a> {
     fn buffer_import_span(&self, id: usize) -> Span {
         for (index, dep) in self.units[0].deps.iter().copied().enumerate() {
             if dep == id || self.doc_reaches(dep, id) {
-                return self.units[0].module.imports[index].span;
+                return self.buffer_module.imports[index].span;
             }
         }
-        self.units[0].module.span
+        self.buffer_module.span
     }
 
     fn doc_reaches(&self, from: usize, goal: usize) -> bool {
@@ -425,7 +665,10 @@ impl<'a> OpenDoc<'a> {
             if let Some(id) = self.by_module.get(module_path).copied() {
                 return Ok(id);
             }
-            let Some(file) = exact_local_file(&self.package.source, module_path) else {
+            let Some(file) = self
+                .cache
+                .exact_local_file_cached(&self.package.source, module_path)
+            else {
                 return Err(missing(span, import_path));
             };
             return self.load(
@@ -445,7 +688,10 @@ impl<'a> OpenDoc<'a> {
                 import_path,
             );
         }
-        if let Some(file) = interface_file(&package_root, module_path) {
+        if let Some(file) = self
+            .cache
+            .interface_file_cached(&package_root, module_path)
+        {
             return self.load(
                 file,
                 package_root,
@@ -465,12 +711,7 @@ impl<'a> OpenDoc<'a> {
         import_path: &str,
         span: Span,
     ) -> Result<usize, Diagnostic> {
-        let start = self
-            .by_file
-            .iter()
-            .find(|(_, id)| **id == from)
-            .map(|(path, _)| path.clone())
-            .unwrap_or_else(|| self.package.root.clone());
+        let start = self.units[from].path.clone();
         if self.units[from].package_root == self.package.root
             && path_under(&self.package.source, &self.units[from].path)
             && self.package.dev_only(name)
@@ -480,8 +721,19 @@ impl<'a> OpenDoc<'a> {
                 Error::DevDependency(import_path.to_string()),
             ));
         }
-        let Some(pkg_root) = find_installed(&start, name) else {
-            return Err(missing(span, import_path));
+        let dir = start
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| start.clone());
+        let inst_key = (dir, name.to_string());
+        let pkg_root = if let Some(hit) = self.doc_installed.get(&inst_key) {
+            hit.clone()
+        } else {
+            let Some(found) = self.cache.find_installed_cached(&start, name) else {
+                return Err(missing(span, import_path));
+            };
+            self.doc_installed.insert(inst_key, found.clone());
+            found
         };
         let exports = self.package_exports(&pkg_root, span, import_path)?;
         let Some(target) = exports.get(&export_key(subpath)).cloned() else {
@@ -504,12 +756,18 @@ impl<'a> OpenDoc<'a> {
         span: Span,
         import_path: &str,
     ) -> Result<usize, Diagnostic> {
+        if let Some(cached_canon) = self.cache.canonical_paths.get(&file) {
+            if let Some(id) = self.by_file.get(cached_canon).copied() {
+                self.touched.push(cached_canon.clone());
+                return Ok(id);
+            }
+        }
         if !file.is_file() {
             return Err(missing(span, import_path));
         }
-        let canonical = canonical(&file);
-        self.touched.push(canonical.clone());
-        if let Some(id) = self.by_file.get(&canonical).copied() {
+        let canonical_file = self.cache.canonical(&file);
+        self.touched.push(canonical_file.clone());
+        if let Some(id) = self.by_file.get(&canonical_file).copied() {
             return Ok(id);
         }
         let mode = if file.to_string_lossy().ends_with(".d.ply") {
@@ -519,8 +777,8 @@ impl<'a> OpenDoc<'a> {
         };
         // The last surface stands in for text that does not check. The import
         // then carries one hint, and the jump is the error in the open text.
-        if let Some(checked) = self.open.get(&canonical).and_then(|row| row.checked) {
-            let module = parse(checked, mode).map_err(|error| {
+        if let Some(checked) = self.open.get(&canonical_file).and_then(|row| row.checked) {
+            let parsed = parse(checked, mode).map_err(|error| {
                 let (line, col) = line_col(checked, error.span.start);
                 Diagnostic::with_code(
                     span,
@@ -529,9 +787,9 @@ impl<'a> OpenDoc<'a> {
                 )
             })?;
             let shown = module_path.clone().unwrap_or_else(|| file_label(&file));
-            let related = self.open.get(&canonical).and_then(|row| {
+            let related = self.open.get(&canonical_file).and_then(|row| {
                 row.fault.map(|fault| Related {
-                    path: canonical.display().to_string(),
+                    path: canonical_file.display().to_string(),
                     span: fault.span,
                     message: fault.message.clone(),
                 })
@@ -542,37 +800,51 @@ impl<'a> OpenDoc<'a> {
                 related,
                 unnecessary: false,
             });
-            return Ok(self.insert(canonical, module, package_root, module_path));
+            let used = Arc::new(runtime_words(&parsed));
+            let exported = Arc::new(export_name_set(&parsed));
+            let interface = Arc::new(parsed.interface_only());
+            return Ok(self.insert(
+                canonical_file,
+                interface,
+                used,
+                exported,
+                package_root,
+                module_path,
+            ));
         }
         // The editor copy wins over disk, including when the parse fails.
-        let module = {
-            let from_editor = self.open.get(&canonical).map(|row| row.text);
-            let disk = if from_editor.is_none() {
-                Some(fs::read_to_string(&file).map_err(|error| {
-                    let os = Error::Os(error.to_string());
-                    Diagnostic::with_code(
-                        span,
-                        os.code(),
-                        format!("{}: {}", file.display(), os.message()),
-                    )
-                })?)
-            } else {
-                None
-            };
-            let source = match from_editor {
-                Some(text) => text,
-                None => disk.as_deref().unwrap(),
-            };
-            parse(source, mode).map_err(|error| {
-                let (line, col) = line_col(source, error.span.start);
+        if let Some(from_editor) = self.open.get(&canonical_file).map(|row| row.text) {
+            let parsed = parse(from_editor, mode).map_err(|error| {
+                let (line, col) = line_col(from_editor, error.span.start);
                 Diagnostic::with_code(
                     span,
                     error.code,
                     format!("{}:{line}:{col}: {}", file.display(), error.message),
                 )
-            })?
-        };
-        Ok(self.insert(canonical, module, package_root, module_path))
+            })?;
+            let used = Arc::new(runtime_words(&parsed));
+            let exported = Arc::new(export_name_set(&parsed));
+            let interface = Arc::new(parsed.interface_only());
+            return Ok(self.insert(
+                canonical_file,
+                interface,
+                used,
+                exported,
+                package_root,
+                module_path,
+            ));
+        }
+        let (interface, used, exported) =
+            self.cache
+                .load_disk_module(&canonical_file, &file, mode, span)?;
+        Ok(self.insert(
+            canonical_file,
+            interface,
+            used,
+            exported,
+            package_root,
+            module_path,
+        ))
     }
 
     fn package_exports(
@@ -580,20 +852,17 @@ impl<'a> OpenDoc<'a> {
         root: &Path,
         span: Span,
         import_path: &str,
-    ) -> Result<HashMap<String, String>, Diagnostic> {
-        if root == self.package.root {
-            return Ok(self.package.exports.clone());
+    ) -> Result<Arc<HashMap<String, String>>, Diagnostic> {
+        if let Some(hit) = self.doc_pkg_exports.get(root) {
+            return Ok(Arc::clone(hit));
         }
-        if let Some(cached) = self.exports_cache.get(root) {
-            return Ok(cached.clone());
-        }
-        let path = root.join("package.json");
-        let text = fs::read_to_string(&path).map_err(|_| missing(span, import_path))?;
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|_| Diagnostic::new(span, Error::PackageJsonInvalid))?;
-        let exports = export_map(&value);
-        self.exports_cache
-            .insert(root.to_path_buf(), exports.clone());
+        let exports = if root == self.package.root {
+            Arc::new(self.package.exports.clone())
+        } else {
+            self.cache.package_exports_cached(root, span, import_path)?
+        };
+        self.doc_pkg_exports
+            .insert(root.to_path_buf(), Arc::clone(&exports));
         Ok(exports)
     }
 
@@ -601,21 +870,23 @@ impl<'a> OpenDoc<'a> {
         &self,
         extra_hints: impl FnOnce(&Module, &[ResolvedImport<'_>]) -> Vec<Hint>,
     ) -> (Vec<Diagnostic>, Vec<StackAt>, Vec<Hint>, Option<String>) {
-        let import_count = self.units[0].module.imports.len();
-        let mut providers = Vec::with_capacity(import_count);
+        let import_count = self.buffer_module.imports.len();
+        let unit_known: Vec<KnownModule> = (0..self.units.len())
+            .map(|id| known_at(&self.units, id))
+            .collect();
         let mut knowns = Vec::with_capacity(import_count);
-        let mut imports = Vec::with_capacity(import_count);
         for index in 0..import_count {
             let dep = self.units[0].deps[index];
-            providers.push(self.units[dep].module.clone());
-            knowns.push(self.closure_without(dep, Some(0)));
-            imports.push(self.units[0].module.imports[index].clone());
+            knowns.push(self.closure_without(&unit_known, dep, Some(0)));
         }
         let resolved: Vec<ResolvedImport<'_>> = (0..import_count)
-            .map(|index| ResolvedImport {
-                provider: &providers[index],
-                import: &imports[index],
-                known: &knowns[index],
+            .map(|index| {
+                let dep = self.units[0].deps[index];
+                ResolvedImport {
+                    provider: self.units[dep].interface.as_ref(),
+                    import: &self.buffer_module.imports[index],
+                    known: &knowns[index],
+                }
             })
             .collect();
         let key = module_key_of(
@@ -623,16 +894,21 @@ impl<'a> OpenDoc<'a> {
             self.units[0].module_path.as_deref(),
         );
         let mut hints = self.stale.clone();
-        hints.extend(extra_hints(&self.units[0].module, &resolved));
-        let noted = check_and_note(&self.units[0].module, &resolved, &key);
+        hints.extend(extra_hints(&self.buffer_module, &resolved));
+        let noted = check_and_note(&self.buffer_module, &resolved, &key);
         let surface = noted
             .surface_ready
-            .then(|| crate::surface::surface_key(&self.units[0].module));
+            .then(|| crate::surface::surface_key(&self.buffer_module));
         let errors = noted.errors;
         let sites = if !noted.sites.is_empty() {
             noted.sites
         } else {
-            self.sites()
+            let sites = collect_sites_with_imports_key(&self.buffer_module, &resolved, &key);
+            if sites.is_empty() {
+                collect_sites(&self.buffer_module)
+            } else {
+                sites
+            }
         };
         (errors, sites, hints, surface)
     }
@@ -648,37 +924,12 @@ impl<'a> OpenDoc<'a> {
         out
     }
 
-    fn sites(&self) -> Vec<StackAt> {
-        let import_count = self.units[0].module.imports.len();
-        let mut providers = Vec::with_capacity(import_count);
-        let mut knowns = Vec::with_capacity(import_count);
-        let mut imports = Vec::with_capacity(import_count);
-        for index in 0..import_count {
-            let dep = self.units[0].deps[index];
-            providers.push(self.units[dep].module.clone());
-            knowns.push(self.closure_without(dep, Some(0)));
-            imports.push(self.units[0].module.imports[index].clone());
-        }
-        let resolved: Vec<ResolvedImport<'_>> = (0..import_count)
-            .map(|index| ResolvedImport {
-                provider: &providers[index],
-                import: &imports[index],
-                known: &knowns[index],
-            })
-            .collect();
-        let key = module_key_of(
-            &self.units[0].package_root,
-            self.units[0].module_path.as_deref(),
-        );
-        let sites = collect_sites_with_imports_key(&self.units[0].module, &resolved, &key);
-        if sites.is_empty() {
-            collect_sites(&self.units[0].module)
-        } else {
-            sites
-        }
-    }
-
-    fn closure_without(&self, id: usize, skip: Option<usize>) -> Vec<KnownModule> {
+    fn closure_without(
+        &self,
+        unit_known: &[KnownModule],
+        id: usize,
+        skip: Option<usize>,
+    ) -> Vec<KnownModule> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut pending = vec![id];
@@ -686,7 +937,7 @@ impl<'a> OpenDoc<'a> {
             if skip == Some(current) || !seen.insert(current) {
                 continue;
             }
-            out.push(known_at(&self.units, current));
+            out.push(unit_known[current].clone());
             for dep in &self.units[current].deps {
                 pending.push(*dep);
             }
@@ -724,13 +975,12 @@ fn doc_cycle(units: &[DocUnit], stack: &[usize], again: usize) -> Error {
     import_cycle(names)
 }
 
-
 impl LoadedUnit for DocUnit {
     fn file(&self) -> &Path {
         &self.path
     }
-    fn loaded_module(&self) -> &Module {
-        &self.module
+    fn loaded_interface(&self) -> Arc<Module> {
+        Arc::clone(&self.interface)
     }
     fn loaded_root(&self) -> &Path {
         &self.package_root
@@ -742,4 +992,3 @@ impl LoadedUnit for DocUnit {
         &self.deps
     }
 }
-

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -46,6 +47,7 @@ pub(super) struct Unit {
     /// The module as parsed. A later check of the same file starts from `parsed`.
     pub(super) parsed: Module,
     pub(super) module: Module,
+    pub(super) interface: Arc<Module>,
     pub(super) package_root: PathBuf,
     /// `Data/Num` for a file of the package being built.
     pub(super) module_path: Option<String>,
@@ -273,6 +275,7 @@ impl Session {
 
     fn relink_and_check(&mut self, id: usize) -> Result<bool, BuildError> {
         self.units[id].module = self.units[id].parsed.clone();
+        self.units[id].interface = Arc::new(self.units[id].module.interface_only());
         self.relink(id)?;
         self.fill_missing_surfaces(id);
         self.refresh_surface(id);
@@ -467,6 +470,7 @@ impl Session {
         }
         self.units[id].source = source;
         self.units[id].parsed = module.clone();
+        self.units[id].interface = Arc::new(module.interface_only());
         self.units[id].module = module;
         self.units[id].module_path = Some(module_path);
         Ok(())
@@ -500,6 +504,7 @@ impl Session {
             display: file.display().to_string(),
             source,
             parsed: module.clone(),
+            interface: Arc::new(module.interface_only()),
             module,
             package_root: self.package.root.clone(),
             module_path: Some(module_path),
@@ -617,6 +622,7 @@ impl Session {
         let unit = &mut self.units[id];
         unit.source = snap.source;
         unit.parsed = snap.parsed;
+        unit.interface = Arc::new(snap.module.interface_only());
         unit.module = snap.module;
         unit.module_path = snap.module_path;
         unit.deps = snap.deps;
@@ -694,6 +700,7 @@ impl Session {
                 display: file.display().to_string(),
                 source,
                 parsed: module.clone(),
+                interface: Arc::new(module.interface_only()),
                 module,
                 package_root: self.package.root.clone(),
                 module_path: Some(module_path),
@@ -1009,6 +1016,7 @@ impl Session {
             display: file.display().to_string(),
             source,
             parsed: module.clone(),
+            interface: Arc::new(module.interface_only()),
             module,
             package_root,
             module_path,
@@ -1092,6 +1100,9 @@ impl Session {
                     }
                 }
             }
+        }
+        if !checked.var_types.is_empty() {
+            self.units[id].interface = Arc::new(self.units[id].module.interface_only());
         }
         let module = self.units[id].module.clone();
         self.check_foreign(id, &checked.foreign_arity)?;
@@ -1257,8 +1268,8 @@ impl LoadedUnit for Unit {
     fn file(&self) -> &Path {
         &self.path
     }
-    fn loaded_module(&self) -> &Module {
-        &self.module
+    fn loaded_interface(&self) -> Arc<Module> {
+        Arc::clone(&self.interface)
     }
     fn loaded_root(&self) -> &Path {
         &self.package_root
@@ -1301,49 +1312,43 @@ pub(super) fn import_carries_value(
                 return true;
             }
             published_names(target).iter().any(|remote| {
-                name_is_value(remote, used, exported, bound_kind(target, remote))
+                (used.contains(remote.as_str()) || exported.contains(remote.as_str()))
+                    && !matches!(bound_kind(target, remote), BoundKind::TypeOnly)
             })
         }
         ImportKind::Alias { name: alias, .. } => {
             let prefix = format!("{alias}/");
-            for remote in published_names(target) {
-                let local = format!("{prefix}{remote}");
-                if name_is_value(&local, used, exported, bound_kind(target, &remote)) {
-                    return true;
-                }
-            }
+            let mut published: Option<HashSet<String>> = None;
             for word in used {
                 if let Some(remote) = word.strip_prefix(&prefix) {
-                    if !published_names(target).iter().any(|name| name == remote)
-                        && name_is_value(word, used, exported, BoundKind::Unknown)
-                    {
+                    if !matches!(bound_kind(target, remote), BoundKind::TypeOnly) {
                         return true;
+                    }
+                    let pub_set = published
+                        .get_or_insert_with(|| published_names(target).into_iter().collect());
+                    if !pub_set.contains(remote) {
+                        return true;
+                    }
+                }
+            }
+            for word in exported {
+                if let Some(remote) = word.strip_prefix(&prefix) {
+                    if !matches!(bound_kind(target, remote), BoundKind::TypeOnly) {
+                        let pub_set = published
+                            .get_or_insert_with(|| published_names(target).into_iter().collect());
+                        if pub_set.contains(remote) {
+                            return true;
+                        }
                     }
                 }
             }
             false
         }
         ImportKind::List(names) => names.iter().any(|name| {
-            name_is_value(
-                &name.local,
-                used,
-                exported,
-                bound_kind(target, &name.remote),
-            )
+            (used.contains(&name.local) || exported.contains(&name.local))
+                && !matches!(bound_kind(target, &name.remote), BoundKind::TypeOnly)
         }),
     }
-}
-
-fn name_is_value(
-    local: &str,
-    used: &HashSet<String>,
-    exported: &HashSet<String>,
-    kind: BoundKind,
-) -> bool {
-    if !used.contains(local) && !exported.contains(local) {
-        return false;
-    }
-    matches!(kind, BoundKind::Value | BoundKind::Unknown)
 }
 
 enum BoundKind {
